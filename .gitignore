@@ -1,0 +1,26 @@
+# Secrets & local state
+.env
+web.env
+ezviz.env
+go2rtc.yaml.local
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Recordings / media never belong in git
+recordings/
+playcache/
+*.mp4
+*.mkv
+*.m4s
+*.ts
+*.m3u8
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

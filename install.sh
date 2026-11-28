@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Install the CCTV stack onto an Armbian/Ubuntu box (the STB).
+#
+# Run from the repo root, as root:
+#   cp .env.example .env && $EDITOR .env && sudo ./install.sh
+#
+# It is idempotent: re-running redeploys the code and restarts the services.
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEST="${DEST:-/opt/cctv}"
+
+log() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+[[ $EUID -eq 0 ]] || die "must run as root"
+
+# ---------------------------------------------------------------- .env ------
+[[ -f "$REPO_DIR/.env" ]] || die "missing $REPO_DIR/.env (copy .env.example)"
+# shellcheck disable=SC1091
+set -a; . "$REPO_DIR/.env"; set +a
+
+for v in CAM_IP CAM_USER CAM_PASS CCTV_USER CCTV_PASS HDD_MOUNT PUBLIC_HOST; do
+  [[ -n "${!v:-}" ]] || die "$v is empty in .env"
+done
+
+# ------------------------------------------------------- dependencies ------
+log "installing dependencies"
+if command -v apt-get >/dev/null; then
+  apt-get update -qq
+  apt-get install -y --no-install-recommends \
+    ffmpeg python3 nginx apache2-utils curl
+fi
+command -v ffmpeg  >/dev/null || die "ffmpeg not installed"
+command -v python3 >/dev/null || die "python3 not installed"
+
+# ------------------------------------------------------------ go2rtc -------
+if [[ ! -x "$DEST/go2rtc" ]]; then
+  log "go2rtc binary not found at $DEST/go2rtc"
+  arch="$(uname -m)"
+  case "$arch" in
+    aarch64|arm64) gz="go2rtc_linux_arm64" ;;
+    armv7l|armv6l) gz="go2rtc_linux_arm"   ;;
+    x86_64)        gz="go2rtc_linux_amd64" ;;
+    *) die "unsupported arch $arch" ;;
+  esac
+  mkdir -p "$DEST"
+  log "downloading $gz"
+  curl -fsSL "https://github.com/AlexxIT/go2rtc/releases/latest/download/$gz" \
+    -o "$DEST/go2rtc" || die "go2rtc download failed; place the binary manually"
+  chmod +x "$DEST/go2rtc"
+fi
+
+# --------------------------------------------------------------- code ------
+log "installing application files into $DEST"
+mkdir -p "$DEST/backup"
+for f in "$REPO_DIR"/app/*; do
+  [[ -f "$f" ]] || continue
+  install -m 0755 "$f" "$DEST/$(basename "$f")"
+done
+mkdir -p "$DEST/static"
+
+# ----------------------------------------------------------- secrets -------
+umask 077
+cat > "$DEST/web.env" <<ENV
+CCTV_USER=$CCTV_USER
+CCTV_PASS=$CCTV_PASS
+ENV
+
+cat > "$DEST/ezviz.env" <<ENV
+EZVIZ_USER=${EZVIZ_USER:-}
+EZVIZ_PASS=${EZVIZ_PASS:-}
+EZVIZ_SN=${EZVIZ_SN:-}
+ENV
+
+# ------------------------------------------------------- go2rtc config ------
+log "rendering go2rtc.yaml"
+sed -e "s|CAM_USER|$CAM_USER|g" \
+    -e "s|CAM_PASS|$CAM_PASS|g" \
+    -e "s|CAM_IP|$CAM_IP|g" \
+    -e "s|CAMERA_HOST_IP|$(hostname -I | awk '{print $1}')|g" \
+    "$REPO_DIR/conf/go2rtc.yaml" > "$DEST/go2rtc.yaml"
+chmod 600 "$DEST/go2rtc.yaml"
+
+# ---------------------------------------------------------- nginx ----------
+log "configuring nginx for $PUBLIC_HOST"
+install -d /etc/nginx/sites-available /etc/nginx/sites-enabled
+htpasswd -bc /etc/nginx/cctv.htpasswd "$CCTV_USER" "$CCTV_PASS" >/dev/null
+chmod 640 /etc/nginx/cctv.htpasswd
+
+sed "s|cctv.example.com|$PUBLIC_HOST|" \
+  "$REPO_DIR/conf/nginx-cctv.conf" > "/etc/nginx/sites-available/$PUBLIC_HOST.conf"
+ln -sf "/etc/nginx/sites-available/$PUBLIC_HOST.conf" \
+       "/etc/nginx/sites-enabled/$PUBLIC_HOST.conf"
+nginx -t
+systemctl reload nginx
+
+# --------------------------------------------------------- systemd ---------
+log "installing systemd units"
+for u in "$REPO_DIR"/systemd/*.service; do
+  install -m 0644 "$u" "/etc/systemd/system/$(basename "$u")"
+done
+systemctl daemon-reload
+
+log "enabling services"
+# cctv-hls stays disabled: web.py starts it on demand. See systemd/cctv-hls.service
+for s in go2rtc cctv-web cctv-recorder cctv-motion; do
+  systemctl enable "$s" >/dev/null 2>&1 || true
+  systemctl restart "$s"
+done
+systemctl disable --now cctv-hls >/dev/null 2>&1 || true
+
+# ------------------------------------------------------------- check -------
+sleep 3
+log "service status"
+for s in go2rtc cctv-web cctv-recorder cctv-motion nginx; do
+  printf '  %-14s %s\n' "$s" "$(systemctl is-active "$s")"
+done
+
+log "camera RTSP sessions (must be exactly 2)"
+ss -tn 2>/dev/null | grep -c "$CAM_IP:554" || true
+
+log "local panel"
+curl -s -o /dev/null -w '  http://127.0.0.1:8090/ -> %{http_code}\n' \
+  -u "$CCTV_USER:$CCTV_PASS" http://127.0.0.1:8090/ || true
+
+log "done. Panel: http://$PUBLIC_HOST/  (login $CCTV_USER)"

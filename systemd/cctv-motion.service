@@ -1,0 +1,18 @@
+[Unit]
+Description=CCTV local motion detection
+After=network-online.target go2rtc.service
+Wants=network-online.target
+Requires=go2rtc.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/cctv/motion.py
+Restart=always
+RestartSec=10
+User=root
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cctv-motion
+
+[Install]
+WantedBy=multi-user.target

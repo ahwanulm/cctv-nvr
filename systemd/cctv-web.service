@@ -1,0 +1,19 @@
+[Unit]
+Description=CCTV web panel (H6C)
+After=network-online.target go2rtc.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/cctv/web.py
+Restart=always
+RestartSec=5
+User=root
+Environment=CCTV_PORT=8090
+EnvironmentFile=-/opt/cctv/web.env
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cctv-web
+
+[Install]
+WantedBy=multi-user.target

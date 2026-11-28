@@ -1,0 +1,18 @@
+[Unit]
+Description=CCTV recorder (Ezviz H6C -> HDD)
+After=network-online.target go2rtc.service
+Wants=network-online.target
+Requires=go2rtc.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/cctv/recorder.py
+Restart=always
+RestartSec=10
+User=root
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cctv-recorder
+
+[Install]
+WantedBy=multi-user.target

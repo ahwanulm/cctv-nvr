@@ -1,0 +1,31 @@
+# HLS muxer (fallback for iOS Safari / when MSE is not available).
+#
+# It is DISABLED on purpose. The muxer costs ~50% of a core 24/7 even with no
+# viewers, and with recording plus the MSE encoder running on the same 4-core
+# box that oversubscription caused the live view to stutter. web.py starts it
+# on demand on the first /hls/ request and stops it after 120 s idle.
+#
+# Enable only if you prefer always-on HLS and accept the CPU cost:
+#   systemctl enable --now cctv-hls
+[Unit]
+Description=CCTV HLS live stream (HEVC -> H.264 for browsers)
+After=network-online.target go2rtc.service
+Wants=network-online.target
+Requires=go2rtc.service
+
+[Service]
+Type=simple
+ExecStart=/opt/cctv/hls.sh
+Restart=always
+# ffmpeg exits 255 when we stop it on purpose; that is not a failure.
+SuccessExitStatus=255 130 143
+KillSignal=SIGINT
+RestartSec=5
+User=root
+Environment=HLS_DIR=/run/cctv-hls
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cctv-hls
+
+[Install]
+WantedBy=multi-user.target
