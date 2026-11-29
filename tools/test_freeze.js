@@ -15,7 +15,7 @@ const { execSync } = require('child_process');
 const crypto = require('crypto');
 
 const PANEL = process.env.PANEL || (process.env.PANEL || 'https://cctv.example.com/');
-const SSH = process.env.STB_SSH || 'root@192.168.1.50';
+const SSH = process.env.STB_SSH || 'root@stb.local';
 const DUR = parseInt(process.env.DUR || '80000', 10);
 const PAN_AT = parseInt(process.env.PAN_AT || '20000', 10);
 const STEP = 1000;

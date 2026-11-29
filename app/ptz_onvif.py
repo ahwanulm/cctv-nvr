@@ -51,7 +51,10 @@ import time
 import urllib.error
 import urllib.request
 
-CAM_IP = os.environ.get("CAM_IP", "192.168.1.7")
+# CAM_IP / CAM_USER / CAM_PASS come from /opt/cctv/camera.env, written by
+# install.sh. There is no sensible default for a camera address, so an empty
+# one fails loudly instead of pointing at somebody else's camera.
+CAM_IP = os.environ.get("CAM_IP", "")
 CAM_USER = os.environ.get("CAM_USER", "admin")
 CAM_PASS = os.environ.get("CAM_PASS", "")
 TIMEOUT = float(os.environ.get("ONVIF_TIMEOUT", "6"))
@@ -122,6 +125,10 @@ class OnvifError(Exception):
 class Onvif:
     def __init__(self, ip=None, user=None, password=None):
         self.ip = ip or CAM_IP
+        if not self.ip:
+            raise OnvifError(
+                "CAM_IP kosong: isi /opt/cctv/camera.env (install.sh membuatnya) "
+                "atau set CAM_IP di environment")
         self.user = user or CAM_USER
         self.password = CAM_PASS if password is None else password
         self.device_url = f"http://{self.ip}/onvif/device_service"
