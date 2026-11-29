@@ -54,7 +54,8 @@ open source, semua rekaman tetap di HDD lokal.
 | **Rekam ke HDD** | Segmentasi 2 menit, `-c:v copy` (nol transcode, H.264 asli kamera). Retensi 14 hari, hapus darurat kalau sisa disk < 15 GB. |
 | **Putar ulang** | Rekaman diputar **langsung** di browser (tanpa konversi, bisa di-seek), dan klip berikutnya dimuat di elemen video kedua sehingga satu hari berjalan **tanpa jeda** seperti NVR. Klip HEVC lama masih dikonversi sekali (cache 8 GB). |
 | **PTZ** | **ONVIF langsung di LAN** lewat daemon socket (`/api/ptz/{dir}`), ~60 ms per perintah. Tekan-tahan untuk bergerak. "Depan" bisa dibatalkan, catatan gerakannya tersimpan di disk. |
-| **Deteksi gerak** | Selisih piksel lokal (160×90 grey, 10 fps, numpy) dengan gerbang *fill* + konfirmasi jendela. Satu decoder untuk deteksi + foto bukti. Diabaikan selama kamera diputar. **Zona abaikan** digambar di panel (ikon zona di rail). Notifikasi Telegram opsional. |
+| **Deteksi gerak** | Selisih piksel lokal (160×90 grey, 10 fps, numpy) dengan gerbang *fill* + konfirmasi jendela. Satu decoder untuk deteksi + foto bukti. Diabaikan selama kamera diputar. **Zona abaikan** digambar di panel (ikon zona di rail). Notifikasi Telegram opsional, default hanya untuk orang. |
+| **Deteksi orang** | YOLOX-nano (onnxruntime) pada foto setiap kejadian gerak — sampai 3 foto berjarak 1 detik, yang terbaik disimpan dengan kotaknya. Tab **Ada orang** di panel, warna oranye di timeline. ±1,3 detik CPU per foto; bukan deteksi atau pengenalan wajah. |
 | **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Panel di balik HTTP Basic auth. |
 | **Kesehatan** | Panel memperingatkan kalau rekaman berhenti ditulis > 5 menit, HDD tidak ter-mount / hampir penuh, kamera offline, atau deteksi mati. |
 
@@ -510,6 +511,21 @@ Dikumpulkan di sini supaya tidak terulang.
     menit tidak disentuh), lalu menerapkan retensi 14 hari; folder hari ini dan
     besok tidak pernah dihapus. Laju H.264 terukur 11,9 GB/hari, jadi 14 hari
     ≈ 167 GB.
+
+35. **Deteksi gerak bukan deteksi orang — dan ambang 0,40 melewatkan sepertiga
+    orang.** Selisih piksel tidak bisa membedakan orang dari lampu, bayangan,
+    kipas, kursi berputar atau PTZ: 29 Nov tercatat 529 kejadian, dan setelah
+    YOLOX-nano dijalankan pada fotonya hanya 133 yang berisi orang (jam 14:00:
+    122 kejadian, 4 orang). Dikalibrasi pada 32 foto kejadian asli: semua foto
+    berskor 0,18–0,30 ternyata orang sebagian (lengan di kursi, kaki di tepi,
+    orang berlatar terang di pintu), sedangkan kursi berputar dan motor di luar
+    bernilai 0; 16 sampel acak berlabel "tanpa orang" semuanya memang kosong.
+    Ambangnya 0,18. Jangan pasang OpenCV dari apt untuk ini: 117 paket di root
+    fs 795 MB, dan cv2 apt dibangun untuk numpy 1.26 sementara box memakai
+    numpy 2.x. onnxruntime (±20 MB) + ffmpeg untuk decode cukup. Riwayat lama
+    diberi label lewat `person.py --backfill` ke `persons.jsonl` (file
+    terpisah, supaya tidak bertabrakan dengan motion.py yang sedang menulis
+    `events.jsonl`).
 
 ## Tombol "Depan" (reset PTZ)
 

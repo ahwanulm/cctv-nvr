@@ -178,6 +178,23 @@ try:
 except ImportError:      # pragma: no cover - plain-python fallback
     np = None
 
+# --- person check (optional) --------------------------------------------------
+# YOLOX-nano on each event photo (see person.py). Without onnxruntime or the
+# model the detector works exactly as before, just without the label.
+# Notifications go out for people only, unless NOTIFY_ON=all.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import person
+    if not person.available():
+        person = None
+except Exception:        # pragma: no cover
+    person = None
+PERSON_FRAMES = int(os.environ.get("PERSON_FRAMES", "3"))
+PERSON_GAP = 1.0         # seconds between the checked photos
+PERSON_SURE = 0.5        # stop checking further photos above this
+NOTIFY_ON = os.environ.get("NOTIFY_ON", "person")
+_person_lock = threading.Lock()   # one inference at a time on this box
+
 
 # --- zones -------------------------------------------------------------------
 # Rectangles the detector ignores (a TV, a window with moving trees, a mirror),
@@ -650,10 +667,53 @@ class Detector:
             except OSError:
                 pass
 
+    def _person_check(self, cand, t0):
+        """Is there a person? Returns (score, boxes); may replace `cand`.
+
+        The photo at the trigger often shows someone only entering the frame
+        (an arm, legs at the edge), so up to PERSON_FRAMES photos are checked,
+        ~1 s apart, and the best one becomes the evidence photo. Stops early
+        once a frame is unambiguous.
+        """
+        if person is None:
+            return None, []
+        best, best_boxes, best_path = -1.0, [], cand
+        extra = []
+        try:
+            for k in range(PERSON_FRAMES):
+                path = cand
+                if k:
+                    wait = t0 + k * PERSON_GAP - time.time()
+                    if wait > 0:
+                        time.sleep(wait)
+                    path = cand.replace(".jpg", f"-{k}.jpg")
+                    if not grab_snapshot(path):
+                        break
+                    extra.append(path)
+                with _person_lock:
+                    found = person.detect(path)
+                score = found[0]["score"] if found else 0.0
+                if score > best:
+                    best, best_boxes, best_path = score, found, path
+                if best >= PERSON_SURE:
+                    break
+        except Exception as e:
+            log(f"deteksi orang gagal: {str(e)[:120]}")
+            return None, []
+        if best_path != cand:
+            os.replace(best_path, cand)
+        for p in extra:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        return round(max(best, 0.0), 3), best_boxes
+
     def _save_evidence_inner(self, now, reason, cand, t0):
         if not grab_snapshot(cand):
             return
         snap_ms = (time.time() - t0) * 1000
+        pscore, pboxes = self._person_check(cand, t0)
 
         # Serialise: this reads and writes self.last_good.
         with self.evidence_lock:
@@ -685,13 +745,21 @@ class Detector:
                 "snap_delay_ms": round(snap_ms),
                 "detail": reason,
             }
+            if pscore is not None:
+                # person: best YOLOX score over the checked frames (0 = none)
+                ev["person"] = pscore
+                ev["boxes"] = [b["box"] for b in pboxes[:5]]
             with open(EVENTS, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(ev) + "\n")
             log(f"motion tersimpan -> {name} (snapshot {snap_ms:.0f} ms, "
-                f"piksel berubah {changed})")
+                f"piksel berubah {changed}, orang {pscore})")
             trim_events()
             self.last_good = path
-        notify(path, f"Gerakan terdeteksi {ev['time']}")
+        is_person = pscore is not None and pscore >= person.CONF
+        if is_person:
+            notify(path, f"Orang terdeteksi {ev['time']} ({round(pscore * 100)}%)")
+        elif NOTIFY_ON == "all" or pscore is None:
+            notify(path, f"Gerakan terdeteksi {ev['time']}")
 
     # ------------------------------------------------------------------ run
     def run_once(self):
@@ -757,6 +825,8 @@ class Detector:
         os.makedirs(OUTDIR, exist_ok=True)
         log(f"detector starting: {RTSP} {W}x{H}@{FPS}fps "
             f"trig={TRIG} confirm={CONFIRM_FRAMES} cooldown={COOLDOWN}s")
+        log("deteksi orang: " + (f"aktif ({os.path.basename(person.MODEL)}, ambang {person.CONF}, "
+                                 f"{PERSON_FRAMES} foto)" if person else "nonaktif (onnxruntime/model tidak ada)"))
         if self.last_good:
             log(f"frame pembanding: {os.path.basename(self.last_good)}")
         self.ring_start()

@@ -34,6 +34,28 @@ fi
 command -v ffmpeg  >/dev/null || die "ffmpeg not installed"
 command -v python3 >/dev/null || die "python3 not installed"
 
+# ------------------------------------------- person detection (optional) ----
+# YOLOX-nano on each motion photo (app/person.py). numpy speeds the motion
+# detector up too. Skip with PERSON=0; motion detection works without it.
+if [[ "${PERSON:-1}" == "1" ]]; then
+  log "person detection: numpy + onnxruntime + yolox_nano.onnx"
+  pip3 install --break-system-packages --no-cache-dir -q numpy >/dev/null 2>&1 || true
+  # --no-deps: onnxruntime's optional extras (sympy, coloredlogs, ...) are not
+  # needed for inference and would cost space on a small root fs
+  pip3 install --break-system-packages --no-cache-dir -q --no-deps onnxruntime \
+    >/dev/null 2>&1 || log "  onnxruntime not installed; person detection stays off"
+  mkdir -p "$DEST/models"
+  model="$DEST/models/yolox_nano.onnx"
+  sum=c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d
+  if ! echo "$sum  $model" | sha256sum -c --quiet 2>/dev/null; then
+    curl -fsSL -o "$model.part" \
+      https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx \
+      && echo "$sum  $model.part" | sha256sum -c --quiet \
+      && mv "$model.part" "$model" \
+      || { rm -f "$model.part"; log "  model download/checksum failed; person detection stays off"; }
+  fi
+fi
+
 # ------------------------------------------------------------ go2rtc -------
 if [[ ! -x "$DEST/go2rtc" ]]; then
   log "go2rtc binary not found at $DEST/go2rtc"

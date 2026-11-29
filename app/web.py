@@ -501,11 +501,17 @@ def _read_events():
     every 30 s, so parsing it on every request would be wasted CPU on the STB.
     """
     path = os.path.join(_HDD, "cctv/motion/events.jsonl")
+    side = os.path.join(_HDD, "cctv/motion/persons.jsonl")
     try:
         st = os.stat(path)
     except OSError:
         return []
-    key = (st.st_mtime_ns, st.st_size)
+    try:
+        ss = os.stat(side)
+        skey = (ss.st_mtime_ns, ss.st_size)
+    except OSError:
+        skey = None
+    key = (st.st_mtime_ns, st.st_size, skey)
     if _ev_cache["key"] == key:
         return _ev_cache["items"]
     try:
@@ -513,6 +519,20 @@ def _read_events():
             lines = fh.readlines()
     except OSError:
         return []
+    # person labels added later by `person.py --backfill` for events that
+    # predate the person check (kept in a sidecar, see person.backfill)
+    labels = {}
+    if skey:
+        try:
+            with open(side, "r", encoding="utf-8") as fh:
+                for l in fh:
+                    try:
+                        r = json.loads(l)
+                        labels[r["img"]] = r
+                    except (ValueError, KeyError):
+                        continue
+        except OSError:
+            pass
     _ev_cache["key"] = key
     _ev_cache["items"] = out = []
     for line in lines:
@@ -520,10 +540,22 @@ def _read_events():
         if not line:
             continue
         try:
-            out.append(json.loads(line))
+            e = json.loads(line)
         except Exception:
             continue
+        if "person" not in e and e.get("img") in labels:
+            r = labels[e["img"]]
+            e["person"], e["boxes"] = r.get("person"), r.get("boxes", [])
+        out.append(e)
     return out
+
+
+PERSON_CONF = float(os.environ.get("PERSON_CONF", "0.18"))   # same as person.py
+
+
+def is_person(e):
+    p = e.get("person")
+    return p is not None and p >= PERSON_CONF
 
 
 def days_list(limit=14):
@@ -542,13 +574,16 @@ def days_list(limit=14):
                     counts.setdefault(k, [0, 0])[0] += 1
     except OSError:
         pass
+    persons = {}
     for e in _read_events():
         d = str(e.get("time", ""))[:10]
         if _DAY_RE.fullmatch(d):
             counts.setdefault(d, [0, 0])[1] += 1
+            if is_person(e):
+                persons[d] = persons.get(d, 0) + 1
     days = sorted(counts, reverse=True)[:limit]
-    return [{"day": d, "clips": counts[d][0], "events": counts[d][1]}
-            for d in days]
+    return [{"day": d, "clips": counts[d][0], "events": counts[d][1],
+             "persons": persons.get(d, 0)} for d in days]
 
 
 def motion_info():
@@ -678,7 +713,10 @@ def motion_events(limit=20, day=None):
     for e in reversed(events[-limit:]):
         items.append({"time": e.get("time"), "ts": e.get("ts"),
                       "pic": "/motion/" + e.get("img", ""),
-                      "detail": e.get("detail"), "src": "lokal"})
+                      "detail": e.get("detail"), "src": "lokal",
+                      # None = not checked (no model / not backfilled yet)
+                      "person": e.get("person"), "boxes": e.get("boxes") or [],
+                      "is_person": is_person(e)})
     if items or day:
         return items
 

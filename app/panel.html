@@ -120,6 +120,9 @@ button.chip{cursor:pointer;min-height:28px}
  * 3 px ticks merged into a solid orange band on a busy day (60-120/hour). */
 .tl-mot{position:relative;height:22px;margin-top:3px;cursor:pointer;border-bottom:1px solid var(--line)}
 .tl-mb{position:absolute;bottom:0;background:var(--accent);border-radius:2px 2px 0 0;pointer-events:none}
+.tl-mb.gm{background:var(--track)}
+/* person boxes on thumbnails (fractions of the photo) */
+.pbox{position:absolute;border:2px solid var(--ok);border-radius:3px;pointer-events:none;box-shadow:0 0 0 1px rgba(0,0,0,.4)}
 .clip.bad{color:var(--muted);cursor:not-allowed;text-decoration:line-through}
 .tl-head{position:absolute;top:20px;width:2px;height:56px;background:var(--ink);pointer-events:none}
 .tl-head span{position:absolute;bottom:30px;left:1px;transform:translateX(-50%);padding:2px 7px;border-radius:5px;
@@ -143,7 +146,8 @@ button.chip{cursor:pointer;min-height:28px}
   font-size:12px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px;font-variant-numeric:tabular-nums}
 .clip.on{background:var(--inv-bg);color:var(--inv-ink);border-color:var(--inv-bg)}
 .clip.rec{color:var(--rec);cursor:default}
-.clip .m{width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.clip .m{width:6px;height:6px;border-radius:50%;background:var(--track)}
+.clip .m.p{background:var(--accent)}
 .foot{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:auto}
 .zb{width:36px;height:36px;border:0;background:transparent;cursor:pointer;border-radius:8px;display:flex;align-items:center;justify-content:center}
 .zb:hover{background:var(--chip)}
@@ -159,6 +163,7 @@ button.chip{cursor:pointer;min-height:28px}
 .day .w{font-size:10px;font-weight:600;color:var(--muted)}
 .day .n{font-size:15px;font-weight:800}
 .day .d{width:4px;height:4px;margin-top:2px;border-radius:50%;background:var(--track)}
+.day .d.ev{background:var(--muted)}
 .day .d.has{background:var(--accent)}
 .day.on{background:var(--inv-bg);color:var(--inv-ink)}
 .day.on .w{color:inherit;opacity:.8}
@@ -170,6 +175,7 @@ button.chip{cursor:pointer;min-height:28px}
 .ev .thumb{flex:none;width:96px;height:56px;border-radius:9px}
 .ev.on .thumb{outline:2px solid var(--ink);outline-offset:2px}
 .ev .et{font-weight:700;font-size:13px}
+.ev:not(.person) .et{color:var(--muted)}
 .ev .es{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
 .empty{padding:18px 0;color:var(--muted);font-size:13px}
 
@@ -227,7 +233,8 @@ dialog.wide{width:min(900px,96vw)}
   <main class="main">
     <div class="bar">
       <button type="button" class="pill on" id="tabAll" onclick="setFilter('all')">Semua</button>
-      <button type="button" class="pill" id="tabMot" onclick="setFilter('motion')">Hanya gerakan</button>
+      <button type="button" class="pill" id="tabMot" onclick="setFilter('motion')">Ada gerakan</button>
+      <button type="button" class="pill" id="tabPer" onclick="setFilter('person')" title="hanya kejadian yang fotonya berisi orang (YOLOX)">Ada orang</button>
       <span class="ml"></span>
       <button type="button" class="pill warn" id="warnChip" hidden onclick="openSys()"></button>
       <span class="pill light" id="camChip"><span class="dot" id="camDot"></span><span id="camTxt">memuat…</span></span>
@@ -315,7 +322,8 @@ dialog.wide{width:min(900px,96vw)}
         <span><i style="background:var(--track)"></i>Terekam</span>
         <span><i class="bad"></i>Tidak lengkap</span>
         <span><i style="background:var(--chip);border:1px solid var(--track)"></i>Celah</span>
-        <span><i style="background:var(--accent);width:10px;height:12px"></i>Gerakan (makin tinggi makin sering)</span>
+        <span><i style="background:var(--track);width:10px;height:12px"></i>Gerakan</span>
+        <span><i style="background:var(--accent);width:10px;height:12px"></i>Ada orang (makin tinggi makin sering)</span>
       </div>
     </div>
 
@@ -530,7 +538,7 @@ function renderDays(){
     out.push(`<button type="button" class="day${k === S.day ? ' on' : ''}" ${has || i === 0 ? '' : 'disabled'}
       onclick="selectDay('${k}')" aria-label="${HARI[d.getDay()]} ${d.getDate()} ${BULAN[d.getMonth()]}">
       <span class="w">${HARI[d.getDay()]}</span><span class="n">${d.getDate()}</span>
-      <span class="d${info && info.events ? ' has' : ''}"></span></button>`);
+      <span class="d${info && info.persons ? ' has' : (info && info.events ? ' ev' : '')}"></span></button>`);
   }
   $('#days').innerHTML = out.join('');
 }
@@ -543,17 +551,21 @@ async function loadDay(){
   if(day !== S.day) return;       // the user picked another day meanwhile
   S.clips = r.items || [];
   S.events = e.items || [];
-  S.clips.forEach(c => { c.s = sod(c.start); c.motion = 0; });
+  S.clips.forEach(c => { c.s = sod(c.start); c.motion = 0; c.person = 0; });
   const perMin = {};
   S.clips.forEach(c => { const k = c.start.slice(0, 5); perMin[k] = (perMin[k] || 0) + 1; });
   S.clips.forEach(c => { c.dup = perMin[c.start.slice(0, 5)] > 1; });
   S.events.forEach(ev => {
     ev.s = sod(ev.time);
     const c = clipAt(ev.s);
-    if(c) c.motion++;
+    if(c){ c.motion++; if(ev.is_person) c.person++; }
   });
+  S.persons = S.events.filter(ev => ev.is_person).length;
   renderDayHeader(); renderTimeline(); renderStrip(); renderClips(); renderEvents();
 }
+// Which clips and events the current tab shows.
+function clipMatches(c){ return S.filter === 'all' || (S.filter === 'person' ? c.person > 0 : c.motion > 0); }
+function shownEvents(){ return S.filter === 'person' ? S.events.filter(ev => ev.is_person) : S.events; }
 function selectDay(k){
   if(k === S.day) return;
   S.day = k; S.hour = null; S.center = null; S.evSel = null;
@@ -563,8 +575,9 @@ function renderDayHeader(){
   const [y, mo, d] = S.day.split('-').map(Number);
   const dt = new Date(y, mo - 1, d);
   $('#dayTitle').textContent = (isToday() ? 'Hari ini, ' : HARI[dt.getDay()] + ', ') + d + ' ' + BULAN[mo - 1];
-  $('#dayCount').textContent = `${S.clips.length} klip · ${S.events.length} gerakan`;
-  $('#feedCount').textContent = S.events.length ? S.events.length + ' kejadian' : '';
+  $('#dayCount').textContent = `${S.clips.length} klip · ${S.events.length} gerakan · ${S.persons || 0} dengan orang`;
+  const n = shownEvents().length;
+  $('#feedCount').textContent = n ? n + (S.filter === 'person' ? ' orang' : ' kejadian') : '';
 }
 function clipAt(s){
   // segments are ~120 s; a clip "covers" s if it started at most 125 s before
@@ -597,7 +610,7 @@ function renderTimeline(){
   $('#tlLabels').innerHTML = lab.join('');
   // merge contiguous segments into runs so a full day is a handful of elements
   const runs = [];
-  let filtered = S.filter === 'motion' ? S.clips.filter(c => c.motion) : S.clips;
+  let filtered = S.clips.filter(clipMatches);
   for(const c of filtered){
     const e = c.active ? Math.max(c.s + 5, isToday() ? nowSod() : c.s + 120) : c.s + Math.max(5, Math.min(130, c.end_ts - c.start_ts));
     const kind = c.active ? 'live' : c.broken ? 'bad' : '';
@@ -612,15 +625,22 @@ function renderTimeline(){
     html.push(`<div class="tl-run ${r.kind}" style="left:${l}%;width:${w}%"></div>`);
   }
   $('#tlBar').innerHTML = html.join('');
-  // motion density: ~120 bins across the window (12 min each at 24 h, 30 s at 1 h)
-  const BINS = 120, bins = new Array(BINS).fill(0);
-  for(const ev of S.events){
+  // motion density: ~120 bins across the window (12 min each at 24 h, 30 s at
+  // 1 h). The part of each bar that had a person is drawn in the accent colour
+  // on top of the plain-motion bar, so a busy-but-empty hour (light, a fan,
+  // the chair) reads differently from an hour with people in it.
+  const BINS = 120, bins = new Array(BINS).fill(0), pbins = new Array(BINS).fill(0);
+  for(const ev of shownEvents()){
     if(ev.s < w0 || ev.s >= w1) continue;
-    bins[Math.floor((ev.s - w0) / span * BINS)]++;
+    const b = Math.floor((ev.s - w0) / span * BINS);
+    bins[b]++;
+    if(ev.is_person) pbins[b]++;
   }
   const top = Math.max(1, ...bins), bw = 100 / BINS;
+  const hgt = n => Math.max(12, Math.sqrt(n / top) * 100);
   $('#tlMot').innerHTML = bins.map((n, i) => n
-    ? `<div class="tl-mb" style="left:${i * bw}%;width:${bw * 0.8}%;height:${Math.max(12, Math.sqrt(n / top) * 100)}%" title="${n}"></div>`
+    ? `<div class="tl-mb gm" style="left:${i * bw}%;width:${bw * 0.8}%;height:${hgt(n)}%" title="${n} gerakan, ${pbins[i]} orang"></div>`
+      + (pbins[i] ? `<div class="tl-mb" style="left:${i * bw}%;width:${bw * 0.8}%;height:${hgt(pbins[i])}%"></div>` : '')
     : '').join('');
   $('#zoomLbl').textContent = S.span + ' jam';
   renderHead();
@@ -667,35 +687,46 @@ function setFilter(f){
   S.filter = f;
   $('#tabAll').classList.toggle('on', f === 'all');
   $('#tabMot').classList.toggle('on', f === 'motion');
-  renderTimeline(); renderStrip(); renderClips();
+  $('#tabPer').classList.toggle('on', f === 'person');
+  S.evSel = null;
+  renderDayHeader(); renderTimeline(); renderStrip(); renderClips(); renderEvents();
+}
+// Person boxes over a thumbnail (fractions of the photo).
+function boxesHtml(ev){
+  return (ev.boxes || []).map(b => `<span class="pbox" style="left:${b[0]*100}%;top:${b[1]*100}%;width:${(b[2]-b[0])*100}%;height:${(b[3]-b[1])*100}%"></span>`).join('');
 }
 const PH = '<span class="ph"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h12l4-3v14l-4-3H3z"/></svg></span>';
 function renderStrip(){
   const el = $('#strip');
   if(S.strip === 'pic'){
-    if(!S.events.length){ el.innerHTML = '<div class="empty">belum ada foto gerakan hari ini</div>'; return; }
-    el.innerHTML = S.events.slice(0, 120).map((ev, i) => `
+    const evs = shownEvents();
+    if(!evs.length){ el.innerHTML = '<div class="empty">' + (S.filter === 'person' ? 'belum ada orang terdeteksi hari ini' : 'belum ada foto gerakan hari ini') + '</div>'; return; }
+    el.innerHTML = evs.slice(0, 120).map(ev => { const i = S.events.indexOf(ev); return `
       <button type="button" class="grp${S.evSel === i ? ' on' : ''}" onclick="playEvent(${i})">
-        <span class="thumb"><img loading="lazy" src="${esc(ev.pic)}" alt=""><span class="t">${esc(String(ev.time).slice(11, 19))}</span></span>
-        <span class="n">putar</span></button>`).join('');
+        <span class="thumb"><img loading="lazy" src="${esc(ev.pic)}" alt="">${boxesHtml(ev)}<span class="t">${esc(String(ev.time).slice(11, 19))}</span></span>
+        <span class="n">${ev.is_person ? 'orang · putar' : 'putar'}</span></button>`; }).join('');
     return;
   }
   const hours = {};
   for(const c of S.clips){
-    if(S.filter === 'motion' && !c.motion) continue;
+    if(!clipMatches(c)) continue;
     const h = Math.floor(c.s / 3600);
-    (hours[h] = hours[h] || {h, n: 0, m: 0, pic: null}).n++;
+    (hours[h] = hours[h] || {h, n: 0, m: 0, p: 0, pic: null}).n++;
   }
   for(const ev of S.events){
     const g = hours[Math.floor(ev.s / 3600)];
-    if(g){ g.m++; if(!g.pic) g.pic = ev.pic; }
+    if(!g) continue;
+    g.m++;
+    if(ev.is_person){ g.p++; if(!g.ppic) g.ppic = ev; }
+    if(!g.pic) g.pic = ev;
   }
   const list = Object.values(hours).sort((a, b) => b.h - a.h);
-  if(!list.length){ el.innerHTML = '<div class="empty">' + (S.filter === 'motion' ? 'tidak ada klip dengan gerakan' : 'belum ada rekaman') + '</div>'; return; }
-  el.innerHTML = list.map(g => `
+  const none = {all: 'belum ada rekaman', motion: 'tidak ada klip dengan gerakan', person: 'tidak ada klip dengan orang'};
+  if(!list.length){ el.innerHTML = '<div class="empty">' + none[S.filter] + '</div>'; return; }
+  el.innerHTML = list.map(g => { const ev = g.ppic || g.pic; return `
     <button type="button" class="grp${S.hour === g.h ? ' on' : ''}" onclick="selectHour(${g.h})">
-      <span class="thumb">${g.pic ? `<img loading="lazy" src="${esc(g.pic)}" alt="">` : PH}<span class="t">${pad2(g.h)}:00</span></span>
-      <span class="n">${g.n} klip${g.m ? ' · ' + g.m + ' gerakan' : ''}</span></button>`).join('');
+      <span class="thumb">${ev ? `<img loading="lazy" src="${esc(ev.pic)}" alt="">` + boxesHtml(ev) : PH}<span class="t">${pad2(g.h)}:00</span></span>
+      <span class="n">${g.n} klip${g.p ? ' · ' + g.p + ' orang' : (g.m ? ' · ' + g.m + ' gerakan' : '')}</span></button>`; }).join('');
 }
 function selectHour(h){
   S.hour = S.hour === h ? null : h;
@@ -706,13 +737,13 @@ function renderClips(){
   const el = $('#clips');
   if(S.strip !== 'rec' || S.hour === null){ el.innerHTML = ''; return; }
   el.innerHTML = S.clips.map((c, i) => ({c, i}))
-    .filter(x => Math.floor(x.c.s / 3600) === S.hour && (S.filter === 'all' || x.c.motion))
+    .filter(x => Math.floor(x.c.s / 3600) === S.hour && clipMatches(x.c))
     .map(({c, i}) => c.active
       ? `<span class="clip rec"><span class="dot red"></span>${clipLabel(c)} sedang direkam</span>`
       : c.broken
       ? `<button type="button" class="clip bad" disabled title="perekaman terputus sebelum file ditutup (mis. listrik mati) — tidak bisa diputar">${clipLabel(c)} tidak lengkap</button>`
       : `<button type="button" class="clip${S.mode === 'play' && S.cur === i ? ' on' : ''}" onclick="playClip(${i}, 0)"
-          title="${(c.size / 1048576).toFixed(1)} MB">${c.motion ? '<span class="m"></span>' : ''}${clipLabel(c)}</button>`).join('');
+          title="${(c.size / 1048576).toFixed(1)} MB${c.person ? ' · ada orang' : ''}">${c.person ? '<span class="m p"></span>' : c.motion ? '<span class="m"></span>' : ''}${clipLabel(c)}</button>`).join('');
 }
 // Show HH:MM, and the seconds only where two clips would read the same
 // minute (a restart or power cut mid-segment); see loadDay for c.dup.
@@ -726,17 +757,23 @@ function evLabel(ev){
   const f = d.match(/fill=([\d.]+)/);
   return f ? 'fill ' + Number(f[1]).toFixed(2).replace('.', ',') : (ev.src === 'cloud' ? 'alarm cloud' : 'gerakan');
 }
+function evTitle(ev){
+  if(ev.is_person) return 'Orang terdeteksi';
+  if(ev.person === 0) return 'Gerakan, tanpa orang';
+  return 'Gerakan terdeteksi';            // not checked (no model / not backfilled)
+}
 function renderEvents(){
   const el = $('#evts');
-  if(!S.events.length){ el.innerHTML = '<div class="empty">belum ada gerakan terdeteksi</div>'; return; }
-  el.innerHTML = S.events.slice(0, 300).map((ev, i) => `
-    <button type="button" class="ev${S.evSel === i ? ' on' : ''}" onclick="playEvent(${i})">
-      <span class="thumb"><img loading="lazy" src="${esc(ev.pic)}" alt=""></span>
+  const evs = shownEvents();
+  if(!evs.length){ el.innerHTML = '<div class="empty">' + (S.filter === 'person' ? 'belum ada orang terdeteksi' : 'belum ada gerakan terdeteksi') + '</div>'; return; }
+  el.innerHTML = evs.slice(0, 300).map(ev => { const i = S.events.indexOf(ev); return `
+    <button type="button" class="ev${S.evSel === i ? ' on' : ''}${ev.is_person ? ' person' : ''}" onclick="playEvent(${i})">
+      <span class="thumb"><img loading="lazy" src="${esc(ev.pic)}" alt="">${boxesHtml(ev)}</span>
       <span style="display:flex;flex-direction:column;min-width:0">
-        <span class="et">Gerakan terdeteksi</span>
-        <span class="es">${esc(evLabel(ev))}</span>
+        <span class="et">${evTitle(ev)}</span>
+        <span class="es">${ev.is_person ? 'yakin ' + Math.round(ev.person * 100) + '%' : esc(evLabel(ev))}</span>
         <span class="es">${esc(String(ev.time || '?').slice(11, 19))}</span>
-      </span></button>`).join('');
+      </span></button>`; }).join('');
 }
 function playEvent(i){
   const ev = S.events[i];
@@ -772,7 +809,7 @@ function clearNext(){
   NEXT.i = null; NEXT.ready = false;
   resetVideo(PVnext());
 }
-function playable(c){ return c && !c.active && !c.broken && (S.filter === 'all' || c.motion); }
+function playable(c){ return c && !c.active && !c.broken && clipMatches(c); }
 function nextIndex(from){ let i = from + 1; while(S.clips[i] && !playable(S.clips[i])) i++; return S.clips[i] ? i : null; }
 function preloadNext(){
   clearNext();
