@@ -1248,6 +1248,55 @@ def track_loop(p):
                 pass
 
 
+# ---------------------------------------------------------------- live boxes
+# Person boxes for the panel's LIVE picture. Detection runs only while a
+# panel asks for them (it polls "live/persons" while the live view is on
+# screen), on the same low-latency FrameReader the tracker uses -- so an
+# unwatched box pays nothing, and the boxes are as fresh as the reader
+# (~0.6 s behind the camera, about what the browser shows).
+# 0.7 s cost ~130 % of one core on the box (measured); 1 s is ~2/3 of that
+# and the panel animates the boxes between updates
+LIVE_INTERVAL = float(os.environ.get("PTZ_LIVE_INTERVAL", "1.0"))   # s between checks
+LIVE_WANT_S = 6.0          # keep detecting this long after the last request
+_live = {"wanted": 0.0, "at": 0.0, "frame_at": 0.0, "boxes": [], "ir": False}
+_live_lock = threading.Lock()
+
+
+def live_loop():
+    if person_det is None:
+        return
+    while True:
+        if time.time() - _live["wanted"] > LIVE_WANT_S:
+            time.sleep(0.5)
+            continue
+        t0 = time.time()
+        reader.start()                         # also keeps it from closing
+        frame = reader.latest(max_age=1.0)
+        if frame is None:
+            time.sleep(0.2)
+            continue
+        try:
+            found = person_det.detect_bgr(frame)
+            ir = person_det.is_ir(frame)
+        except Exception as e:
+            log(f"live: deteksi gagal ({str(e)[:80]})")
+            time.sleep(1.0)
+            continue
+        with _live_lock:
+            _live.update(at=time.time(), frame_at=reader.at, ir=ir,
+                         boxes=[{"box": f["box"], "score": f["score"]} for f in found[:8]])
+        time.sleep(max(0.05, LIVE_INTERVAL - (time.time() - t0)))
+
+
+def live_persons():
+    with _live_lock:
+        _live["wanted"] = time.time()
+        age = time.time() - _live["frame_at"] if _live["frame_at"] else None
+        return {"ok": True, "available": person_det is not None,
+                "age": round(age, 2) if age is not None else None,
+                "ir": _live["ir"], "boxes": list(_live["boxes"])}
+
+
 ptz = Ptz()
 
 
@@ -1282,6 +1331,9 @@ def handle(req):
             ptz.manual_at = 0.0           # do not wait out a pause just set
         return {"ok": True, "enabled": cfg["enabled"],
                 "available": person_det is not None}
+
+    if cmd == "live/persons":
+        return live_persons()
 
     if cmd == "track/status":
         cfg = track_cfg()
@@ -1377,6 +1429,7 @@ def main():
 
     threading.Thread(target=warm, daemon=True).start()
     threading.Thread(target=track_loop, args=(ptz,), daemon=True).start()
+    threading.Thread(target=live_loop, daemon=True).start()
 
     srv = Server(SOCK, Handler)
     os.chmod(SOCK, 0o660)

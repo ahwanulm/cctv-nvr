@@ -63,6 +63,11 @@ main.main{flex:999 1 640px;min-width:0;margin:14px 0;padding:18px 22px 14px;bord
   backdrop-filter:blur(9px);-webkit-backdrop-filter:blur(9px);background:rgba(0,0,0,.25);pointer-events:none}
 body.hide-logo .logo-mask{display:block}
 body.hide-logo .logo-mask[hidden]{display:none}
+/* live person boxes (fractions of the frame), drawn inside #vclip so they
+ * follow the crop zoom */
+#lboxes{position:absolute;inset:0;pointer-events:none}
+.lbox{position:absolute;border:2px solid var(--ok);border-radius:4px;box-shadow:0 0 0 1px rgba(0,0,0,.5);transition:all .9s linear}
+.lbox span{position:absolute;left:-2px;top:-20px;padding:1px 6px;border-radius:4px;background:var(--ok);color:#06140b;font-size:11px;font-weight:800;white-space:nowrap}
 #vclip video,#pv,#pv2{width:100%;height:100%;object-fit:contain;background:#000;display:block}
 .scrim{position:absolute;inset:0;pointer-events:none;
   background:linear-gradient(180deg,rgba(0,0,0,.35) 0%,rgba(0,0,0,0) 20%,rgba(0,0,0,0) 62%,rgba(0,0,0,.62) 100%)}
@@ -252,7 +257,7 @@ dialog.wide{width:min(900px,96vw)}
     </div>
 
     <div class="stage" id="stage">
-      <div id="vwrap"><div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div></div></div>
+      <div id="vwrap"><div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div><div id="lboxes"></div></div></div>
       <video id="pv" playsinline hidden></video>
       <video id="pv2" playsinline hidden preload="auto"></video>
       <div class="logo-mask" id="pmask" hidden></div>
@@ -360,6 +365,7 @@ dialog.wide{width:min(900px,96vw)}
 
 <dialog id="sys">
   <h2>Sistem</h2>
+  <label class="st" style="cursor:pointer"><span>Tampilkan kotak orang di live<br><span class="muted" style="font-weight:400">deteksi berjalan hanya selama live ditonton</span></span><input type="checkbox" id="boxChk" onchange="toggleBoxes(this.checked)" style="width:20px;height:20px"></label>
   <label class="st" style="cursor:pointer"><span>Sembunyikan logo EZVIZ di panel<br><span class="muted" style="font-weight:400">kamera tidak bisa mematikannya; rekaman MP4 tetap berlogo</span></span><input type="checkbox" id="logoChk" onchange="toggleLogo(this.checked)" style="width:20px;height:20px"></label>
   <div id="stats"><div class="empty">memuat…</div></div>
   <div class="meter"><div id="diskMeter" style="width:0"></div></div>
@@ -475,7 +481,7 @@ function renderSys(){
   $('#diskTxt').textContent = d.mounted === false ? 'HDD belum ter-mount'
     : `HDD ${d.free_gb ?? '-'} GB bebas dari ${d.total_gb ?? '-'} GB · rekaman disimpan 14 hari`;
 }
-function openSys(){ renderSys(); $('#logoChk').checked = hideLogo; $('#sys').showModal(); status(); }
+function openSys(){ renderSys(); $('#logoChk').checked = hideLogo; $('#boxChk').checked = showBoxes; $('#sys').showModal(); status(); }
 
 // ---------------------------------------------------------------------------
 // Motion zones: rectangles (fractions of the frame) the detector ignores.
@@ -1237,7 +1243,7 @@ function startMse(){
   const MS = window.ManagedMediaSource || window.MediaSource;
   if(!MS) return false;
 
-  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div></div>';
+  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div><div id="lboxes"></div></div>';
   applyCrop();
   const v = $('#v');
 
@@ -1549,7 +1555,7 @@ function closeMse(){
 function startHls(){
   closeMse();
   const holder = document.getElementById('vwrap');
-  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div></div>';
+  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div><div id="lboxes"></div></div>';
   applyCrop();
   const vid = $('#v');
   const url = '/hls/stream.m3u8';
@@ -1682,6 +1688,36 @@ function toggleLogo(on){
   try{ localStorage.setItem('cctv.logo', on ? 'hide' : 'show'); }catch(e){}
   document.body.classList.toggle('hide-logo', on);
 }
+
+// ---- live person boxes ----------------------------------------------------
+// ptzd detects on its low-latency frame reader only while this asks (every
+// 0.5 s while the live view is on screen), ~1.5 checks a second. Boxes older
+// than 2.5 s are not drawn: a stale box is worse than none.
+let showBoxes = true;
+try{ showBoxes = localStorage.getItem('cctv.boxes') !== 'off'; }catch(e){}
+function toggleBoxes(on){
+  showBoxes = on;
+  try{ localStorage.setItem('cctv.boxes', on ? 'on' : 'off'); }catch(e){}
+  if(!on) drawLiveBoxes([]);
+}
+function drawLiveBoxes(boxes){
+  const el = document.getElementById('lboxes');
+  if(!el) return;
+  el.innerHTML = boxes.map(b => { const [x0, y0, x1, y1] = b.box; return `
+    <div class="lbox" style="left:${x0*100}%;top:${y0*100}%;width:${(x1-x0)*100}%;height:${(y1-y0)*100}%">
+      <span style="${y0 < 0.07 ? 'top:2px;left:2px' : ''}">orang ${Math.round(b.score*100)}%</span></div>`; }).join('');
+}
+let liveBoxBusy = false;
+setInterval(async ()=>{
+  if(!showBoxes || S.mode !== 'live' || document.hidden || liveBoxBusy) return;
+  liveBoxBusy = true;
+  try{
+    const r = await api('/api/live/persons');
+    const fresh = r && r.ok && r.age !== null && r.age < 2.5;
+    drawLiveBoxes(fresh && S.mode === 'live' ? (r.boxes || []) : []);
+  }catch(e){ drawLiveBoxes([]); }
+  finally{ liveBoxBusy = false; }
+}, 500);
 document.querySelectorAll('#ptz button[data-dir]').forEach(b => bindHold(b, b.dataset.dir));
 
 setInterval(()=>{

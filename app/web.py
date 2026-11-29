@@ -1006,6 +1006,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(
                 ptz_raw({"cmd": "home/status"}, timeout=30.0)))
 
+        if path == "/api/live/persons":
+            # person boxes for the live picture; asking keeps detection on
+            return self._send(200, json.dumps(
+                ptz_raw({"cmd": "live/persons"}, timeout=3.0)))
+
         if path == "/api/ptz/track/status":
             return self._send(200, json.dumps(
                 ptz_raw({"cmd": "track/status"}, timeout=5.0)))
