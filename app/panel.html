@@ -1705,7 +1705,7 @@ function drawLiveBoxes(boxes){
   if(!el) return;
   el.innerHTML = boxes.map(b => { const [x0, y0, x1, y1] = b.box; return `
     <div class="lbox" style="left:${x0*100}%;top:${y0*100}%;width:${(x1-x0)*100}%;height:${(y1-y0)*100}%">
-      <span style="${y0 < 0.07 ? 'top:2px;left:2px' : ''}">orang ${Math.round(b.score*100)}%</span></div>`; }).join('');
+      <span style="${y0 < 0.07 ? 'top:2px;left:2px' : ''}">orang</span></div>`; }).join('');
 }
 let liveBoxBusy = false;
 setInterval(async ()=>{
