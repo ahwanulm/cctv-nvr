@@ -250,6 +250,79 @@ def rec_list(limit=200):
     return items[:limit]
 
 
+_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_SEG_RE = re.compile(r"(\d{8}-\d{6})\.mp4")
+
+
+def rec_day(day):
+    """Every segment of one day, oldest first, with its real START time.
+
+    The recorder names each segment after the moment it began
+    (``%Y%m%d-%H%M%S.mp4``), while mtime is when it was last written, i.e. its
+    end. The timeline needs the start, so it comes from the name.
+    """
+    items = []
+    for p in glob.glob(os.path.join(REC_DIR, day, "*.mp4")):
+        m = _SEG_RE.fullmatch(os.path.basename(p))
+        if not m:
+            continue
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if st.st_size < 1024:
+            continue
+        start = datetime.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S")
+        items.append({
+            "file": os.path.relpath(p, REC_DIR),
+            "size": st.st_size,
+            "start": start.strftime("%H:%M:%S"),
+            "start_ts": int(start.timestamp()),
+            "end_ts": int(st.st_mtime),
+            "active": not mp4_closed(p, st.st_size, int(st.st_mtime)),
+        })
+    items.sort(key=lambda x: x["start_ts"])
+    return items
+
+
+def _read_events():
+    try:
+        with open(os.path.join(_HDD, "cctv/motion/events.jsonl"), "r",
+                  encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except Exception:
+            continue
+    return out
+
+
+def days_list(limit=14):
+    """Days that have recordings or motion, newest first, with counts."""
+    counts = {}
+    try:
+        for d in os.listdir(REC_DIR):
+            if _DAY_RE.fullmatch(d):
+                counts.setdefault(d, [0, 0])[0] = len(
+                    glob.glob(os.path.join(REC_DIR, d, "*.mp4")))
+    except OSError:
+        pass
+    for e in _read_events():
+        d = str(e.get("time", ""))[:10]
+        if _DAY_RE.fullmatch(d):
+            counts.setdefault(d, [0, 0])[1] += 1
+    days = sorted(counts, reverse=True)[:limit]
+    return [{"day": d, "clips": counts[d][0], "events": counts[d][1]}
+            for d in days]
+
+
 def motion_info():
     """Motion service status + counters."""
     out = {"active": False, "events": 0, "last": None}
@@ -364,26 +437,21 @@ def ptz(dirname, action="start", speed=5, ms=900):
             "error": f"daemon PTZ tidak berjalan ({PTZ_SOCK})"}
 
 
-def motion_events(limit=20):
-    """Local motion events (preferred), fallback to Ezviz cloud alarms."""
-    ev_file = os.path.join(_HDD, "cctv/motion/events.jsonl")
+def motion_events(limit=20, day=None):
+    """Local motion events (preferred), fallback to Ezviz cloud alarms.
+
+    With ``day`` only that day's local events are returned and there is no
+    cloud fallback: an empty day is a real answer, not a missing detector.
+    """
     items = []
-    try:
-        with open(ev_file, "r", encoding="utf-8") as fh:
-            lines = fh.readlines()[-limit:]
-        for line in reversed(lines):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                e = json.loads(line)
-            except Exception:
-                continue
-            items.append({"time": e.get("time"), "pic": "/motion/" + e.get("img", ""),
-                          "src": "lokal"})
-    except FileNotFoundError:
-        pass
-    if items:
+    events = _read_events()
+    if day:
+        events = [e for e in events if str(e.get("time", "")).startswith(day)]
+    for e in reversed(events[-limit:]):
+        items.append({"time": e.get("time"), "ts": e.get("ts"),
+                      "pic": "/motion/" + e.get("img", ""),
+                      "detail": e.get("detail"), "src": "lokal"})
+    if items or day:
         return items
 
     script = "/opt/cctv/events.py"
@@ -400,792 +468,25 @@ def motion_events(limit=20):
         return []
 
 
-INDEX_HTML = """<!doctype html>
-<html lang="id"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>BRAND</title>
-<style>
-*{box-sizing:border-box}
-body{margin:0;background:#0b0f14;color:#e6edf3;font:14px/1.5 system-ui,sans-serif}
-header{display:flex;align-items:center;gap:12px;padding:12px 16px;background:#111820;border-bottom:1px solid #1f2a36}
-h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.3px}
-.badge{margin-left:auto;font-size:12px;padding:4px 10px;border-radius:99px;background:#1b2733;color:#8b98a5}
-.badge.on{background:#12321f;color:#4ade80}
-.wrap{display:grid;grid-template-columns:1fr 340px;gap:16px;padding:16px;max-width:1500px;margin:0 auto}
-@media(max-width:960px){.wrap{grid-template-columns:1fr}}
-.card{background:#111820;border:1px solid #1f2a36;border-radius:10px;padding:12px}
-video{width:100%;background:#000;border-radius:8px;display:block;aspect-ratio:16/9}
-/* Crop for a camera mounted too high: only the LIVE picture is clipped, the
- * recording keeps the full frame. Policy: opt-in, remembered in localStorage. */
-#vclip{width:100%;height:100%;overflow:hidden}
-#vclip video{width:100%;height:100%;object-fit:contain}
-.lower-btn{background:#1b2733;color:#e6edf3;border:1px solid #2b3a49;border-radius:7px;padding:8px 12px;cursor:pointer;font-size:13px}
-.lower-btn.on{background:#12321f;border-color:#1f5f3a;color:#4ade80}
-h2{font-size:13px;text-transform:uppercase;letter-spacing:.8px;color:#8b98a5;margin:0 0 10px}
-.row{display:flex;gap:8px;flex-wrap:wrap}
-button{background:#1b2733;color:#e6edf3;border:1px solid #2b3a49;border-radius:7px;padding:8px 12px;cursor:pointer;font-size:13px}
-button:hover{background:#243244}
-button.rec{background:#3a1d1d;border-color:#5a2a2a;color:#fca5a5}
-.ptz{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;max-width:220px;margin:8px auto 0}
-.ptz button{padding:12px 0;font-size:16px}
-.stat{display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px dashed #1f2a36;font-size:13px}
-.stat span:last-child{color:#9fb0c0}
-ul{list-style:none;margin:0;padding:0;max-height:300px;overflow:auto}
-li{padding:7px 0;border-bottom:1px solid #182430;font-size:12.5px;display:flex;gap:8px}
-li a{color:#7dd3fc;text-decoration:none}
-li a:hover{text-decoration:underline}
-.small{color:#7d8b99;font-size:11.5px}
-</style></head>
-<body>
-<header><h1>BRAND</h1><span class="badge" id="st">memuat…</span></header>
-<div class="wrap">
-  <div>
-    <div class="card">
-      <div id="vwrap" style="position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:8px;overflow:hidden">
-        <div id="vclip"><video id="v" controls autoplay muted playsinline style="width:100%;height:100%;object-fit:contain;background:#000"></video></div>
-      </div>
-      <div class="row" style="margin-top:10px">
-        <button onclick="snap()">📷 Snapshot</button>
-        <button class="rec" onclick="toggleRec()">⏺ Rekaman</button>
-        <button onclick="switchToHls()" title="pakai HLS kalau video tidak muncul">HLS</button>
-        <button id="cropBtn" class="lower-btn" onclick="toggleCrop()"
-                title="potong bagian atas gambar di layar (rekaman tetap utuh)">⬓ Potong atas</button>
-        <button onclick="loadRec()">🔄 Muat ulang</button>
-      </div>
-      <div class="small" id="msg" style="margin-top:8px"></div>
-    </div>
-    <div class="card" style="margin-top:16px">
-      <h2>Rekaman</h2>
-      <ul id="recs"><li class="small">memuat…</li></ul>
-    </div>
-  </div>
-  <div>
-    <div class="card">
-      <h2>PTZ</h2>
-      <div class="ptz">
-        <span></span>
-        <button onclick="ptz('up')" title="atas">↑</button>
-        <span></span>
-        <button onclick="ptz('left')" title="kiri">←</button>
-        <button onclick="ptzStop()" title="berhenti">■</button>
-        <button onclick="ptz('right')" title="kanan">→</button>
-        <span></span>
-        <button onclick="ptz('down')" title="bawah">↓</button>
-        <span></span>
-      </div>
-      <div class="row" style="margin-top:10px">
-        <button onclick="ptzStop()" style="flex:1">Berhenti</button>
-      </div>
-      <div class="row" style="margin-top:8px">
-        <button id="homeBtn" onclick="ptzHome()" style="flex:2"
-                title="kembali menghadap depan">⟲ Depan</button>
-        <button onclick="homeSave()" style="flex:1"
-                title="simpan posisi sekarang sebagai 'depan'">Simpan</button>
-      </div>
-      <div id="homeState" class="small" style="margin-top:6px"></div>
-      <div class="small" style="margin-top:8px">Tahan tombol arah untuk gerak lebih jauh.</div>
-    </div>
-    <div class="card" style="margin-top:16px">
-      <h2>Status</h2>
-      <div id="stats"><div class="small">memuat…</div></div>
-    </div>
-    <div class="card" style="margin-top:16px">
-      <h2>Deteksi Gerak</h2>
-      <ul id="evts"><li class="small">memuat…</li></ul>
-    </div>
-  </div>
-</div>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
-<script>
-const $ = s => document.querySelector(s);
-function msg(t){ $('#msg').textContent = t; }
-async function api(p, opt){ const r = await fetch(p, opt); return r.json().catch(()=>({})); }
-async function status(){
-  const s = await api('/api/status');
-  const b = $('#st');
-  b.textContent = s.camera ? 'Kamera online' : 'Kamera offline';
-  b.className = 'badge' + (s.camera ? ' on' : '');
-  const m = s.motion || {};
-  $('#stats').innerHTML =
-    `<div class="stat"><span>Kamera</span><span>${s.camera?'online':'offline'}</span></div>
-     <div class="stat"><span>Rekaman</span><span>${s.recorder?'aktif':'mati'}</span></div>
-     <div class="stat"><span>Deteksi gerak</span><span>${m.active?'aktif':'mati'}</span></div>
-     <div class="stat"><span>Total gerakan</span><span>${m.events ?? 0}</span></div>
-     <div class="stat"><span>Gerakan terakhir</span><span>${m.last ?? '-'}</span></div>
-     <div class="stat"><span>File hari ini</span><span>${s.files_today??'-'}</span></div>
-     <div class="stat"><span>Disk bebas</span><span>${s.disk?.free_gb??'-'} GB</span></div>
-     <div class="stat"><span>Total disk</span><span>${s.disk?.total_gb??'-'} GB</span></div>`;
-}
-async function loadRec(){
-  const j = await api('/api/recordings');
-  const ul = $('#recs');
-  if(!j.items || !j.items.length){ ul.innerHTML = '<li class="small">belum ada rekaman</li>'; return; }
-  ul.innerHTML = j.items.map(i =>
-    i.active
-      ? `<li><span>${i.when}</span><span class="small">● sedang direkam (${(i.size/1048576).toFixed(1)} MB)</span></li>`
-      : `<li><span>${i.when}</span><a href="#" onclick="playRec('${i.file}');return false">▶ putar</a><a href="/rec/${i.file}" target="_blank">⬇ ${(i.size/1048576).toFixed(1)} MB</a></li>`).join('');
-}
+# The panel lives in its own file next to this one so it can be edited as HTML.
+# Re-read when its mtime changes, so a deploy needs no restart for UI tweaks.
+PANEL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel.html")
+_panel_cache = {"mtime": None, "html": ""}
 
-// Playback: the first view of a clip needs a one-time HEVC->H.264 conversion
-// (the camera only records HEVC). Show that honestly instead of a broken video.
-let playTimer = null;
-function playRec(file){
-  let box = document.getElementById('playerBox');
-  if(!box){
-    box = document.createElement('div');
-    box.id = 'playerBox';
-    box.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:50;display:flex;align-items:center;justify-content:center;flex-direction:column;padding:20px';
-    box.innerHTML = '<div id="playerMsg" style="color:#fff;font-family:sans-serif;margin-bottom:10px"></div>' +
-      '<video id="playerVid" controls autoplay playsinline style="max-width:96vw;max-height:78vh;background:#000;border-radius:8px"></video>' +
-      '<button onclick="closePlayer()" style="margin-top:14px;padding:8px 18px;border-radius:8px;border:0;background:#444;color:#fff;cursor:pointer">Tutup</button>';
-    document.body.appendChild(box);
-  }
-  document.getElementById('playerBox').style.display = 'flex';
-  const v = document.getElementById('playerVid');
-  const m = document.getElementById('playerMsg');
-  v.removeAttribute('src'); v.load();
-  const url = '/play/' + file;
-  m.textContent = 'memuat video…';
 
-  const attempt = async (n)=>{
-    try{
-      const r = await fetch(url, {method:'HEAD'});
-      if(r.status === 503){
-        const j = await r.clone().json().catch(()=>({}));
-        m.textContent = 'video sedang disiapkan (perlu dikonversi sekali)… ' + (n*4) + ' detik';
-        playTimer = setTimeout(()=>attempt(n+1), 4000);
-        return;
-      }
-      if(!r.ok){
-        m.textContent = 'gagal memuat video (' + r.status + ')';
-        return;
-      }
-      m.textContent = '';
-      v.src = url;
-      v.play().catch(()=>{});
-    }catch(e){
-      m.textContent = 'gagal memuat video: jaringan';
-    }
-  };
-  attempt(1);
-}
-function closePlayer(){
-  if(playTimer){ clearTimeout(playTimer); playTimer = null; }
-  const b = document.getElementById('playerBox');
-  if(b){ const v = document.getElementById('playerVid'); v.pause(); v.removeAttribute('src'); v.load(); b.style.display='none'; }
-}
-async function ptz(d, ms){
-  msg('PTZ '+d+'…');
-  const q = ms ? ('?ms='+ms+'&speed=5') : '?speed=5';
-  try{
-    const r = await api('/api/ptz/'+d+q, {method:'POST'});
-    if(r.ok){ msg('PTZ '+d+' ok'); }
-    else if(r.code === 1310735){ msg('⚠ Kamera sudah di batas atas — pakai ↓ dulu'); }
-    else if(r.code === 1310736){ msg('⚠ Kamera sudah di batas bawah — pakai ↑ dulu'); }
-    else { msg('PTZ gagal: '+(r.error || r.msg || ('kode '+r.code) || 'tidak diketahui')); }
-  }catch(e){ msg('PTZ gagal: jaringan'); }
-}
-async function ptzStop(){
-  const r = await api('/api/ptz/stop', {method:'POST'});
-  msg(r.ok ? 'PTZ berhenti' : 'gagal berhenti');
-}
-// "Look forward" cannot be one camera command on this model: it reports no
-// absolute position, rejects AbsoluteMove and its own home/preset do not land.
-// The daemon therefore steers on the picture and may need several seconds, so
-// the button reports progress instead of hanging silently.
-async function ptzHome(){
-  const btn = document.getElementById('homeBtn');
-  const state = document.getElementById('homeState');
-  const label = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '⏳ menuju depan…';
-  if(state) state.textContent = 'menggerakkan kamera, mengukur, mengulang…';
-  msg('PTZ: menuju posisi depan…');
-  try{
-    const r = await api('/api/ptz/home', {method:'POST'});
-    if(r.ok){
-      msg('PTZ: sudah menghadap depan');
-      if(state) state.textContent = 'di posisi depan ✓';
-    }else if((r.error || '').indexOf('belum ada posisi') === 0){
-      msg('Belum ada posisi depan — arahkan kamera lalu tekan Simpan');
-      if(state) state.textContent = 'belum disimpan';
-    }else{
-      const pct = (typeof r.reached === 'number')
-        ? Math.round((1 - r.reached) * 100) : null;
-      msg('PTZ: mendekati depan' + (pct !== null ? ' ('+pct+'%)' : '')
-          + (r.iterations ? ' setelah '+r.iterations+' langkah' : ''));
-      if(state) state.textContent = 'selisih ' + r.reached +
-        ' (toleransi ' + r.tolerance + ')';
-    }
-  }catch(e){
-    msg('PTZ: gagal menuju depan (jaringan)');
-  }finally{
-    btn.disabled = false;
-    btn.textContent = label;
-  }
-}
-async function homeSave(){
-  const state = document.getElementById('homeState');
-  msg('Menyimpan posisi depan…');
-  try{
-    const r = await api('/api/ptz/home/save', {method:'POST'});
-    if(r.ok){
-      msg('Posisi depan disimpan ' + (r.saved_at || ''));
-      if(state) state.textContent = 'tersimpan ' + (r.saved_at || '');
-    }else{
-      msg('Gagal menyimpan: ' + (r.error || 'tidak diketahui'));
-    }
-  }catch(e){ msg('Gagal menyimpan (jaringan)'); }
-}
-async function homeRefresh(){
-  const state = document.getElementById('homeState');
-  if(!state) return;
-  try{
-    const r = await api('/api/ptz/home/status');
-    if(!r || !r.ok) return;
-    if(!r.saved){ state.textContent = 'posisi depan belum disimpan'; return; }
-    state.textContent = 'selisih dari depan ' + r.ratio +
-        (r.at_home ? ' ✓' : '');
-  }catch(e){}
-}
-// Press and hold to pan: the camera starts moving the moment the button goes
-// down and stops when it comes up. The old version sent one command on release,
-// so nothing happened until you let go, and then it moved for a canned 0.9 s.
-function bindHold(btn, dir){
-  // A tap must still move the camera. Each ONVIF command has ~130 ms of dead
-  // time before the motor starts, so a press that lasted less than that sends
-  // hold+stop back to back and the picture never changes -- which reads as "the
-  // button did nothing" or "it does not follow". Hold every press at least
-  // MIN_HOLD_MS so a tap always produces a visible move.
-  const MIN_HOLD_MS = 450;
-  let armed = false;
-  let pressAt = 0;
-  const start = async (ev)=>{
-    if(ev && ev.preventDefault) ev.preventDefault();
-    if(armed) return;
-    armed = true;
-    pressAt = Date.now();
-    btn.style.background = '#2b6cb0';
-    const r = await api('/api/ptz/'+dir+'?speed=5&hold=1', {method:'POST'});
-    if(!r || !r.ok){
-      armed = false;
-      btn.style.background = '';
-      msg('PTZ gagal: '+((r && r.error) || 'tidak diketahui'));
-    }else{
-      msg('PTZ '+dir+' bergerak…');
-    }
-  };
-  const end = async ()=>{
-    if(!armed) return;
-    armed = false;
-    btn.style.background = '';
-    const held = Date.now() - pressAt;
-    if(held < MIN_HOLD_MS){
-      // let the move actually happen before cancelling it
-      await new Promise(r=>setTimeout(r, MIN_HOLD_MS - held));
-    }
-    await api('/api/ptz/stop', {method:'POST'});
-    msg('PTZ berhenti');
-  };
-  btn.addEventListener('pointerdown', start);
-  // Stop only when the press genuinely ends. 'pointerleave' was here before and
-  // made the camera stop the moment a finger drifted a few pixels off the small
-  // arrow button, which felt like the pan kept dying mid-move.
-  btn.addEventListener('pointerup', end);
-  btn.addEventListener('pointercancel', end);
-  window.addEventListener('pointerup', end);
-  btn.addEventListener('contextmenu', e=>e.preventDefault());
-  btn.addEventListener('dragstart', e=>e.preventDefault());
-}
-async function snap(){
-  msg('mengambil snapshot…');
-  const r = await api('/api/snapshot', {method:'POST'});
-  if(r.url){ msg('snapshot: '+r.url); window.open(r.url,'_blank'); } else { msg('gagal snapshot'); }
-}
-let recOn=false;
-async function toggleRec(){
-  recOn=!recOn;
-  const r = await api('/api/record/'+(recOn?'on':'off'), {method:'POST'});
-  msg(r.ok ? ('rekaman '+(recOn?'manual ON':'kembali otomatis')) : 'gagal');
-}
-async function events(){
-  const j = await api('/api/events');
-  const ul = $('#evts');
-  if(!j.items || !j.items.length){
-    ul.innerHTML = '<li class="small">belum ada gerakan terdeteksi</li>';
-    return;
-  }
-  ul.innerHTML = j.items.slice(0,12).map(e =>
-    `<li><a href="${e.pic||'#'}" target="_blank"><img src="${e.pic||''}" style="width:64px;height:36px;object-fit:cover;border-radius:4px;vertical-align:middle"></a>
-     <span>${e.time||'?'}</span><span class="small">${e.src||''}</span></li>`).join('');
-}
-// ---------------------------------------------------------------------------
-// Live view.
-//
-// HLS was the original approach, but HLS has a latency floor of ~1.5 s because
-// the player can only start on a finished segment. Ezviz's app feels instant
-// because it does NOT use HLS - it streams over WebRTC/P2P.
-//
-// So the primary player here is go2rtc's MSE (Media Source Extensions) over a
-// WebSocket, which measured ~0.05 s median latency on this box. If the browser
-// can't do MSE (iOS Safari), fall back to HLS.
-// ---------------------------------------------------------------------------
-let livePlayer = null;
+def panel_html():
+    try:
+        mtime = os.path.getmtime(PANEL_FILE)
+        if mtime != _panel_cache["mtime"]:
+            with open(PANEL_FILE, "r", encoding="utf-8") as fh:
+                _panel_cache["html"] = fh.read().replace("BRAND", BRAND)
+            _panel_cache["mtime"] = mtime
+    except OSError:
+        return "<!doctype html><title>CCTV</title><p>panel.html tidak ditemukan</p>"
+    return _panel_cache["html"]
 
-// Minimal MSE client for go2rtc: WebSocket -> MediaSource.
-// Written inline so the page's Basic auth applies (an iframe would trigger a
-// second login prompt and can't send the Authorization header itself).
-// Minimal MSE client for go2rtc: WebSocket -> MediaSource.
-// Written inline so the page's Basic auth applies (an iframe would trigger a
-// second login prompt and can't send the Authorization header itself).
-//
-// Design rules, each one learned from a real misdiagnosed bug:
-//
-//  1. NEVER drop a WebSocket fragment. Every fragment is a slice of one
-//     continuous fMP4 timeline; dropping one leaves a hole and the decoder
-//     stalls with a full buffer and never recovers ("freezes for a moment").
-//  2. Retry play(). Autoplay is refused while the element has no data, and a
-//     single play() at sourceopen leaves the clock parked at 0s forever while
-//     the buffer grows normally.
-//  3. Trim only data the player has already passed, and only when a LOT of it
-//     has piled up. Trimming near the playback position makes the browser jump.
-//  4. Correct latency with playbackRate, never with a seek. A seek is visible.
-//     Only a genuine multi-second lag (backgrounded tab) justifies a jump.
-//  5. If the backlog becomes absurd, reconnect cleanly instead of corrupting
-//     the timeline.
-function startMse(){
-  const holder = document.getElementById('vwrap');
-  if(!holder) return false;
-  const MS = window.ManagedMediaSource || window.MediaSource;
-  if(!MS) return false;
 
-  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline style="width:100%;height:100%;object-fit:contain;background:#000"></video></div>';
-  applyCrop();
-  const v = $('#v');
-
-  // go2rtc encodes H.264 High profile level 4.1 = avc1.640029. Announcing a
-  // Baseline string here makes the decoder reject slices exactly when the
-  // bitrate rises (movement), which froze the picture.
-  const MIMES = [
-    'video/mp4; codecs="avc1.640029"',
-    'video/mp4; codecs="avc1.64002A"',
-    'video/mp4; codecs="avc1.640032"',
-    'video/mp4; codecs="avc1.64001F"',
-    'video/mp4; codecs="avc1.640028"',
-    'video/mp4; codecs="avc1.42E01E"',
-  ];
-  const mime = MIMES.find(m => MS.isTypeSupported(m)) || MIMES[0];
-
-  const ms = new MS();
-  let sb = null;
-  let ws = null;
-  let closed = false;
-  const queue = [];              // fragments waiting for the SourceBuffer
-  let lastData = Date.now();     // last fragment arrival
-  let lastAdv = Date.now();      // last time the clock advanced
-  let lastPos = 0;
-  let pingTimer = null;
-
-  // ---- buffer -> SourceBuffer pump -----------------------------------------
-  function pump(){
-    if(closed || !sb || sb.updating || !queue.length) return;
-    const frag = queue[0];
-    try{
-      sb.appendBuffer(frag);
-      queue.shift();
-    }catch(e){
-      if(e && e.name === 'QuotaExceededError'){
-        // Buffer full: free space behind the playhead and retry once. Dropping
-        // the fragment would break the timeline, so it stays queued.
-        try{ trimOld(true); }catch(_){}
-        try{ sb.appendBuffer(frag); queue.shift(); }catch(_){}
-      }else{
-        queue.shift();   // genuinely undecodable
-      }
-    }
-  }
-
-  function ranges(){
-    const out = [];
-    if(!sb) return out;
-    try{
-      for(let i=0;i<sb.buffered.length;i++) out.push([sb.buffered.start(i), sb.buffered.end(i)]);
-    }catch(e){}
-    return out;
-  }
-
-  function edge(){
-    const r = ranges();
-    return r.length ? r[r.length - 1][1] : null;
-  }
-
-  function bufferedSize(){
-    const r = ranges();
-    if(!r.length) return 0;
-    return r[r.length - 1][1] - r[0][0];
-  }
-
-  // Remove only what lies well behind the playhead.
-  //
-  // Works on the CONTINUOUS timeline too (one range): that is now the normal
-  // case, and without handling it the buffer grows without limit -- a CCTV tab
-  // left open for hours would eat all memory.
-  // Guard against a buffer collapse, measured on this exact stream.
-  //
-  // This used to trim whenever more than MAX_BUFFER was buffered, cutting only
-  // TRIM_BEHIND behind the playhead. Instrumented in Chrome: with ranges
-  // [[0, 8.8]] and currentTime 8.61, remove(0, 6.61) left the SourceBuffer with
-  // NO ranges at all. The clock then sat at 8.77 with readyState 2 forever,
-  // fragments kept arriving at 9.9+, and the watchdog restarted the player --
-  // which is the black-then-grey picture the user saw. A trim this close behind
-  // the playhead is what triggers it.
-  //
-  // So: only trim when the backlog is genuinely huge (a backgrounded tab), cut
-  // well behind the playhead, and afterwards verify the clock is still inside a
-  // buffered range. If it is not, jump it to the surviving range instead of
-  // leaving it stranded in a hole.
-  function rescuePlayhead(){
-    if(!sb) return;
-    const r = ranges();
-    if(!r.length) return;
-    const ct = v.currentTime;
-    for(const [s0, e0] of r){
-      if(ct >= s0 - 0.25 && ct <= e0) return;    // already fine
-    }
-    // Stranded: resume at the closest range instead of stalling forever.
-    let target = null;
-    for(const [s0, e0] of r){
-      if(e0 > ct){ target = s0 + 0.05; break; }
-    }
-    if(target === null) target = r[r.length - 1][0] + 0.05;
-    try{
-      v.currentTime = Math.max(0, target);
-      v.play().catch(()=>{});
-    }catch(e){}
-  }
-
-  function trimOld(force){
-    if(!sb || sb.updating) return;
-    const r = ranges();
-    if(!r.length) return;
-    const first = r[0];
-    if(!force && bufferedSize() < MAX_BUFFER) return;
-    const keepUntil = v.currentTime - TRIM_BEHIND;   // never touch recent video
-    const cutTo = Math.min(keepUntil, first[1]);
-    if(cutTo <= first[0] + 5.0) return;              // nothing worth cutting
-    const once = ()=>{ sb.removeEventListener('updateend', once); rescuePlayhead(); };
-    try{
-      sb.addEventListener('updateend', once);
-      sb.remove(first[0], cutTo);
-    }catch(e){
-      try{ sb.removeEventListener('updateend', once); }catch(_){}
-    }
-  }
-
-  // ---- MediaSource ---------------------------------------------------------
-  ms.addEventListener('sourceopen', ()=>{
-    try{
-      sb = ms.addSourceBuffer(mime);
-      sb.mode = 'segments';
-      sb.addEventListener('updateend', ()=>{ pump(); });
-      sb.addEventListener('error', ()=>{
-        if(closed) return;
-        msg('decode error, memulihkan…');
-        closeMse();
-        setTimeout(()=>{ if(!livePlayer) startMse(); }, 800);
-      });
-    }catch(e){ msg('codec tidak didukung browser'); return; }
-
-    connect();
-  });
-
-  function connect(){
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    ws = new WebSocket(proto + '://' + location.host + '/go2rtc/api/ws?src=h6c_mse');
-    ws.binaryType = 'arraybuffer';
-
-    ws.onopen = ()=>{
-      ws.send(JSON.stringify({type:'mse', value: mime}));
-      msg('');
-    };
-
-    ws.onmessage = (ev)=>{
-      if(typeof ev.data === 'string'){
-        // go2rtc's codec confirmation; nothing to do
-        return;
-      }
-      lastData = Date.now();
-
-      // ~60 s of backlog means the tab was suspended or the network died hard.
-      // Reconnecting is the only sane recovery; dropping fragments would leave
-      // a hole in the timeline.
-      if(queue.length > 600){
-        if(!closed){
-          msg('stream tertinggal jauh, menyambung ulang…');
-          closeMse();
-          setTimeout(()=>{ if(!livePlayer) startMse(); }, 1000);
-        }
-        return;
-      }
-      queue.push(new Uint8Array(ev.data));
-      pump();
-    };
-
-    ws.onclose = ()=>{
-      socketDied();
-    };
-    ws.onerror = ()=>{};
-
-    // ------------------------------------------------------------------
-    // Keepalive.
-    //
-    // A viewer only RECEIVES data, so nothing travels upstream and a proxy (or
-    // the browser) may consider the socket idle and drop it. go2rtc answers
-    // WebSocket-level PING with PONG (verified), so send one every 15 s. This
-    // is what stops the periodic "reconnect" that restarted the video timeline
-    // and looked like a freeze.
-    // ------------------------------------------------------------------
-    clearInterval(pingTimer);
-    pingTimer = setInterval(()=>{
-      if(closed || !ws || ws.readyState !== 1) return;
-      try{ ws.send('{"type":"ping"}'); }catch(e){}
-    }, 15000);
-  }
-
-  // One place that decides what to do when the socket dies, so the watchdog and
-  // onclose cannot both restart the player at the same time.
-  let restarting = false;
-  function socketDied(){
-    if(closed || restarting) return;
-    restarting = true;
-    msg('menyambung ulang stream…');
-    setTimeout(()=>{
-      if(closed) return;
-      closeMse();
-      if(!livePlayer) startMse();
-    }, 1500);
-  }
-
-  // ---- make the picture actually run --------------------------------------
-  // Autoplay is refused while there is no data yet, which is exactly the state
-  // at sourceopen. Keep asking until the clock moves.
-  let playTries = 0;
-  function ensurePlaying(){
-    if(closed) return;
-    if(!v.paused && v.currentTime > 0) return;
-    try{ v.play().catch(()=>{}); }catch(e){}
-    if(++playTries < 60) setTimeout(ensurePlaying, 500);
-  }
-  v.addEventListener('loadeddata', ()=>{ playTries = 0; ensurePlaying(); });
-  v.addEventListener('canplay', ()=>{ playTries = 0; ensurePlaying(); });
-  v.addEventListener('stalled', ()=>{ playTries = 0; ensurePlaying(); });
-
-  // ---- latency control -----------------------------------------------------
-  // Only correct real lag. Small drift is absorbed by the buffer on purpose:
-  // chasing it constantly is what makes a stream look like it stutters.
-  const NUDGE_AT = 3.0;      // seconds of lag before playing faster
-  const JUMP_AT = 12.0;      // seconds of lag before jumping to the edge
-  const MAX_BUFFER = 30.0;   // trim only past this much backlog (backgrounded tab)
-  const TRIM_BEHIND = 12.0;  // and cut well behind the playhead, never 2 s
-
-  const chase = setInterval(()=>{
-    if(closed || !sb) return;
-    const e = edge();
-    if(e === null) return;
-
-    const left = e - v.currentTime;
-
-    if(left > JUMP_AT){
-      // Genuinely far behind (backgrounded tab, long network stall).
-      try{ v.currentTime = Math.max(e - 1.0, 0); }catch(_){}
-      return;
-    }
-    if(left > NUDGE_AT){
-      if(v.playbackRate !== 1.05) v.playbackRate = 1.05;
-    }else if(left < NUDGE_AT - 1.0){
-      if(v.playbackRate !== 1.0) v.playbackRate = 1.0;
-    }
-    if(bufferedSize() > MAX_BUFFER) trimOld();
-  }, 2000);
-
-  // ---- stall watchdog ------------------------------------------------------
-  // The camera drops its RTSP session a few times an hour; the socket can stay
-  // open with no data. Without this the picture would sit frozen forever.
-  const STALL_MS = 8000;
-  let reconnects = 0;
-  const wd = setInterval(()=>{
-    if(closed) return;
-    const now = Date.now();
-    if(Math.abs(v.currentTime - lastPos) >= 0.05){
-      lastPos = v.currentTime;
-      lastAdv = now;
-    }
-    const noData = now - lastData > STALL_MS;
-    const stuck = now - lastAdv > STALL_MS;
-    if(noData || stuck){
-      // A stuck clock in front of buffered data is not a dead socket: the
-      // playhead is stranded in a hole. Rescue it in place; reconnecting throws
-      // away the timeline and shows black, which is a much worse outcome.
-      if(bufferedSize() > 0.5){
-        rescuePlayhead();
-        lastAdv = now;
-        return;
-      }
-      if(reconnects >= 8){ msg('stream tidak stabil, muat ulang halaman'); return; }
-      reconnects++;
-      socketDied();
-    }
-  }, 1000);
-
-  // ---- start ---------------------------------------------------------------
-  if('ManagedMediaSource' in window){
-    v.disableRemotePlayback = true;
-    v.srcObject = ms;
-  }else{
-    v.src = URL.createObjectURL(ms);
-  }
-  ensurePlaying();
-
-  livePlayer = {kind:'mse', video:v, ws, close(){
-    closed = true;
-    try{ clearInterval(chase); }catch(e){}
-    try{ clearInterval(wd); }catch(e){}
-    try{ clearInterval(pingTimer); }catch(e){}
-    try{ if(sb && ms.readyState === 'open'){ ms.endOfStream(); } }catch(e){}
-    try{ if(ws) ws.close(); }catch(e){}
-  }};
-  msg('live: MSE (latency rendah)');
-  return true;
-}
-
-function closeMse(){
-  if(livePlayer && livePlayer.close) livePlayer.close();
-  livePlayer = null;
-}
-
-function startHls(){
-  closeMse();
-  const v = $('#v');
-  const holder = document.getElementById('vwrap');
-  if(holder && !holder.querySelector('video')){
-    holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline style="width:100%;height:100%;object-fit:contain;background:#000"></video></div>';
-  applyCrop();
-  }
-  const vid = $('#v');
-  const url = '/hls/stream.m3u8';
-  if(vid.canPlayType('application/vnd.apple.mpegurl')){
-    vid.src = url; vid.play().catch(()=>{}); return;
-  }
-  if(window.Hls && Hls.isSupported()){
-    const hls = new Hls({
-      liveDurationInfinity:true,
-      lowLatencyMode:false,
-      liveSyncDurationCount:1,
-      liveMaxLatencyDurationCount:3,
-      maxLiveSyncPlaybackRate:1.2,
-      manifestLoadingMaxRetry:10,
-      manifestLoadingRetryDelay:1000,
-      levelLoadingMaxRetry:10,
-      fragLoadingMaxRetry:10,
-      fragLoadingRetryDelay:500,
-      maxBufferLength:3,
-      maxMaxBufferLength:4,
-      backBufferLength:0
-    });
-    hls.loadSource(url);
-    hls.attachMedia(vid);
-    let recovered = 0;
-    hls.on(Hls.Events.ERROR, (e, d)=>{
-      if(!d.fatal) return;
-      if(d.type === Hls.ErrorTypes.NETWORK_ERROR && recovered < 20){
-        recovered++; msg('menyambung ulang stream… ('+recovered+')');
-        setTimeout(()=>hls.startLoad(), 1500);
-      } else if(d.type === Hls.ErrorTypes.MEDIA_ERROR && recovered < 20){
-        recovered++; msg('memulihkan decoder…');
-        hls.recoverMediaError();
-      } else {
-        msg('stream terputus, muat ulang halaman');
-      }
-    });
-    hls.on(Hls.Events.MANIFEST_PARSED, ()=>{ msg(''); vid.play().catch(()=>{}); });
-  } else {
-    vid.src = url; vid.play().catch(()=>{});
-  }
-}
-
-function startLive(){
-  // MSE needs MediaSource; iOS Safari doesn't have it, so use HLS there.
-  const canMse = typeof window.MediaSource !== 'undefined' ||
-                 typeof window.ManagedMediaSource !== 'undefined';
-  if(canMse && startMse()) return;
-  startHls();
-  msg('live: HLS (mode kompatibel)');
-}
-
-function switchToHls(){
-  startHls();
-  msg('live: beralih ke HLS');
-}
-
-// ---- crop the top of the LIVE picture -------------------------------------
-// The H6C is mounted high on a wall: measured vertical brightness (8 bands,
-// top->bottom) 142 166 167 154 142 131 121 112, so the bright empty ceiling
-// fills the upper half and the room is squeezed into the bottom. Tilting the
-// motor down for 3.2 s only moved that bias from 37 to 25 -- the motor is
-// already at its bottom limit -- so the mount, not PTZ, is the cause.
-//
-// Therefore the fix is presentation only: clip the top of the live element.
-// Recording is a separate ffmpeg pipeline and keeps the full frame.
-let cropPct = 0;
-
-function applyCrop(){
-  const clip = document.getElementById('vclip');
-  const btn = document.getElementById('cropBtn');
-  if(!clip) return;
-  if(cropPct <= 0){
-    clip.style.clipPath = '';
-    clip.style.transform = '';
-    clip.style.transformOrigin = '';
-  }else{
-    // Anchor the BOTTOM (where the room is) and zoom in, so the ceiling leaves
-    // the frame. A uniform scale keeps the picture undistorted; overflow on
-    // #vwrap hides whatever spills out.
-    const keep = 1 - cropPct / 100;
-    clip.style.transformOrigin = 'bottom center';
-    clip.style.transform = `scale(${(1 / keep).toFixed(4)})`;
-    clip.style.clipPath = '';
-  }
-  if(btn){
-    btn.classList.toggle('on', cropPct > 0);
-    btn.textContent = cropPct > 0 ? `⬓ Potong atas ${cropPct}%` : '⬓ Potong atas';
-  }
-}
-
-function toggleCrop(){
-  const steps = [0, 15, 25, 35, 50];
-  const i = steps.indexOf(cropPct);
-  cropPct = steps[(i + 1) % steps.length];
-  try{ localStorage.setItem('cctv.crop', String(cropPct)); }catch(e){}
-  applyCrop();
-  msg(cropPct > 0 ? `tampilan: atas dipotong ${cropPct}%` : 'tampilan: penuh');
-}
-status(); loadRec(); events();
-startLive();
-setInterval(status, 15000); setInterval(loadRec, 30000); setInterval(events, 20000);
-setInterval(homeRefresh, 30000);
-homeRefresh();
-try{
-  const c = parseInt(localStorage.getItem('cctv.crop') || '0', 10);
-  if([0,15,25,35,50].indexOf(c) >= 0) cropPct = c;
-}catch(e){}
-applyCrop();
-document.querySelectorAll('.ptz button[title="atas"], .ptz button[title="bawah"], .ptz button[title="kiri"], .ptz button[title="kanan"]').forEach(b=>{
-  const map = {atas:'up', bawah:'down', kiri:'left', kanan:'right'};
-  b.removeAttribute('onclick');
-  bindHold(b, map[b.getAttribute('title')]);
-});
-</script>
-</body></html>"""
+MANUAL_MARK = "/opt/cctv/manual-record"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1313,8 +614,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._need_auth()
 
         if path == "/":
-            html = INDEX_HTML.replace("BRAND", BRAND)
-            return self._send(200, html, "text/html; charset=utf-8")
+            return self._send(200, panel_html(), "text/html; charset=utf-8")
 
         if path == "/api/status":
             streams = go2rtc_streams()
@@ -1332,18 +632,38 @@ class Handler(BaseHTTPRequestHandler):
                 "camera": cam, "recorder": rec_active,
                 "files_today": files_today, "disk": disk_info(),
                 "motion": motion_info(),
+                "manual_record": os.path.exists(MANUAL_MARK),
             }))
 
         if path == "/api/ptz/home/status":
             return self._send(200, json.dumps(
                 ptz_raw({"cmd": "home/status"}, timeout=30.0)))
 
+        qs = urllib.parse.parse_qs(u.query)
+
+        def qint(name, default, lo, hi):
+            try:
+                return max(lo, min(int(qs.get(name, [default])[0]), hi))
+            except ValueError:
+                return default
+
+        day = qs.get("day", [""])[0]
+        if day and not _DAY_RE.fullmatch(day):
+            return self._send(400, json.dumps({"error": "day harus YYYY-MM-DD"}))
+
         if path == "/api/recordings":
-            limit = int(urllib.parse.parse_qs(u.query).get("limit", ["200"])[0])
+            if day:
+                return self._send(200, json.dumps({"items": rec_day(day)}))
+            limit = qint("limit", 200, 1, 2000)
             return self._send(200, json.dumps({"items": rec_list(limit)}))
 
+        if path == "/api/days":
+            return self._send(200, json.dumps({"items": days_list()}))
+
         if path == "/api/events":
-            return self._send(200, json.dumps({"items": motion_events()}))
+            limit = qint("limit", 20, 1, 2000)
+            return self._send(200, json.dumps(
+                {"items": motion_events(limit, day or None)}))
 
         if path.startswith("/motion/"):
             name = os.path.basename(path[8:])

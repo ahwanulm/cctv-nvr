@@ -1,0 +1,1327 @@
+<!doctype html>
+<html lang="id"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BRAND</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+/* Tokens. Light by default; dark follows the OS (CCTV is often checked at night). */
+:root{
+  --bg:#FFFFFF; --panel:#F1F2F4; --card:#FFFFFF; --ink:#111316; --muted:#5A606A;
+  --line:#E3E5E9; --chip:#E3E5E9; --track:#C9CDD3; --accent:#F59E0B; --rec:#DC2626; --ok:#16A34A;
+  --inv-bg:#111316; --inv-ink:#FFFFFF;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#0E1013; --panel:#171A1F; --card:#1D2127; --ink:#E8EAED; --muted:#9AA1AB;
+    --line:#2A2F36; --chip:#252A31; --track:#4A525C; --accent:#F5A524; --rec:#EF4444; --ok:#34D17A;
+    --inv-bg:#E8EAED; --inv-ink:#111316;
+  }
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;background:var(--bg);color:var(--ink)}
+body{font:14px/1.45 'Plus Jakarta Sans',system-ui,sans-serif}
+button{font:inherit;color:inherit}
+a{color:inherit}
+.app{display:flex;min-height:100vh}
+
+/* ---- rail ---------------------------------------------------------------- */
+.rail{flex:0 0 76px;display:flex;flex-direction:column;align-items:center;gap:10px;padding:22px 0}
+.logo{font-weight:800;font-size:11px;line-height:1.2;letter-spacing:.02em;margin-bottom:28px;text-align:center;max-width:64px}
+.rail .ic{width:44px;height:44px;border-radius:12px;border:0;background:transparent;display:flex;
+  align-items:center;justify-content:center;cursor:pointer;text-decoration:none}
+.rail .ic:hover{background:var(--panel)}
+.rail .ic.on{background:var(--inv-bg);color:var(--inv-ink)}
+.rail .spacer{flex:1}
+
+/* ---- main panel ------------------------------------------------------------ */
+main.main{flex:999 1 640px;min-width:0;margin:14px 0;padding:18px 22px 14px;border-radius:22px;
+  background:var(--panel);display:flex;flex-direction:column;gap:14px}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.pill{padding:9px 16px;border-radius:999px;border:0;background:transparent;font-weight:600;
+  font-size:13px;cursor:pointer;min-height:40px}
+.pill.on{background:var(--inv-bg);color:var(--inv-ink);font-weight:700}
+.pill.light{background:var(--card);font-weight:700;display:inline-flex;align-items:center;gap:8px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);display:inline-block;flex:none}
+.dot.red{background:var(--rec)} .dot.ok{background:var(--ok)}
+.ml{margin-left:auto}
+
+/* ---- stage --------------------------------------------------------------- */
+.stage{position:relative;aspect-ratio:16/9;border-radius:16px;overflow:hidden;background:#000;color:#fff}
+#vwrap,#pv{position:absolute;inset:0;width:100%;height:100%}
+#vwrap{overflow:hidden}
+/* Crop for a camera mounted too high: only the LIVE picture is scaled, the
+ * recording keeps the full frame. Remembered per browser. */
+#vclip{width:100%;height:100%;overflow:hidden}
+#vclip video,#pv{width:100%;height:100%;object-fit:contain;background:#000;display:block}
+.scrim{position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(180deg,rgba(0,0,0,.35) 0%,rgba(0,0,0,0) 20%,rgba(0,0,0,0) 62%,rgba(0,0,0,.62) 100%)}
+.ov{position:absolute;display:flex;gap:6px;align-items:center}
+.tl-ov{top:12px;left:14px;font-size:12px;font-weight:700}
+.tr-ov{top:10px;right:12px}
+.chip{padding:4px 9px;border-radius:6px;background:rgba(0,0,0,.45);border:0;color:#fff;font-size:12px;font-weight:700}
+.chip.live{background:var(--rec)}
+.chip.play{background:#fff;color:#111316}
+button.chip{cursor:pointer;min-height:28px}
+.ovb{width:40px;height:40px;border-radius:10px;border:0;background:rgba(0,0,0,.4);color:#fff;
+  cursor:pointer;display:flex;align-items:center;justify-content:center;position:relative}
+.ovb:hover{background:rgba(0,0,0,.6)}
+.ovb.on{background:var(--accent);color:#111316}
+.ovb.recon{background:var(--rec);color:#fff}
+.ovb .badge{position:absolute;right:-4px;top:-6px;padding:0 5px;border-radius:6px;background:var(--accent);
+  color:#111316;font-size:10px;font-weight:800;line-height:16px}
+.bottom{position:absolute;left:16px;right:16px;bottom:12px}
+.ttl{font-weight:700;font-size:13px}
+.clock{font-size:13px;opacity:.9;font-variant-numeric:tabular-nums}
+.center-msg{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);padding:10px 16px;border-radius:10px;
+  background:rgba(0,0,0,.6);font-weight:600;text-align:center;max-width:80%}
+.center-msg:empty{display:none}
+
+/* playback controls */
+.pc{display:flex;align-items:center;gap:4px;margin-top:8px}
+.pc .t{font-size:13px;font-variant-numeric:tabular-nums;min-width:100px}
+.pc .mid{display:flex;gap:2px;margin:0 auto}
+.pc .end{min-width:100px;display:flex;justify-content:flex-end;gap:2px}
+.cb{width:40px;height:40px;border:0;background:transparent;color:#fff;cursor:pointer;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:800}
+.cb:hover{background:rgba(255,255,255,.14)}
+.cb.big{background:#fff;color:#111316}
+.seek{width:100%;margin:10px 0 0;accent-color:#fff;height:18px}
+
+/* PTZ pad on the picture */
+.ptz{position:absolute;right:14px;bottom:14px;display:grid;grid-template-columns:repeat(3,48px);gap:6px;
+  padding:8px;border-radius:16px;background:rgba(0,0,0,.35);backdrop-filter:blur(6px)}
+.ptz button{width:48px;height:48px;border-radius:12px;border:0;background:rgba(255,255,255,.14);color:#fff;
+  cursor:pointer;display:flex;align-items:center;justify-content:center;touch-action:none;user-select:none}
+.ptz button:hover{background:rgba(255,255,255,.24)}
+.ptz button.held{background:var(--accent);color:#111316}
+.ptz .home{background:#fff;color:#111316}
+.ptz .home:disabled{opacity:.6}
+.ptz .save{grid-column:1/4;width:auto;height:32px;font-size:12px;font-weight:700}
+.ptz-state{grid-column:1/4;font-size:11px;text-align:center;opacity:.9;min-height:16px}
+
+/* ---- day row + timeline --------------------------------------------------- */
+.dayrow{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.dayrow b{font-weight:800}
+.muted{color:var(--muted);font-size:13px}
+.seg{display:inline-flex;padding:3px;border-radius:12px;background:var(--chip)}
+.seg button{min-height:36px;padding:0 14px;border:0;border-radius:9px;background:transparent;font-size:12px;
+  font-weight:600;cursor:pointer}
+.seg button.on{background:var(--inv-bg);color:var(--inv-ink);font-weight:700}
+.tl{position:relative;padding-top:20px;user-select:none}
+.tl-labels{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.tl-bar{position:relative;height:22px;margin-top:6px;border-radius:5px;background:var(--chip);overflow:hidden;cursor:pointer}
+.tl-run{position:absolute;top:0;height:22px;background:var(--track)}
+.tl-run.live{background:var(--rec);opacity:.55}
+.tl-tick{position:absolute;top:0;width:3px;height:22px;background:var(--accent);pointer-events:none}
+.tl-head{position:absolute;top:20px;width:2px;height:28px;background:var(--ink);pointer-events:none}
+.tl-head span{position:absolute;bottom:30px;left:1px;transform:translateX(-50%);padding:2px 7px;border-radius:5px;
+  background:var(--inv-bg);color:var(--inv-ink);font-size:11px;font-weight:700;white-space:nowrap}
+.legend{display:flex;flex-wrap:wrap;gap:14px;margin-top:8px;font-size:12px;color:var(--muted)}
+.legend i{display:inline-block;width:14px;height:8px;margin-right:6px;vertical-align:middle;border-radius:2px}
+
+/* clip groups */
+.strip{display:flex;gap:14px;overflow-x:auto;padding:4px 2px 8px;scroll-snap-type:x proximity}
+.grp{flex:0 0 150px;border:0;background:transparent;padding:0;cursor:pointer;text-align:center;scroll-snap-align:start}
+.thumb{position:relative;display:block;height:84px;border-radius:10px;overflow:hidden;background:var(--track)}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb .t{position:absolute;left:6px;top:6px;padding:1px 6px;border-radius:4px;background:rgba(0,0,0,.6);color:#fff;
+  font-size:11px;font-weight:700}
+.thumb .ph{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--muted)}
+.grp.on .thumb{outline:2px solid var(--ink);outline-offset:2px}
+.grp .n{display:block;margin-top:6px;font-size:12px;font-weight:700}
+.clips{display:flex;flex-wrap:wrap;gap:6px}
+.clips:empty{display:none}
+.clip{min-height:36px;padding:0 12px;border-radius:9px;border:1px solid var(--line);background:var(--card);
+  font-size:12px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px;font-variant-numeric:tabular-nums}
+.clip.on{background:var(--inv-bg);color:var(--inv-ink);border-color:var(--inv-bg)}
+.clip.rec{color:var(--rec);cursor:default}
+.clip .m{width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.foot{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:auto}
+.zb{width:36px;height:36px;border:0;background:transparent;cursor:pointer;border-radius:8px;display:flex;align-items:center;justify-content:center}
+.zb:hover{background:var(--chip)}
+.zoomlbl{font-size:12px;font-weight:700;min-width:44px;text-align:center}
+#msg{font-size:12px;color:var(--muted)}
+
+/* ---- feed ---------------------------------------------------------------- */
+.feed{flex:1 1 300px;min-width:0;max-width:360px;padding:22px 18px 14px 22px;display:flex;flex-direction:column;gap:14px}
+.feed h2{margin:0;font-size:22px;font-weight:800;letter-spacing:-.01em}
+.days{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;text-align:center}
+.day{display:flex;flex-direction:column;align-items:center;padding:6px 0;border-radius:10px;border:0;background:transparent;cursor:pointer}
+.day:hover{background:var(--panel)}
+.day .w{font-size:10px;font-weight:600;color:var(--muted)}
+.day .n{font-size:15px;font-weight:800}
+.day .d{width:4px;height:4px;margin-top:2px;border-radius:50%;background:var(--track)}
+.day .d.has{background:var(--accent)}
+.day.on{background:var(--inv-bg);color:var(--inv-ink)}
+.day.on .w{color:inherit;opacity:.8}
+.day:disabled{opacity:.35;cursor:default}
+.list{display:flex;flex-direction:column;border-top:1px solid var(--line);overflow:auto;max-height:calc(100vh - 210px)}
+.ev{display:flex;align-items:center;gap:12px;padding:10px 0;border:0;border-bottom:1px solid var(--line);
+  background:transparent;text-align:left;cursor:pointer;width:100%}
+.ev:hover .et{text-decoration:underline}
+.ev .thumb{flex:none;width:96px;height:56px;border-radius:9px}
+.ev.on .thumb{outline:2px solid var(--ink);outline-offset:2px}
+.ev .et{font-weight:700;font-size:13px}
+.ev .es{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.empty{padding:18px 0;color:var(--muted);font-size:13px}
+
+/* ---- system dialog ---------------------------------------------------------- */
+dialog{border:0;border-radius:18px;padding:22px;background:var(--card);color:var(--ink);width:min(420px,92vw)}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+dialog h2{margin:0 0 12px;font-size:18px}
+.st{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px}
+.st span:last-child{font-weight:700}
+.meter{height:8px;border-radius:4px;background:var(--chip);margin-top:12px;overflow:hidden}
+.meter div{height:8px;background:var(--accent)}
+.dbtn{margin-top:16px;width:100%;min-height:44px;border-radius:12px;border:0;background:var(--inv-bg);color:var(--inv-ink);font-weight:700;cursor:pointer}
+
+/* ---- phone ------------------------------------------------------------------- */
+@media (max-width: 900px){
+  .app{flex-direction:column}
+  .rail{flex:none;flex-direction:row;padding:10px 16px;gap:6px;position:sticky;top:0;z-index:5;background:var(--bg)}
+  .logo{margin:0 auto 0 0}
+  .rail .spacer{display:none}
+  main.main{margin:0 8px;padding:12px;border-radius:18px}
+  .feed{max-width:none;padding:16px}
+  .list{max-height:none}
+  /* the picture is ~210 px tall here: a compact pad, "save" lives in Sistem */
+  .ptz{grid-template-columns:repeat(3,38px);gap:3px;padding:5px;right:8px;bottom:8px}
+  .ptz button{width:38px;height:38px}
+  .ptz .save,.ptz-state{display:none}
+  .logo{max-width:none}
+  .tr-ov .ovb{width:36px;height:36px}
+  .pc .t,.pc .end{min-width:0}
+}
+</style></head>
+<body>
+<div class="app">
+  <nav class="rail" aria-label="Menu utama">
+    <div class="logo">BRAND</div>
+    <a class="ic on" href="#" aria-label="Live dan rekaman" title="Live dan rekaman" onclick="goLive();return false">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11 12 4l9 7v9H3z"/></svg></a>
+    <a class="ic" href="#feed" aria-label="Gerakan" title="Gerakan">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16V11a6 6 0 1 1 12 0v5l2 2H4z"/><path d="M10 21h4"/></svg></a>
+    <button class="ic" type="button" aria-label="Sistem dan penyimpanan" title="Sistem" onclick="openSys()">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="6" rx="1.5"/><rect x="3" y="13" width="18" height="6" rx="1.5"/><path d="M7 8h.01M7 16h.01"/></svg></button>
+    <div class="spacer"></div>
+  </nav>
+
+  <main class="main">
+    <div class="bar">
+      <button type="button" class="pill on" id="tabAll" onclick="setFilter('all')">Semua</button>
+      <button type="button" class="pill" id="tabMot" onclick="setFilter('motion')">Hanya gerakan</button>
+      <span class="ml"></span>
+      <span class="pill light" id="camChip"><span class="dot" id="camDot"></span><span id="camTxt">memuat…</span></span>
+      <button type="button" class="pill light" id="liveBtn" onclick="goLive()" hidden><span class="dot red"></span>Kembali ke Live</button>
+    </div>
+
+    <div class="stage" id="stage">
+      <div id="vwrap"><div id="vclip"><video id="v" autoplay muted playsinline></video></div></div>
+      <video id="pv" playsinline hidden></video>
+      <div class="scrim"></div>
+
+      <div class="ov tl-ov">
+        <span class="chip live" id="modeChip">LIVE</span>
+        <button type="button" class="chip" id="kindChip" onclick="toggleKind()" title="ganti mode stream (HLS kalau video tidak muncul)">MSE</button>
+      </div>
+      <div class="ov tr-ov">
+        <button type="button" class="ovb" id="cropBtn" onclick="toggleCrop()" aria-label="Potong atas" title="potong bagian atas gambar (rekaman tetap utuh)">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2v14h14M2 6h14v14"/></svg><span class="badge" id="cropBadge" hidden></span></button>
+        <button type="button" class="ovb" id="recBtn" onclick="toggleRec()" aria-label="Rekam manual" title="rekam manual">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg></button>
+        <button type="button" class="ovb" id="dlBtn" onclick="downloadClip()" aria-label="Unduh klip" title="unduh klip asli (HEVC)" hidden>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg></button>
+        <button type="button" class="ovb" onclick="snap()" aria-label="Ambil foto" title="snapshot">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button>
+        <button type="button" class="ovb on" id="ptzBtn" onclick="togglePtz()" aria-label="Tampilkan kontrol PTZ" title="kontrol arah kamera">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m12 7-2 2h4zM12 17l-2-2h4zM7 12l2-2v4zM17 12l-2-2v4z"/></svg></button>
+      </div>
+
+      <div class="center-msg" id="smsg"></div>
+
+      <div class="bottom">
+        <div class="ttl" id="ttl">BRAND</div>
+        <div class="clock" id="clock">--</div>
+        <div id="pctl" hidden>
+          <input class="seek" id="seek" type="range" min="0" max="120" step="0.1" value="0" aria-label="Posisi putar">
+          <div class="pc">
+            <span class="t" id="ptime">00:00 / 00:00</span>
+            <div class="mid">
+              <button type="button" class="cb" onclick="stepClip(-1)" aria-label="Klip sebelumnya"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 5v14M18 6l-9 6 9 6z"/></svg></button>
+              <button type="button" class="cb" onclick="skip(-10)" aria-label="Mundur 10 detik">−10</button>
+              <button type="button" class="cb big" id="ppBtn" onclick="playPause()" aria-label="Putar atau jeda"><svg id="ppIco" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5v14l12-7z" fill="currentColor"/></svg></button>
+              <button type="button" class="cb" onclick="skip(10)" aria-label="Maju 10 detik">+10</button>
+              <button type="button" class="cb" onclick="stepClip(1)" aria-label="Klip berikutnya"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 5v14M6 6l9 6-9 6z"/></svg></button>
+            </div>
+            <span class="end">
+              <button type="button" class="cb" id="rateBtn" onclick="cycleRate()" aria-label="Kecepatan putar">1×</button>
+              <button type="button" class="cb" onclick="fullscreen()" aria-label="Layar penuh"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div class="ptz" id="ptz">
+        <span></span>
+        <button type="button" data-dir="up" aria-label="Atas"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></button>
+        <span></span>
+        <button type="button" data-dir="left" aria-label="Kiri"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
+        <button type="button" class="home" id="homeBtn" onclick="ptzHome()" aria-label="Hadap depan" title="kembali menghadap depan"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11 12 4l9 7"/><path d="M6 10v10h12V10"/></svg></button>
+        <button type="button" data-dir="right" aria-label="Kanan"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+        <span></span>
+        <button type="button" data-dir="down" aria-label="Bawah"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+        <span></span>
+        <button type="button" class="save" onclick="homeSave()" title="simpan posisi sekarang sebagai 'depan'">Simpan sbg depan</button>
+        <div class="ptz-state" id="homeState"></div>
+      </div>
+    </div>
+
+    <div class="dayrow">
+      <b id="dayTitle">Hari ini</b>
+      <span class="muted" id="dayCount"></span>
+      <div class="seg ml" role="group" aria-label="Tampilan strip">
+        <button type="button" class="on" id="segRec" onclick="setStrip('rec')">Rekaman HDD</button>
+        <button type="button" id="segPic" onclick="setStrip('pic')">Foto gerakan</button>
+      </div>
+    </div>
+
+    <div class="tl" id="tl">
+      <div class="tl-labels" id="tlLabels"></div>
+      <div class="tl-bar" id="tlBar" title="klik untuk memutar rekaman pada jam itu"></div>
+      <div class="tl-head" id="tlHead" hidden><span id="tlHeadT"></span></div>
+      <div class="legend">
+        <span><i style="background:var(--track)"></i>Terekam</span>
+        <span><i style="background:var(--accent);width:3px;height:12px"></i>Gerakan</span>
+        <span><i style="background:var(--chip);border:1px solid var(--track)"></i>Celah</span>
+      </div>
+    </div>
+
+    <div class="strip" id="strip"></div>
+    <div class="clips" id="clips"></div>
+
+    <div class="foot">
+      <button type="button" class="zb" onclick="zoom(-1)" aria-label="Perkecil timeline"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M20 20l-4-4"/></svg></button>
+      <span class="zoomlbl" id="zoomLbl">24 jam</span>
+      <button type="button" class="zb" onclick="zoom(1)" aria-label="Perbesar timeline"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M11 8v6M20 20l-4-4"/></svg></button>
+      <span class="ml" id="msg"></span>
+    </div>
+  </main>
+
+  <aside class="feed" id="feed">
+    <div style="display:flex;align-items:center"><h2>Gerakan</h2><span class="muted ml" id="feedCount"></span></div>
+    <div class="days" id="days"></div>
+    <div class="list" id="evts"><div class="empty">memuat…</div></div>
+  </aside>
+</div>
+
+<dialog id="sys">
+  <h2>Sistem</h2>
+  <div id="stats"><div class="empty">memuat…</div></div>
+  <div class="meter"><div id="diskMeter" style="width:0"></div></div>
+  <div class="muted" id="diskTxt" style="margin-top:6px"></div>
+  <div class="st" style="margin-top:14px;align-items:center;gap:10px">
+    <span>Posisi depan PTZ<br><span class="muted" id="homeState2" style="font-weight:400"></span></span>
+    <button type="button" class="pill light" style="border:1px solid var(--line)" onclick="homeSave()">Simpan posisi sekarang</button>
+  </div>
+  <button type="button" class="dbtn" onclick="document.getElementById('sys').close()">Tutup</button>
+</dialog>
+
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+function msg(t){ $('#msg').textContent = t || ''; }
+function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+async function api(p, opt){ const r = await fetch(p, opt); return r.json().catch(()=>({})); }
+const pad2 = n => String(n).padStart(2, '0');
+function ymd(d){ return d.getFullYear() + '-' + pad2(d.getMonth()+1) + '-' + pad2(d.getDate()); }
+function hms(sec){ sec = Math.max(0, Math.floor(sec)); return pad2(Math.floor(sec/3600)) + ':' + pad2(Math.floor(sec%3600/60)) + ':' + pad2(sec%60); }
+function mmss(sec){ sec = Math.max(0, Math.floor(sec||0)); return pad2(Math.floor(sec/60)) + ':' + pad2(sec%60); }
+// "HH:MM:SS" or "YYYY-MM-DD HH:MM:SS" -> seconds since midnight (box-local time)
+function sod(s){ const t = String(s||'').slice(-8).split(':').map(Number); return t[0]*3600 + t[1]*60 + (t[2]||0); }
+const HARI = ['Min','Sen','Sel','Rab','Kam','Jum','Sab'];
+const BULAN = ['Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+const S = {
+  mode: 'live',            // 'live' | 'play'
+  day: ymd(new Date()),
+  clips: [],               // recordings of S.day, oldest first
+  events: [],              // motion events of S.day, newest first
+  days: {},                // day -> {clips, events}
+  cur: -1,                 // index into S.clips while playing
+  hour: null,              // selected hour in the strip
+  strip: 'rec',            // 'rec' | 'pic'
+  filter: 'all',           // 'all' | 'motion'
+  span: 24,                // timeline window in hours
+  center: null,            // timeline window centre, seconds since midnight
+  evSel: null,
+};
+const SPANS = [24, 12, 6, 3, 1];
+const isToday = () => S.day === ymd(new Date());
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+let lastStatus = {};
+async function status(){
+  const s = await api('/api/status');
+  lastStatus = s;
+  $('#camDot').className = 'dot ' + (s.camera ? 'ok' : 'red');
+  $('#camTxt').textContent = s.camera ? 'Kamera online' : 'Kamera offline';
+  const rb = $('#recBtn');
+  rb.classList.toggle('recon', !!s.manual_record);
+  rb.title = s.manual_record ? 'rekam manual AKTIF — klik untuk kembali ke jadwal' : 'rekam manual';
+  if($('#sys').open) renderSys();
+}
+function renderSys(){
+  const s = lastStatus, m = s.motion || {}, d = s.disk || {};
+  const rows = [
+    ['Kamera', s.camera ? 'online' : 'offline'],
+    ['Perekam', s.recorder ? 'aktif' : 'mati'],
+    ['Rekam manual', s.manual_record ? 'aktif' : 'mati (terjadwal)'],
+    ['Deteksi gerak', m.active ? 'aktif' : 'mati'],
+    ['Total gerakan', m.events ?? 0],
+    ['Gerakan terakhir', m.last ?? '-'],
+    ['File hari ini', s.files_today ?? '-'],
+  ];
+  $('#stats').innerHTML = rows.map(r => `<div class="st"><span>${esc(r[0])}</span><span>${esc(r[1])}</span></div>`).join('');
+  const used = d.total_gb ? Math.round((1 - d.free_gb / d.total_gb) * 100) : 0;
+  $('#diskMeter').style.width = used + '%';
+  $('#diskTxt').textContent = d.mounted === false ? 'HDD belum ter-mount'
+    : `HDD ${d.free_gb ?? '-'} GB bebas dari ${d.total_gb ?? '-'} GB · rekaman disimpan 14 hari`;
+}
+function openSys(){ renderSys(); $('#sys').showModal(); status(); }
+
+// ---------------------------------------------------------------------------
+// Day data
+// ---------------------------------------------------------------------------
+async function loadDays(){
+  const j = await api('/api/days');
+  S.days = {};
+  (j.items || []).forEach(d => S.days[d.day] = d);
+  renderDays();
+}
+function renderDays(){
+  const today = new Date();
+  const out = [];
+  for(let i = 6; i >= 0; i--){
+    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+    const k = ymd(d), info = S.days[k];
+    const has = info && (info.clips || info.events);
+    out.push(`<button type="button" class="day${k === S.day ? ' on' : ''}" ${has || i === 0 ? '' : 'disabled'}
+      onclick="selectDay('${k}')" aria-label="${HARI[d.getDay()]} ${d.getDate()} ${BULAN[d.getMonth()]}">
+      <span class="w">${HARI[d.getDay()]}</span><span class="n">${d.getDate()}</span>
+      <span class="d${info && info.events ? ' has' : ''}"></span></button>`);
+  }
+  $('#days').innerHTML = out.join('');
+}
+async function loadDay(){
+  const day = S.day;
+  const [r, e] = await Promise.all([
+    api('/api/recordings?day=' + day),
+    api('/api/events?limit=2000&day=' + day),
+  ]);
+  if(day !== S.day) return;       // the user picked another day meanwhile
+  S.clips = r.items || [];
+  S.events = e.items || [];
+  S.clips.forEach(c => { c.s = sod(c.start); c.motion = 0; });
+  S.events.forEach(ev => {
+    ev.s = sod(ev.time);
+    const c = clipAt(ev.s);
+    if(c) c.motion++;
+  });
+  renderDayHeader(); renderTimeline(); renderStrip(); renderClips(); renderEvents();
+}
+function selectDay(k){
+  if(k === S.day) return;
+  S.day = k; S.hour = null; S.center = null; S.evSel = null;
+  renderDays(); loadDay();
+}
+function renderDayHeader(){
+  const [y, mo, d] = S.day.split('-').map(Number);
+  const dt = new Date(y, mo - 1, d);
+  $('#dayTitle').textContent = (isToday() ? 'Hari ini, ' : HARI[dt.getDay()] + ', ') + d + ' ' + BULAN[mo - 1];
+  $('#dayCount').textContent = `${S.clips.length} klip · ${S.events.length} gerakan`;
+  $('#feedCount').textContent = S.events.length ? S.events.length + ' kejadian' : '';
+}
+function clipAt(s){
+  // segments are ~120 s; a clip "covers" s if it started at most 125 s before
+  for(let i = S.clips.length - 1; i >= 0; i--){
+    const c = S.clips[i];
+    if(c.s <= s && s < c.s + 125) return c;
+    if(c.s < s - 125) break;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Timeline
+// ---------------------------------------------------------------------------
+function win(){
+  const span = S.span * 3600;
+  let c = S.center;
+  if(c === null) c = isToday() ? nowSod() - span / 2 + Math.min(span * 0.08, 1800) : 43200;
+  if(S.span === 24) c = 43200;
+  let w0 = Math.max(0, Math.min(c - span / 2, 86400 - span));
+  return [w0, w0 + span];
+}
+function nowSod(){ const d = new Date(); return d.getHours()*3600 + d.getMinutes()*60 + d.getSeconds(); }
+function renderTimeline(){
+  const [w0, w1] = win(), span = w1 - w0;
+  const pct = s => ((s - w0) / span * 100);
+  // labels
+  const n = 6, lab = [];
+  for(let i = 0; i <= n; i++){ const s = w0 + span * i / n; lab.push(`<span>${hms(Math.min(s, 86399)).slice(0, 5)}</span>`); }
+  $('#tlLabels').innerHTML = lab.join('');
+  // merge contiguous segments into runs so a full day is a handful of elements
+  const runs = [];
+  let filtered = S.filter === 'motion' ? S.clips.filter(c => c.motion) : S.clips;
+  for(const c of filtered){
+    const e = c.active ? Math.max(c.s + 5, isToday() ? nowSod() : c.s + 120) : c.s + Math.max(5, Math.min(130, c.end_ts - c.start_ts));
+    const last = runs[runs.length - 1];
+    if(last && c.s - last.e < 10 && last.live === !!c.active) last.e = Math.max(last.e, e);
+    else runs.push({s: c.s, e, live: !!c.active});
+  }
+  const html = [];
+  for(const r of runs){
+    if(r.e < w0 || r.s > w1) continue;
+    const l = Math.max(0, pct(r.s)), w = Math.max(0.15, Math.min(100, pct(r.e)) - l);
+    html.push(`<div class="tl-run${r.live ? ' live' : ''}" style="left:${l}%;width:${w}%"></div>`);
+  }
+  for(const ev of S.events){
+    if(ev.s < w0 || ev.s > w1) continue;
+    html.push(`<div class="tl-tick" style="left:${pct(ev.s)}%"></div>`);
+  }
+  $('#tlBar').innerHTML = html.join('');
+  $('#zoomLbl').textContent = S.span + ' jam';
+  renderHead();
+}
+function headSod(){
+  if(S.mode === 'play' && S.clips[S.cur]) return S.clips[S.cur].s + ($('#pv').currentTime || 0);
+  return isToday() ? nowSod() : null;
+}
+function renderHead(){
+  const s = headSod(), h = $('#tlHead');
+  const [w0, w1] = win();
+  if(s === null || s < w0 || s > w1){ h.hidden = true; return; }
+  h.hidden = false;
+  h.style.left = ((s - w0) / (w1 - w0) * 100) + '%';
+  $('#tlHeadT').textContent = S.mode === 'play' ? hms(s) : 'LIVE';
+}
+$('#tlBar').addEventListener('click', ev => {
+  const r = ev.currentTarget.getBoundingClientRect();
+  const [w0, w1] = win();
+  const s = w0 + (ev.clientX - r.left) / r.width * (w1 - w0);
+  const c = clipAt(s);
+  if(!c){ msg('tidak ada rekaman pada ' + hms(s).slice(0, 5)); return; }
+  playClip(S.clips.indexOf(c), s - c.s);
+});
+function zoom(d){
+  const i = Math.max(0, Math.min(SPANS.length - 1, SPANS.indexOf(S.span) + d));
+  if(S.center === null){ const h = headSod(); if(h !== null) S.center = h; }
+  S.span = SPANS[i];
+  renderTimeline();
+}
+
+// ---------------------------------------------------------------------------
+// Strip: clips grouped by hour, or the motion photos
+// ---------------------------------------------------------------------------
+function setStrip(k){
+  S.strip = k;
+  $('#segRec').classList.toggle('on', k === 'rec');
+  $('#segPic').classList.toggle('on', k === 'pic');
+  renderStrip(); renderClips();
+}
+function setFilter(f){
+  S.filter = f;
+  $('#tabAll').classList.toggle('on', f === 'all');
+  $('#tabMot').classList.toggle('on', f === 'motion');
+  renderTimeline(); renderStrip(); renderClips();
+}
+const PH = '<span class="ph"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h12l4-3v14l-4-3H3z"/></svg></span>';
+function renderStrip(){
+  const el = $('#strip');
+  if(S.strip === 'pic'){
+    if(!S.events.length){ el.innerHTML = '<div class="empty">belum ada foto gerakan hari ini</div>'; return; }
+    el.innerHTML = S.events.slice(0, 120).map((ev, i) => `
+      <button type="button" class="grp${S.evSel === i ? ' on' : ''}" onclick="playEvent(${i})">
+        <span class="thumb"><img loading="lazy" src="${esc(ev.pic)}" alt=""><span class="t">${esc(String(ev.time).slice(11, 19))}</span></span>
+        <span class="n">putar</span></button>`).join('');
+    return;
+  }
+  const hours = {};
+  for(const c of S.clips){
+    if(S.filter === 'motion' && !c.motion) continue;
+    const h = Math.floor(c.s / 3600);
+    (hours[h] = hours[h] || {h, n: 0, m: 0, pic: null}).n++;
+  }
+  for(const ev of S.events){
+    const g = hours[Math.floor(ev.s / 3600)];
+    if(g){ g.m++; if(!g.pic) g.pic = ev.pic; }
+  }
+  const list = Object.values(hours).sort((a, b) => b.h - a.h);
+  if(!list.length){ el.innerHTML = '<div class="empty">' + (S.filter === 'motion' ? 'tidak ada klip dengan gerakan' : 'belum ada rekaman') + '</div>'; return; }
+  el.innerHTML = list.map(g => `
+    <button type="button" class="grp${S.hour === g.h ? ' on' : ''}" onclick="selectHour(${g.h})">
+      <span class="thumb">${g.pic ? `<img loading="lazy" src="${esc(g.pic)}" alt="">` : PH}<span class="t">${pad2(g.h)}:00</span></span>
+      <span class="n">${g.n} klip${g.m ? ' · ' + g.m + ' gerakan' : ''}</span></button>`).join('');
+}
+function selectHour(h){
+  S.hour = S.hour === h ? null : h;
+  if(S.hour !== null){ S.span = 1; S.center = h * 3600 + 1800; }
+  renderTimeline(); renderStrip(); renderClips();
+}
+function renderClips(){
+  const el = $('#clips');
+  if(S.strip !== 'rec' || S.hour === null){ el.innerHTML = ''; return; }
+  el.innerHTML = S.clips.map((c, i) => ({c, i}))
+    .filter(x => Math.floor(x.c.s / 3600) === S.hour && (S.filter === 'all' || x.c.motion))
+    .map(({c, i}) => c.active
+      ? `<span class="clip rec"><span class="dot red"></span>${c.start.slice(0, 5)} sedang direkam</span>`
+      : `<button type="button" class="clip${S.mode === 'play' && S.cur === i ? ' on' : ''}" onclick="playClip(${i}, 0)"
+          title="${(c.size / 1048576).toFixed(1)} MB">${c.motion ? '<span class="m"></span>' : ''}${c.start.slice(0, 5)}</button>`).join('');
+}
+
+// ---------------------------------------------------------------------------
+// Feed
+// ---------------------------------------------------------------------------
+function evLabel(ev){
+  const d = String(ev.detail || '');
+  const f = d.match(/fill=([\d.]+)/);
+  return f ? 'fill ' + Number(f[1]).toFixed(2).replace('.', ',') : (ev.src === 'cloud' ? 'alarm cloud' : 'gerakan');
+}
+function renderEvents(){
+  const el = $('#evts');
+  if(!S.events.length){ el.innerHTML = '<div class="empty">belum ada gerakan terdeteksi</div>'; return; }
+  el.innerHTML = S.events.slice(0, 300).map((ev, i) => `
+    <button type="button" class="ev${S.evSel === i ? ' on' : ''}" onclick="playEvent(${i})">
+      <span class="thumb"><img loading="lazy" src="${esc(ev.pic)}" alt=""></span>
+      <span style="display:flex;flex-direction:column;min-width:0">
+        <span class="et">Gerakan terdeteksi</span>
+        <span class="es">${esc(evLabel(ev))}</span>
+        <span class="es">${esc(String(ev.time || '?').slice(11, 19))}</span>
+      </span></button>`).join('');
+}
+function playEvent(i){
+  const ev = S.events[i];
+  if(!ev) return;
+  S.evSel = i;
+  renderEvents(); if(S.strip === 'pic') renderStrip();
+  const c = clipAt(ev.s);
+  if(!c){ msg('rekaman untuk gerakan ini tidak ditemukan'); return; }
+  if(c.active){ msg('gerakan ini masih di segmen yang sedang direkam — coba lagi ±2 menit'); return; }
+  // start a few seconds before the trigger so the subject is seen entering
+  playClip(S.clips.indexOf(c), Math.max(0, ev.s - c.s - 3));
+}
+
+// ---------------------------------------------------------------------------
+// Playback in the main stage
+//
+// The first view of a clip needs a one-time HEVC->H.264 conversion (the camera
+// only records HEVC). Say so honestly instead of showing a broken video.
+// ---------------------------------------------------------------------------
+let playTimer = null;
+function setMode(m){
+  S.mode = m;
+  const play = m === 'play';
+  $('#pv').hidden = !play;
+  $('#vwrap').style.visibility = play ? 'hidden' : '';
+  $('#pctl').hidden = !play;
+  $('#ptz').hidden = play || !ptzShown;
+  $('#ptzBtn').hidden = play;
+  $('#cropBtn').hidden = play;
+  $('#recBtn').hidden = play;
+  $('#kindChip').hidden = play;
+  $('#dlBtn').hidden = !play;
+  $('#liveBtn').hidden = !play;
+  const mc = $('#modeChip');
+  mc.textContent = play ? 'PUTAR ULANG' : 'LIVE';
+  mc.className = 'chip ' + (play ? 'play' : 'live');
+  document.querySelector('.rail .ic').classList.toggle('on', !play);
+}
+function playClip(i, offset){
+  const c = S.clips[i];
+  if(!c) return;
+  if(c.active){ msg('segmen ini masih direkam'); return; }
+  if(playTimer){ clearTimeout(playTimer); playTimer = null; }
+  if(S.mode !== 'play') closeMse();
+  setMode('play');
+  S.cur = i;
+  S.hour = Math.floor(c.s / 3600);
+  renderStrip(); renderClips(); renderHead();
+  const v = $('#pv'), m = $('#smsg');
+  v.pause(); v.removeAttribute('src'); v.load();
+  $('#seek').value = 0;
+  $('#ttl').textContent = CAM_TITLE + ' · ' + S.day;
+  $('#clock').textContent = c.start;
+  const url = '/play/' + c.file;
+  m.textContent = 'memuat video…';
+  const attempt = async (n)=>{
+    if(S.cur !== i || S.mode !== 'play') return;
+    try{
+      const r = await fetch(url, {method:'HEAD'});
+      if(r.status === 503){
+        m.textContent = 'video sedang disiapkan (dikonversi sekali)… ' + (n*4) + ' detik';
+        playTimer = setTimeout(()=>attempt(n+1), 4000);
+        return;
+      }
+      if(r.status === 409){ m.textContent = 'segmen masih direkam, coba lagi nanti'; return; }
+      if(!r.ok){ m.textContent = 'gagal memuat video (' + r.status + ')'; return; }
+      m.textContent = '';
+      v.src = url;
+      v.playbackRate = RATES[rateI];
+      v.addEventListener('loadedmetadata', ()=>{
+        if(offset > 0 && offset < v.duration) v.currentTime = offset;
+        v.playbackRate = RATES[rateI];
+        v.play().catch(()=>{});
+      }, {once:true});
+    }catch(e){ m.textContent = 'gagal memuat video: jaringan'; }
+  };
+  attempt(1);
+}
+function goLive(){
+  if(playTimer){ clearTimeout(playTimer); playTimer = null; }
+  const v = $('#pv'); v.pause(); v.removeAttribute('src'); v.load();
+  $('#smsg').textContent = '';
+  S.cur = -1;
+  if(S.day !== ymd(new Date())){ S.day = ymd(new Date()); S.hour = null; S.center = null; renderDays(); loadDay(); }
+  setMode('live');
+  $('#ttl').textContent = CAM_TITLE;
+  renderClips(); renderHead();
+  if(!livePlayer) startLive();
+}
+function playPause(){ const v = $('#pv'); if(v.paused) v.play().catch(()=>{}); else v.pause(); }
+function skip(d){ const v = $('#pv'); if(v.duration) v.currentTime = Math.max(0, Math.min(v.duration - 0.2, v.currentTime + d)); }
+function stepClip(d){
+  let i = S.cur + d;
+  while(S.clips[i] && (S.clips[i].active || (S.filter === 'motion' && !S.clips[i].motion))) i += d;
+  if(S.clips[i]) playClip(i, 0); else msg(d > 0 ? 'ini klip terakhir hari ini' : 'ini klip pertama hari ini');
+}
+const RATES = [1, 2, 4];
+let rateI = 0;
+function cycleRate(){ rateI = (rateI + 1) % RATES.length; $('#pv').playbackRate = RATES[rateI]; $('#rateBtn').textContent = RATES[rateI] + '×'; }
+function fullscreen(){ const st = $('#stage'); (document.fullscreenElement ? document.exitFullscreen() : (st.requestFullscreen || st.webkitRequestFullscreen).call(st)); }
+function downloadClip(){ const c = S.clips[S.cur]; if(c) window.open('/rec/' + c.file, '_blank'); }
+(function wirePlayer(){
+  const v = $('#pv'), sk = $('#seek');
+  const ico = on => $('#ppIco').innerHTML = on
+    ? '<rect x="6" y="5" width="4" height="14" fill="currentColor"/><rect x="14" y="5" width="4" height="14" fill="currentColor"/>'
+    : '<path d="M7 5v14l12-7z" fill="currentColor"/>';
+  v.addEventListener('play', ()=>ico(true));
+  v.addEventListener('pause', ()=>ico(false));
+  v.addEventListener('timeupdate', ()=>{
+    if(S.mode !== 'play') return;
+    if(v.duration){ sk.max = v.duration; if(!sk.matches(':active')) sk.value = v.currentTime; }
+    $('#ptime').textContent = mmss(v.currentTime) + ' / ' + mmss(v.duration);
+    const c = S.clips[S.cur];
+    if(c) $('#clock').textContent = hms(c.s + v.currentTime);
+    renderHead();
+  });
+  sk.addEventListener('input', ()=>{ if(v.duration) v.currentTime = Number(sk.value); });
+  // an NVR plays on: continue with the next clip of the day
+  v.addEventListener('ended', ()=> stepClip(1));
+})();
+
+// ---------------------------------------------------------------------------
+// PTZ
+// ---------------------------------------------------------------------------
+let ptzShown = true;
+function togglePtz(){
+  ptzShown = !ptzShown;
+  try{ localStorage.setItem('cctv.ptz', ptzShown ? '1' : '0'); }catch(e){}
+  $('#ptz').hidden = !ptzShown || S.mode === 'play';
+  $('#ptzBtn').classList.toggle('on', ptzShown);
+}
+// The pad on the picture and the Sistem dialog both show where "front" is.
+function setHome(t){ $('#homeState').textContent = t; $('#homeState2').textContent = t; }
+async function ptzStop(){
+  const r = await api('/api/ptz/stop', {method:'POST'});
+  msg(r.ok ? 'PTZ berhenti' : 'gagal berhenti');
+}
+// "Look forward" cannot be one camera command on this model: it reports no
+// absolute position, rejects AbsoluteMove and its own home/preset do not land.
+// The daemon therefore steers on the picture and may need several seconds, so
+// the button reports progress instead of hanging silently.
+async function ptzHome(){
+  const btn = $('#homeBtn');
+  btn.disabled = true;
+  setHome('menuju depan…');
+  msg('PTZ: menuju posisi depan…');
+  try{
+    const r = await api('/api/ptz/home', {method:'POST'});
+    if(r.ok){
+      msg('PTZ: sudah menghadap depan');
+      setHome('di posisi depan ✓');
+    }else if((r.error || '').indexOf('belum ada posisi') === 0){
+      msg('Belum ada posisi depan — arahkan kamera lalu tekan Simpan');
+      setHome('belum disimpan');
+    }else{
+      const pct = (typeof r.reached === 'number') ? Math.round((1 - r.reached) * 100) : null;
+      msg('PTZ: mendekati depan' + (pct !== null ? ' ('+pct+'%)' : '')
+          + (r.iterations ? ' setelah '+r.iterations+' langkah' : ''));
+      setHome('selisih ' + r.reached + ' (tol ' + r.tolerance + ')');
+    }
+  }catch(e){
+    msg('PTZ: gagal menuju depan (jaringan)');
+  }finally{
+    btn.disabled = false;
+  }
+}
+async function homeSave(){
+  msg('Menyimpan posisi depan…');
+  try{
+    const r = await api('/api/ptz/home/save', {method:'POST'});
+    if(r.ok){
+      msg('Posisi depan disimpan ' + (r.saved_at || ''));
+      setHome('tersimpan ' + (r.saved_at || ''));
+    }else{
+      msg('Gagal menyimpan: ' + (r.error || 'tidak diketahui'));
+    }
+  }catch(e){ msg('Gagal menyimpan (jaringan)'); }
+}
+async function homeRefresh(){
+  try{
+    const r = await api('/api/ptz/home/status');
+    if(!r || !r.ok) return;
+    if(!r.saved){ setHome('posisi depan belum disimpan'); return; }
+    setHome('selisih dari depan ' + r.ratio + (r.at_home ? ' ✓' : ''));
+  }catch(e){}
+}
+// Press and hold to pan: the camera starts moving the moment the button goes
+// down and stops when it comes up.
+function bindHold(btn, dir){
+  // A tap must still move the camera. Each ONVIF command has ~130 ms of dead
+  // time before the motor starts, so a press that lasted less than that sends
+  // hold+stop back to back and the picture never changes -- which reads as "the
+  // button did nothing" or "it does not follow". Hold every press at least
+  // MIN_HOLD_MS so a tap always produces a visible move.
+  const MIN_HOLD_MS = 450;
+  let armed = false;
+  let pressAt = 0;
+  const start = async (ev)=>{
+    if(ev && ev.preventDefault) ev.preventDefault();
+    if(armed) return;
+    armed = true;
+    pressAt = Date.now();
+    btn.classList.add('held');
+    const r = await api('/api/ptz/'+dir+'?speed=5&hold=1', {method:'POST'});
+    if(!r || !r.ok){
+      armed = false;
+      btn.classList.remove('held');
+      msg('PTZ gagal: '+((r && r.error) || 'tidak diketahui'));
+    }else{
+      msg('PTZ '+dir+' bergerak…');
+    }
+  };
+  const end = async ()=>{
+    if(!armed) return;
+    armed = false;
+    btn.classList.remove('held');
+    const held = Date.now() - pressAt;
+    if(held < MIN_HOLD_MS){
+      // let the move actually happen before cancelling it
+      await new Promise(r=>setTimeout(r, MIN_HOLD_MS - held));
+    }
+    await api('/api/ptz/stop', {method:'POST'});
+    msg('PTZ berhenti');
+  };
+  btn.addEventListener('pointerdown', start);
+  // Stop only when the press genuinely ends. 'pointerleave' made the camera
+  // stop the moment a finger drifted a few pixels off the small arrow button.
+  btn.addEventListener('pointerup', end);
+  btn.addEventListener('pointercancel', end);
+  window.addEventListener('pointerup', end);
+  btn.addEventListener('contextmenu', e=>e.preventDefault());
+  btn.addEventListener('dragstart', e=>e.preventDefault());
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot / manual record
+// ---------------------------------------------------------------------------
+async function snap(){
+  msg('mengambil snapshot…');
+  if(S.mode === 'play'){
+    // a still of the clip being played, made in the browser
+    const v = $('#pv'), c = document.createElement('canvas');
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    if(!c.width){ msg('video belum siap'); return; }
+    c.getContext('2d').drawImage(v, 0, 0);
+    const a = document.createElement('a');
+    a.href = c.toDataURL('image/jpeg', 0.92);
+    a.download = 'cctv-' + S.day + '-' + $('#clock').textContent.replace(/:/g, '') + '.jpg';
+    a.click(); msg('foto disimpan');
+    return;
+  }
+  const r = await api('/api/snapshot', {method:'POST'});
+  if(r.url){ msg('snapshot: '+r.url); window.open(r.url,'_blank'); } else { msg('gagal snapshot'); }
+}
+async function toggleRec(){
+  const on = !lastStatus.manual_record;
+  const r = await api('/api/record/'+(on?'on':'off'), {method:'POST'});
+  msg(r.ok ? ('rekaman '+(on?'manual ON':'kembali terjadwal')) : 'gagal');
+  status();
+}
+
+// ---------------------------------------------------------------------------
+// Live view.
+//
+// HLS has a latency floor of ~1.5 s because the player can only start on a
+// finished segment. The primary player is go2rtc's MSE over a WebSocket,
+// which measured ~0.05 s median latency on this box. If the browser can't do
+// MSE (iOS Safari), fall back to HLS.
+// ---------------------------------------------------------------------------
+let livePlayer = null;
+
+// Minimal MSE client for go2rtc: WebSocket -> MediaSource.
+// Written inline so the page's Basic auth applies (an iframe would trigger a
+// second login prompt and can't send the Authorization header itself).
+//
+// Design rules, each one learned from a real misdiagnosed bug:
+//
+//  1. NEVER drop a WebSocket fragment. Every fragment is a slice of one
+//     continuous fMP4 timeline; dropping one leaves a hole and the decoder
+//     stalls with a full buffer and never recovers ("freezes for a moment").
+//  2. Retry play(). Autoplay is refused while the element has no data, and a
+//     single play() at sourceopen leaves the clock parked at 0s forever while
+//     the buffer grows normally.
+//  3. Trim only data the player has already passed, and only when a LOT of it
+//     has piled up. Trimming near the playback position makes the browser jump.
+//  4. Correct latency with playbackRate, never with a seek. A seek is visible.
+//     Only a genuine multi-second lag (backgrounded tab) justifies a jump.
+//  5. If the backlog becomes absurd, reconnect cleanly instead of corrupting
+//     the timeline.
+function startMse(){
+  const holder = document.getElementById('vwrap');
+  if(!holder) return false;
+  const MS = window.ManagedMediaSource || window.MediaSource;
+  if(!MS) return false;
+
+  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video></div>';
+  applyCrop();
+  const v = $('#v');
+
+  // go2rtc encodes H.264 High profile level 4.1 = avc1.640029. Announcing a
+  // Baseline string here makes the decoder reject slices exactly when the
+  // bitrate rises (movement), which froze the picture.
+  const MIMES = [
+    'video/mp4; codecs="avc1.640029"',
+    'video/mp4; codecs="avc1.64002A"',
+    'video/mp4; codecs="avc1.640032"',
+    'video/mp4; codecs="avc1.64001F"',
+    'video/mp4; codecs="avc1.640028"',
+    'video/mp4; codecs="avc1.42E01E"',
+  ];
+  const mime = MIMES.find(m => MS.isTypeSupported(m)) || MIMES[0];
+
+  const ms = new MS();
+  let sb = null;
+  let ws = null;
+  let closed = false;
+  const queue = [];              // fragments waiting for the SourceBuffer
+  let lastData = Date.now();     // last fragment arrival
+  let lastAdv = Date.now();      // last time the clock advanced
+  let lastPos = 0;
+  let pingTimer = null;
+
+  // ---- buffer -> SourceBuffer pump -----------------------------------------
+  function pump(){
+    if(closed || !sb || sb.updating || !queue.length) return;
+    const frag = queue[0];
+    try{
+      sb.appendBuffer(frag);
+      queue.shift();
+    }catch(e){
+      if(e && e.name === 'QuotaExceededError'){
+        // Buffer full: free space behind the playhead and retry once. Dropping
+        // the fragment would break the timeline, so it stays queued.
+        try{ trimOld(true); }catch(_){}
+        try{ sb.appendBuffer(frag); queue.shift(); }catch(_){}
+      }else{
+        queue.shift();   // genuinely undecodable
+      }
+    }
+  }
+
+  function ranges(){
+    const out = [];
+    if(!sb) return out;
+    try{
+      for(let i=0;i<sb.buffered.length;i++) out.push([sb.buffered.start(i), sb.buffered.end(i)]);
+    }catch(e){}
+    return out;
+  }
+
+  function edge(){
+    const r = ranges();
+    return r.length ? r[r.length - 1][1] : null;
+  }
+
+  function bufferedSize(){
+    const r = ranges();
+    if(!r.length) return 0;
+    return r[r.length - 1][1] - r[0][0];
+  }
+
+  // Guard against a buffer collapse, measured on this exact stream.
+  //
+  // This used to trim whenever more than MAX_BUFFER was buffered, cutting only
+  // TRIM_BEHIND behind the playhead. Instrumented in Chrome: with ranges
+  // [[0, 8.8]] and currentTime 8.61, remove(0, 6.61) left the SourceBuffer with
+  // NO ranges at all. The clock then sat at 8.77 with readyState 2 forever,
+  // fragments kept arriving at 9.9+, and the watchdog restarted the player --
+  // which is the black-then-grey picture the user saw. A trim this close behind
+  // the playhead is what triggers it.
+  //
+  // So: only trim when the backlog is genuinely huge (a backgrounded tab), cut
+  // well behind the playhead, and afterwards verify the clock is still inside a
+  // buffered range. If it is not, jump it to the surviving range instead of
+  // leaving it stranded in a hole.
+  function rescuePlayhead(){
+    if(!sb) return;
+    const r = ranges();
+    if(!r.length) return;
+    const ct = v.currentTime;
+    for(const [s0, e0] of r){
+      if(ct >= s0 - 0.25 && ct <= e0) return;    // already fine
+    }
+    // Stranded: resume at the closest range instead of stalling forever.
+    let target = null;
+    for(const [s0, e0] of r){
+      if(e0 > ct){ target = s0 + 0.05; break; }
+    }
+    if(target === null) target = r[r.length - 1][0] + 0.05;
+    try{
+      v.currentTime = Math.max(0, target);
+      v.play().catch(()=>{});
+    }catch(e){}
+  }
+
+  function trimOld(force){
+    if(!sb || sb.updating) return;
+    const r = ranges();
+    if(!r.length) return;
+    const first = r[0];
+    if(!force && bufferedSize() < MAX_BUFFER) return;
+    const keepUntil = v.currentTime - TRIM_BEHIND;   // never touch recent video
+    const cutTo = Math.min(keepUntil, first[1]);
+    if(cutTo <= first[0] + 5.0) return;              // nothing worth cutting
+    const once = ()=>{ sb.removeEventListener('updateend', once); rescuePlayhead(); };
+    try{
+      sb.addEventListener('updateend', once);
+      sb.remove(first[0], cutTo);
+    }catch(e){
+      try{ sb.removeEventListener('updateend', once); }catch(_){}
+    }
+  }
+
+  // ---- MediaSource ---------------------------------------------------------
+  ms.addEventListener('sourceopen', ()=>{
+    try{
+      sb = ms.addSourceBuffer(mime);
+      sb.mode = 'segments';
+      sb.addEventListener('updateend', ()=>{ pump(); });
+      sb.addEventListener('error', ()=>{
+        if(closed) return;
+        msg('decode error, memulihkan…');
+        closeMse();
+        setTimeout(()=>{ if(!livePlayer && S.mode === 'live') startMse(); }, 800);
+      });
+    }catch(e){ msg('codec tidak didukung browser'); return; }
+
+    connect();
+  });
+
+  function connect(){
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(proto + '://' + location.host + '/go2rtc/api/ws?src=h6c_mse');
+    ws.binaryType = 'arraybuffer';
+
+    ws.onopen = ()=>{
+      ws.send(JSON.stringify({type:'mse', value: mime}));
+      msg('');
+    };
+
+    ws.onmessage = (ev)=>{
+      if(typeof ev.data === 'string'){
+        // go2rtc's codec confirmation; nothing to do
+        return;
+      }
+      lastData = Date.now();
+
+      // ~60 s of backlog means the tab was suspended or the network died hard.
+      // Reconnecting is the only sane recovery; dropping fragments would leave
+      // a hole in the timeline.
+      if(queue.length > 600){
+        if(!closed){
+          msg('stream tertinggal jauh, menyambung ulang…');
+          closeMse();
+          setTimeout(()=>{ if(!livePlayer && S.mode === 'live') startMse(); }, 1000);
+        }
+        return;
+      }
+      queue.push(new Uint8Array(ev.data));
+      pump();
+    };
+
+    ws.onclose = ()=>{
+      socketDied();
+    };
+    ws.onerror = ()=>{};
+
+    // Keepalive. A viewer only RECEIVES data, so nothing travels upstream and a
+    // proxy (or the browser) may consider the socket idle and drop it. go2rtc
+    // answers WebSocket-level PING with PONG (verified), so send one every 15 s.
+    clearInterval(pingTimer);
+    pingTimer = setInterval(()=>{
+      if(closed || !ws || ws.readyState !== 1) return;
+      try{ ws.send('{"type":"ping"}'); }catch(e){}
+    }, 15000);
+  }
+
+  // One place that decides what to do when the socket dies, so the watchdog and
+  // onclose cannot both restart the player at the same time.
+  let restarting = false;
+  function socketDied(){
+    if(closed || restarting) return;
+    restarting = true;
+    msg('menyambung ulang stream…');
+    setTimeout(()=>{
+      if(closed) return;
+      closeMse();
+      if(!livePlayer && S.mode === 'live') startMse();
+    }, 1500);
+  }
+
+  // ---- make the picture actually run --------------------------------------
+  // Autoplay is refused while there is no data yet, which is exactly the state
+  // at sourceopen. Keep asking until the clock moves.
+  let playTries = 0;
+  function ensurePlaying(){
+    if(closed) return;
+    if(!v.paused && v.currentTime > 0) return;
+    try{ v.play().catch(()=>{}); }catch(e){}
+    if(++playTries < 60) setTimeout(ensurePlaying, 500);
+  }
+  v.addEventListener('loadeddata', ()=>{ playTries = 0; ensurePlaying(); });
+  v.addEventListener('canplay', ()=>{ playTries = 0; ensurePlaying(); });
+  v.addEventListener('stalled', ()=>{ playTries = 0; ensurePlaying(); });
+
+  // ---- latency control -----------------------------------------------------
+  // Only correct real lag. Small drift is absorbed by the buffer on purpose:
+  // chasing it constantly is what makes a stream look like it stutters.
+  const NUDGE_AT = 3.0;      // seconds of lag before playing faster
+  const JUMP_AT = 12.0;      // seconds of lag before jumping to the edge
+  const MAX_BUFFER = 30.0;   // trim only past this much backlog (backgrounded tab)
+  const TRIM_BEHIND = 12.0;  // and cut well behind the playhead, never 2 s
+
+  const chase = setInterval(()=>{
+    if(closed || !sb) return;
+    const e = edge();
+    if(e === null) return;
+
+    const left = e - v.currentTime;
+
+    if(left > JUMP_AT){
+      // Genuinely far behind (backgrounded tab, long network stall).
+      try{ v.currentTime = Math.max(e - 1.0, 0); }catch(_){}
+      return;
+    }
+    if(left > NUDGE_AT){
+      if(v.playbackRate !== 1.05) v.playbackRate = 1.05;
+    }else if(left < NUDGE_AT - 1.0){
+      if(v.playbackRate !== 1.0) v.playbackRate = 1.0;
+    }
+    if(bufferedSize() > MAX_BUFFER) trimOld();
+  }, 2000);
+
+  // ---- stall watchdog ------------------------------------------------------
+  // The camera drops its RTSP session a few times an hour; the socket can stay
+  // open with no data. Without this the picture would sit frozen forever.
+  const STALL_MS = 8000;
+  let reconnects = 0;
+  const wd = setInterval(()=>{
+    if(closed) return;
+    const now = Date.now();
+    if(Math.abs(v.currentTime - lastPos) >= 0.05){
+      lastPos = v.currentTime;
+      lastAdv = now;
+    }
+    const noData = now - lastData > STALL_MS;
+    const stuck = now - lastAdv > STALL_MS;
+    if(noData || stuck){
+      // A stuck clock in front of buffered data is not a dead socket: the
+      // playhead is stranded in a hole. Rescue it in place; reconnecting throws
+      // away the timeline and shows black, which is a much worse outcome.
+      if(bufferedSize() > 0.5){
+        rescuePlayhead();
+        lastAdv = now;
+        return;
+      }
+      if(reconnects >= 8){ msg('stream tidak stabil, muat ulang halaman'); return; }
+      reconnects++;
+      socketDied();
+    }
+  }, 1000);
+
+  // ---- start ---------------------------------------------------------------
+  if('ManagedMediaSource' in window){
+    v.disableRemotePlayback = true;
+    v.srcObject = ms;
+  }else{
+    v.src = URL.createObjectURL(ms);
+  }
+  ensurePlaying();
+
+  livePlayer = {kind:'mse', video:v, ws, close(){
+    closed = true;
+    try{ clearInterval(chase); }catch(e){}
+    try{ clearInterval(wd); }catch(e){}
+    try{ clearInterval(pingTimer); }catch(e){}
+    try{ if(sb && ms.readyState === 'open'){ ms.endOfStream(); } }catch(e){}
+    try{ if(ws) ws.close(); }catch(e){}
+  }};
+  setKind('MSE');
+  msg('live: MSE (latency rendah)');
+  return true;
+}
+
+let hlsPlayer = null;
+function closeMse(){
+  if(livePlayer && livePlayer.close) livePlayer.close();
+  livePlayer = null;
+  if(hlsPlayer){ try{ hlsPlayer.destroy(); }catch(e){} hlsPlayer = null; }
+}
+
+function startHls(){
+  closeMse();
+  const holder = document.getElementById('vwrap');
+  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video></div>';
+  applyCrop();
+  const vid = $('#v');
+  const url = '/hls/stream.m3u8';
+  setKind('HLS');
+  livePlayer = {kind:'hls', close(){ try{ vid.pause(); vid.removeAttribute('src'); vid.load(); }catch(e){} }};
+  if(vid.canPlayType('application/vnd.apple.mpegurl')){
+    vid.src = url; vid.play().catch(()=>{}); return;
+  }
+  if(window.Hls && Hls.isSupported()){
+    const hls = new Hls({
+      liveDurationInfinity:true,
+      lowLatencyMode:false,
+      liveSyncDurationCount:1,
+      liveMaxLatencyDurationCount:3,
+      maxLiveSyncPlaybackRate:1.2,
+      manifestLoadingMaxRetry:10,
+      manifestLoadingRetryDelay:1000,
+      levelLoadingMaxRetry:10,
+      fragLoadingMaxRetry:10,
+      fragLoadingRetryDelay:500,
+      maxBufferLength:3,
+      maxMaxBufferLength:4,
+      backBufferLength:0
+    });
+    hlsPlayer = hls;
+    hls.loadSource(url);
+    hls.attachMedia(vid);
+    let recovered = 0;
+    hls.on(Hls.Events.ERROR, (e, d)=>{
+      if(!d.fatal) return;
+      if(d.type === Hls.ErrorTypes.NETWORK_ERROR && recovered < 20){
+        recovered++; msg('menyambung ulang stream… ('+recovered+')');
+        setTimeout(()=>hls.startLoad(), 1500);
+      } else if(d.type === Hls.ErrorTypes.MEDIA_ERROR && recovered < 20){
+        recovered++; msg('memulihkan decoder…');
+        hls.recoverMediaError();
+      } else {
+        msg('stream terputus, muat ulang halaman');
+      }
+    });
+    hls.on(Hls.Events.MANIFEST_PARSED, ()=>{ msg(''); vid.play().catch(()=>{}); });
+  } else {
+    vid.src = url; vid.play().catch(()=>{});
+  }
+}
+
+function startLive(){
+  // MSE needs MediaSource; iOS Safari doesn't have it, so use HLS there.
+  const canMse = typeof window.MediaSource !== 'undefined' ||
+                 typeof window.ManagedMediaSource !== 'undefined';
+  if(canMse && startMse()) return;
+  startHls();
+  msg('live: HLS (mode kompatibel)');
+}
+function setKind(k){ $('#kindChip').textContent = k; }
+function toggleKind(){
+  if(livePlayer && livePlayer.kind === 'hls'){ closeMse(); startLive(); }
+  else { startHls(); msg('live: beralih ke HLS'); }
+}
+
+// ---- crop the top of the LIVE picture -------------------------------------
+// The H6C is mounted high on a wall: measured vertical brightness (8 bands,
+// top->bottom) 142 166 167 154 142 131 121 112, so the bright empty ceiling
+// fills the upper half. The motor is already at its bottom limit, so the mount,
+// not PTZ, is the cause. The fix is presentation only: scale the live element
+// anchored at the bottom. Recording is a separate pipeline and keeps the full
+// frame.
+let cropPct = 0;
+function applyCrop(){
+  const clip = document.getElementById('vclip');
+  if(clip){
+    if(cropPct <= 0){
+      clip.style.transform = '';
+      clip.style.transformOrigin = '';
+    }else{
+      const keep = 1 - cropPct / 100;
+      clip.style.transformOrigin = 'bottom center';
+      clip.style.transform = `scale(${(1 / keep).toFixed(4)})`;
+    }
+  }
+  $('#cropBtn').classList.toggle('on', cropPct > 0);
+  const b = $('#cropBadge');
+  b.hidden = cropPct <= 0;
+  b.textContent = cropPct + '%';
+}
+function toggleCrop(){
+  const steps = [0, 15, 25, 35, 50];
+  const i = steps.indexOf(cropPct);
+  cropPct = steps[(i + 1) % steps.length];
+  try{ localStorage.setItem('cctv.crop', String(cropPct)); }catch(e){}
+  applyCrop();
+  msg(cropPct > 0 ? `tampilan: atas dipotong ${cropPct}%` : 'tampilan: penuh');
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+const CAM_TITLE = $('#ttl').textContent;
+try{
+  const c = parseInt(localStorage.getItem('cctv.crop') || '0', 10);
+  if([0,15,25,35,50].indexOf(c) >= 0) cropPct = c;
+  // on a phone the pad covers most of the picture, so it starts hidden there
+  const savedPtz = localStorage.getItem('cctv.ptz');
+  ptzShown = savedPtz === null ? matchMedia('(min-width: 901px)').matches : savedPtz !== '0';
+}catch(e){}
+$('#ptz').hidden = !ptzShown;
+$('#ptzBtn').classList.toggle('on', ptzShown);
+applyCrop();
+document.querySelectorAll('#ptz button[data-dir]').forEach(b => bindHold(b, b.dataset.dir));
+
+setInterval(()=>{
+  if(S.mode === 'live'){
+    const d = new Date();
+    $('#clock').textContent = d.getDate() + ' ' + BULAN[d.getMonth()] + ' ' + d.getFullYear() + ' · ' + hms(nowSod());
+  }
+}, 1000);
+setInterval(()=>{ if(S.mode === 'live') renderHead(); }, 15000);
+
+status(); loadDays(); loadDay(); homeRefresh();
+startLive();
+setInterval(status, 15000);
+setInterval(()=>{ if(isToday()) loadDay(); loadDays(); }, 30000);
+setInterval(homeRefresh, 30000);
+</script>
+</body></html>

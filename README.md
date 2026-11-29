@@ -166,7 +166,10 @@ merestart layanan. Secret di box tidak disentuh.
 | `/api/status` | Status sistem, kamera, motion |
 | `/api/ptz/<arah>` | `up` `down` `left` `right` `center` `stop`, `?ms=2000&speed=6` |
 | `/api/ptz/<arah>?hold=1` | mulai bergerak, tetap bergerak sampai `/api/ptz/stop` |
-| `/api/recordings` | Daftar rekaman |
+| `/api/recordings` | Daftar rekaman terbaru (`?limit=`) |
+| `/api/recordings?day=YYYY-MM-DD` | Semua segmen satu hari, dengan jam mulai (dari nama file) |
+| `/api/days` | Hari yang punya rekaman/gerakan, dengan jumlahnya |
+| `/api/events?day=YYYY-MM-DD&limit=` | Event gerak satu hari |
 | `/rec/<file>` | File rekaman langsung (Range) |
 | `/play/<file>` | Playback hasil transcode |
 | `/hls/stream.m3u8` | Fallback HLS (on-demand) |

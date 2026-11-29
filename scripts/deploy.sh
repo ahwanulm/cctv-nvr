@@ -30,7 +30,7 @@ ssh -o StrictHostKeyChecking=no "$HOST" \
 
 log "copying files"
 scp -o StrictHostKeyChecking=no "$REPO_DIR"/app/*.py "$REPO_DIR"/app/*.sh \
-    "$HOST:$DEST/" >/dev/null
+    "$REPO_DIR"/app/panel.html "$HOST:$DEST/" >/dev/null
 
 log "installing systemd units"
 scp -o StrictHostKeyChecking=no "$REPO_DIR"/systemd/*.service "$HOST:/tmp/" >/dev/null
