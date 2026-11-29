@@ -58,6 +58,11 @@ penonton. Di box 4-core yang juga menjalankan rekaman + encoder MSE, itu
 membuat live view tersendat. `web.py` menyalakannya saat ada request `/hls/`
 dan mematikannya setelah 120 detik idle.
 
+Konsekuensinya, permintaan HLS pertama setelah idle membalas `503` selama
+beberapa detik sampai segmen pertama tertulis (±10 detik total), lalu `200`.
+Itu normal. Jangan menyalakan muxer permanen untuk "menghilangkan" 503 — itu
+mengembalikan oversubscription yang membuat live view tersendat.
+
 **PTZ lewat ONVIF, bukan cloud.** Cloud Ezviz menjawab `meta.code=200` untuk
 setiap perintah sementara gambar tidak berubah sama sekali — diukur terhadap
 kontrol tanpa perintah, pan 12 detik mengubah piksel sebanyak diam. ONVIF di LAN
