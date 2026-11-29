@@ -128,6 +128,13 @@ banyak jalur ISP, dengan log `failed to accept QUIC stream: timeout`. Ubah
 ExecStart=/usr/bin/cloudflared --no-autoupdate --protocol http2 --config /etc/cloudflared/config.yml tunnel run
 ```
 
+### Jeda di awal itu normal
+
+WebSocket MSE yang baru dibuka selalu punya satu jeda 4–5 detik saat keyframe
+pertama terbentuk. Yang perlu dicurigai hanya jeda **di tengah** streaming.
+Diukur pada box ini: 700 detik, 6 956 fragmen lokal / 6 959 publik, tidak putus,
+satu-satunya jeda di detik ke-4,7 pada kedua jalur sekaligus.
+
 ### Kalau live view tersendat, tentukan dulu siapa yang salah
 
 Membuka layar dan menebak tidak berguna. Jalankan `tools/gap_attrib.py`: skrip
