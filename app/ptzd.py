@@ -59,7 +59,14 @@ import ptz_onvif  # noqa: E402
 SOCK = os.environ.get("PTZ_SOCK", "/run/cctv-ptz/ptzd.sock")
 SPEED_MAX = 7.0
 # A hold is force-stopped after this even if the release never arrives.
+HOLD_MAX_MS = 60000
+# A timed move is capped lower: nobody means to pan for more than this in one tap.
 MAX_MOVE_MS = 8000
+# The camera stops a ContinuousMove on its own after a moment (measured: a single
+# hold dropped to IDLE at 0.6 s, 6.4 s and 8.2 s while the button was still
+# down). Re-sending the same ContinuousMove keeps it running, which is what makes
+# press-and-hold feel continuous instead of stuttering.
+HOLD_KEEPALIVE_S = 0.5
 RECONNECT_SECS = 5.0
 
 # ---------------------------------------------------------------- home lock
@@ -106,6 +113,8 @@ class Ptz:
         # Every move since 'front' was saved, so home can mirror it exactly.
         self.ledger = []
         self.held = None
+        self.keepalive = None
+        self.measuring = False     # pauses the hold keep-alive during home()
 
     # ------------------------------------------------------------- session
     def ensure(self):
@@ -160,8 +169,37 @@ class Ptz:
         self.timer = t
         t.start()
 
+    def _keepalive_start(self, direction, speed):
+        """Re-send the move while the button is held.
+
+        The camera ends a ContinuousMove by itself after a short while -- a single
+        hold measured IDLE at 0.6 s, 6.4 s and 8.2 s with the button still down,
+        which is exactly the stutter the user sees. Re-sending the same velocity
+        restarts motion without a visible jump, so the pan continues.
+        """
+        self._keepalive_stop()
+        stop = threading.Event()
+        self.keepalive = stop
+
+        def run():
+            while not stop.wait(HOLD_KEEPALIVE_S):
+                if not self.measuring:
+                    try:
+                        self.call(lambda c: c.move_dir(direction, speed))
+                    except Exception:
+                        pass
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+
+    def _keepalive_stop(self):
+        ka = getattr(self, "keepalive", None)
+        if ka is not None:
+            ka.set()
+            self.keepalive = None
+
     def stop(self):
         self._cancel_timer()
+        self._keepalive_stop()
         # A hold's duration is only known now: log what it actually travelled.
         held = getattr(self, "held", None)
         if held:
@@ -414,9 +452,12 @@ class Ptz:
         """
         ref, saved_at = self._home_ref()
         if ref is None:
+            self.measuring = False
             return {"ok": False, "error": "belum ada posisi 'depan' tersimpan",
                     "hint": "POST /api/ptz/home/save saat kamera menghadap depan"}
 
+        self._keepalive_stop()
+        self.measuring = True
         start = self._settled_gray(min_s=HOME_SETTLE)
         start_ratio = self._ratio(ref, start)
         self.direction = "home"
@@ -425,6 +466,7 @@ class Ptz:
 
         if start_ratio < HOME_TOL:
             self.direction = None
+            self.measuring = False
             return {"ok": True, "saved_at": saved_at, "already": True,
                     "reached": round(start_ratio, 4),
                     "tolerance": HOME_TOL, "used": []}
@@ -492,6 +534,7 @@ class Ptz:
                 step = max(HOME_MIN_STEP, step // 2)
 
         self.direction = None
+        self.measuring = False
         final = self._ratio(ref, self._settled_gray(min_s=HOME_SETTLE))
         # Report the best state actually seen, and be honest when the polish
         # wandered: this camera can be brought to within roughly one minimum
@@ -540,12 +583,17 @@ class Ptz:
         self.started_at = time.time()
 
         if hold:
-            self._arm(MAX_MOVE_MS)
+            # Long safety cap, and re-send the move while the button is held:
+            # the camera ends a ContinuousMove on its own, which is what made a
+            # held button stutter (IDLE at 0.6 s, 6.4 s, 8.2 s in one press).
+            self._arm(HOLD_MAX_MS)
             self.held = (direction, time.time())
+            self._keepalive_start(direction, speed)
             return {"ok": True, "dir": direction, "hold": True,
                     "backend": "onvif", "took_ms": round(took)}
         if ms is None:
             ms = 400
+        self._keepalive_stop()
         ms = max(50, min(int(ms), MAX_MOVE_MS))
         self._arm(ms)
         # Remember it, so "home" can mirror it. A hold's real duration is not

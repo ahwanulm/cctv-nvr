@@ -415,6 +415,12 @@ h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.3px}
 @media(max-width:960px){.wrap{grid-template-columns:1fr}}
 .card{background:#111820;border:1px solid #1f2a36;border-radius:10px;padding:12px}
 video{width:100%;background:#000;border-radius:8px;display:block;aspect-ratio:16/9}
+/* Crop for a camera mounted too high: only the LIVE picture is clipped, the
+ * recording keeps the full frame. Policy: opt-in, remembered in localStorage. */
+#vclip{width:100%;height:100%;overflow:hidden}
+#vclip video{width:100%;height:100%;object-fit:contain}
+.lower-btn{background:#1b2733;color:#e6edf3;border:1px solid #2b3a49;border-radius:7px;padding:8px 12px;cursor:pointer;font-size:13px}
+.lower-btn.on{background:#12321f;border-color:#1f5f3a;color:#4ade80}
 h2{font-size:13px;text-transform:uppercase;letter-spacing:.8px;color:#8b98a5;margin:0 0 10px}
 .row{display:flex;gap:8px;flex-wrap:wrap}
 button{background:#1b2733;color:#e6edf3;border:1px solid #2b3a49;border-radius:7px;padding:8px 12px;cursor:pointer;font-size:13px}
@@ -436,12 +442,14 @@ li a:hover{text-decoration:underline}
   <div>
     <div class="card">
       <div id="vwrap" style="position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:8px;overflow:hidden">
-        <video id="v" controls autoplay muted playsinline style="width:100%;height:100%;object-fit:contain;background:#000"></video>
+        <div id="vclip"><video id="v" controls autoplay muted playsinline style="width:100%;height:100%;object-fit:contain;background:#000"></video></div>
       </div>
       <div class="row" style="margin-top:10px">
         <button onclick="snap()">📷 Snapshot</button>
         <button class="rec" onclick="toggleRec()">⏺ Rekaman</button>
         <button onclick="switchToHls()" title="pakai HLS kalau video tidak muncul">HLS</button>
+        <button id="cropBtn" class="lower-btn" onclick="toggleCrop()"
+                title="potong bagian atas gambar di layar (rekaman tetap utuh)">⬓ Potong atas</button>
         <button onclick="loadRec()">🔄 Muat ulang</button>
       </div>
       <div class="small" id="msg" style="margin-top:8px"></div>
@@ -667,10 +675,14 @@ function bindHold(btn, dir){
     msg('PTZ berhenti');
   };
   btn.addEventListener('pointerdown', start);
+  // Stop only when the press genuinely ends. 'pointerleave' was here before and
+  // made the camera stop the moment a finger drifted a few pixels off the small
+  // arrow button, which felt like the pan kept dying mid-move.
   btn.addEventListener('pointerup', end);
-  btn.addEventListener('pointerleave', end);
   btn.addEventListener('pointercancel', end);
+  window.addEventListener('pointerup', end);
   btn.addEventListener('contextmenu', e=>e.preventDefault());
+  btn.addEventListener('dragstart', e=>e.preventDefault());
 }
 async function snap(){
   msg('mengambil snapshot…');
@@ -1051,11 +1063,58 @@ function switchToHls(){
   startHls();
   msg('live: beralih ke HLS');
 }
+
+// ---- crop the top of the LIVE picture -------------------------------------
+// The H6C is mounted high on a wall: measured vertical brightness (8 bands,
+// top->bottom) 142 166 167 154 142 131 121 112, so the bright empty ceiling
+// fills the upper half and the room is squeezed into the bottom. Tilting the
+// motor down for 3.2 s only moved that bias from 37 to 25 -- the motor is
+// already at its bottom limit -- so the mount, not PTZ, is the cause.
+//
+// Therefore the fix is presentation only: clip the top of the live element.
+// Recording is a separate ffmpeg pipeline and keeps the full frame.
+let cropPct = 0;
+
+function applyCrop(){
+  const clip = document.getElementById('vclip');
+  const btn = document.getElementById('cropBtn');
+  if(!clip) return;
+  if(cropPct <= 0){
+    clip.style.clipPath = '';
+    clip.style.transform = '';
+    clip.style.height = '100%';
+  }else{
+    // Keep the bottom (the scene), drop the ceiling. Scaling the element up by
+    // 1/(1-p) keeps the remaining picture stretched to fill the box.
+    const keep = 1 - cropPct / 100;
+    clip.style.clipPath = `inset(${cropPct}% 0 0 0)`;
+    clip.style.height = (100 / keep).toFixed(3) + '%';
+    clip.style.transform = 'translateY(0)';
+  }
+  if(btn){
+    btn.classList.toggle('on', cropPct > 0);
+    btn.textContent = cropPct > 0 ? `⬓ Potong atas ${cropPct}%` : '⬓ Potong atas';
+  }
+}
+
+function toggleCrop(){
+  const steps = [0, 15, 25, 35, 50];
+  const i = steps.indexOf(cropPct);
+  cropPct = steps[(i + 1) % steps.length];
+  try{ localStorage.setItem('cctv.crop', String(cropPct)); }catch(e){}
+  applyCrop();
+  msg(cropPct > 0 ? `tampilan: atas dipotong ${cropPct}%` : 'tampilan: penuh');
+}
 status(); loadRec(); events();
 startLive();
 setInterval(status, 15000); setInterval(loadRec, 30000); setInterval(events, 20000);
 setInterval(homeRefresh, 30000);
 homeRefresh();
+try{
+  const c = parseInt(localStorage.getItem('cctv.crop') || '0', 10);
+  if([0,15,25,35,50].indexOf(c) >= 0) cropPct = c;
+}catch(e){}
+applyCrop();
 document.querySelectorAll('.ptz button[title="atas"], .ptz button[title="bawah"], .ptz button[title="kiri"], .ptz button[title="kanan"]').forEach(b=>{
   const map = {atas:'up', bawah:'down', kiri:'left', kanan:'right'};
   b.removeAttribute('onclick');
