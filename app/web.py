@@ -17,6 +17,7 @@ Auth: HTTP Basic, user/pass from /opt/cctv/web.env
 import base64
 import datetime
 import glob
+import hmac
 import json
 import os
 import re
@@ -40,6 +41,8 @@ ENV_FILE = os.environ.get("CCTV_ENV_FILE", "/opt/cctv/web.env")
 
 USER = os.environ.get("CCTV_USER", "admin")
 PASSWORD = os.environ.get("CCTV_PASS", "")
+# Only for local development: serve without a password.
+NO_AUTH = os.environ.get("CCTV_NO_AUTH") == "1"
 BRAND = "CCTV H6C"
 
 def load_env():
@@ -489,6 +492,20 @@ def panel_html():
 MANUAL_MARK = "/opt/cctv/manual-record"
 
 
+def safe_join(base, rel):
+    """``base/rel`` if it really lies inside ``base`` (symlinks resolved).
+
+    A plain ``startswith`` on the string let ``/rec/../rec_x`` through to a
+    sibling directory, and comparing a normpath with a realpath refused every
+    file when the HDD mount point was itself a symlink.
+    """
+    root = os.path.realpath(base)
+    full = os.path.realpath(os.path.join(root, rel.lstrip("/")))
+    if full == root or os.path.commonpath([root, full]) != root:
+        return None
+    return full
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "cctv"
 
@@ -496,8 +513,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _auth_ok(self):
+        # Fail closed. This panel is published through the tunnel, so a missing
+        # web.env or an empty CCTV_PASS must lock it, not open it to everyone.
+        # Local development opts out explicitly with CCTV_NO_AUTH=1.
         if not PASSWORD:
-            return True
+            return NO_AUTH
         hdr = self.headers.get("Authorization", "")
         if not hdr.startswith("Basic "):
             return False
@@ -506,7 +526,37 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return False
         u, _, p = raw.partition(":")
-        return u == USER and p == PASSWORD
+        ok_u = hmac.compare_digest(u.encode(), USER.encode())
+        ok_p = hmac.compare_digest(p.encode(), PASSWORD.encode())
+        return ok_u and ok_p
+
+    def _gate(self):
+        """True when the request may proceed; otherwise the reply is sent."""
+        if self._auth_ok():
+            return True
+        if not PASSWORD and not NO_AUTH:
+            self._send(503, json.dumps({
+                "error": "CCTV_PASS belum diset di /opt/cctv/web.env"}))
+            return False
+        self._need_auth()
+        return False
+
+    def _same_origin(self):
+        """Reject cross-site POSTs (CSRF).
+
+        The browser re-sends cached Basic credentials on a form POST from any
+        site, so without this a page the viewer opens could pan the camera or
+        switch recording off. A request with no Origin/Referer is not a
+        browser form (curl, ptz.py) and is allowed.
+        """
+        if self.headers.get("Sec-Fetch-Site", "") == "cross-site":
+            return False
+        src = self.headers.get("Origin") or self.headers.get("Referer")
+        if not src or src == "null":
+            return not src
+        want = urllib.parse.urlparse("//" + (self.headers.get("Host") or "")).hostname
+        got = urllib.parse.urlparse(src).hostname
+        return bool(got) and got == want
 
     def _send(self, code, body, ctype="application/json", extra=None):
         if isinstance(body, str):
@@ -533,16 +583,27 @@ class Handler(BaseHTTPRequestHandler):
         size = os.path.getsize(path)
         start, end = 0, size - 1
         rng = self.headers.get("Range")
-        if rng and rng.startswith("bytes="):
-            m = re.match(r"bytes=(\d*)-(\d*)", rng)
-            if m:
+        partial = False
+        if rng:
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
+            if m and (m.group(1) or m.group(2)):
                 if m.group(1):
                     start = int(m.group(1))
-                if m.group(2):
-                    end = int(m.group(2))
-                end = min(end, size - 1)
+                    if m.group(2):
+                        end = min(int(m.group(2)), size - 1)
+                else:
+                    # suffix form "bytes=-N": the last N bytes
+                    start = max(0, size - int(m.group(2)))
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                partial = True
+            # anything else (multi-range, garbage) -> ignore it, send it all
         length = end - start + 1
-        self.send_response(206 if rng else 200)
+        self.send_response(206 if partial else 200)
         if ctype is None:
             ctype = "video/mp4" if path.endswith(".mp4") else (
                 "image/jpeg" if path.endswith(".jpg") else
@@ -551,7 +612,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
-        if rng:
+        if partial:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
         if self.command == "HEAD":
@@ -607,11 +668,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         path = u.path
 
-        if path.startswith(("/hls/", "/snap/", "/rec/", "/motion/", "/play/")):
-            if not self._auth_ok():
-                return self._need_auth()
-        elif not self._auth_ok():
-            return self._need_auth()
+        if not self._gate():
+            return
 
         if path == "/":
             return self._send(200, panel_html(), "text/html; charset=utf-8")
@@ -674,16 +732,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_file(os.path.join(SNAP_DIR, name))
 
         if path.startswith("/rec/"):
-            rel = path[5:]
-            full = os.path.normpath(os.path.join(REC_DIR, rel))
-            if not full.startswith(os.path.realpath(REC_DIR)):
+            full = safe_join(REC_DIR, path[5:])
+            if not full:
                 return self._send(403, json.dumps({"error": "forbidden"}))
             return self._serve_file(full)
 
         if path.startswith("/play/"):
-            rel = path[6:]
-            full = os.path.normpath(os.path.join(REC_DIR, rel))
-            if not full.startswith(os.path.realpath(REC_DIR)):
+            full = safe_join(REC_DIR, path[6:])
+            if not full:
                 return self._send(403, json.dumps({"error": "forbidden"}))
             if os.path.isfile(full) and not mp4_closed(
                     full, os.path.getsize(full), int(os.path.getmtime(full))):
@@ -733,8 +789,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, json.dumps({"error": "not found", "path": path}))
 
     def do_POST(self):
-        if not self._auth_ok():
-            return self._need_auth()
+        if not self._gate():
+            return
+        if not self._same_origin():
+            return self._send(403, json.dumps({"error": "permintaan lintas situs ditolak"}))
         u = urllib.parse.urlparse(self.path)
         path = u.path
 

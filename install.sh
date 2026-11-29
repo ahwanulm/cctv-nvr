@@ -56,7 +56,10 @@ log "installing application files into $DEST"
 mkdir -p "$DEST/backup"
 for f in "$REPO_DIR"/app/*; do
   [[ -f "$f" ]] || continue
-  install -m 0755 "$f" "$DEST/$(basename "$f")"
+  case "$f" in
+    *.py|*.sh) install -m 0755 "$f" "$DEST/$(basename "$f")" ;;
+    *)         install -m 0644 "$f" "$DEST/$(basename "$f")" ;;   # panel.html
+  esac
 done
 mkdir -p "$DEST/static"
 
@@ -81,20 +84,34 @@ CAM_USER=$CAM_USER
 CAM_PASS=$CAM_PASS
 ENV
 
+# Non-secret settings every service needs. Without this, HDD_MOUNT from .env
+# never reached recorder/motion/web/ptzd and they all silently used /mnt/hdd.
+umask 022
+cat > "$DEST/cctv.env" <<ENV
+HDD_MOUNT=$HDD_MOUNT
+ENV
+umask 077
+
 # ------------------------------------------------------- go2rtc config ------
 log "rendering go2rtc.yaml"
-sed -e "s|CAM_USER|$CAM_USER|g" \
-    -e "s|CAM_PASS|$CAM_PASS|g" \
-    -e "s|CAM_IP|$CAM_IP|g" \
-    -e "s|CAMERA_HOST_IP|$(hostname -I | awk '{print $1}')|g" \
+# The password goes into an RTSP URL, so it is percent-encoded (an @ or : in
+# it would otherwise end the userinfo), then escaped for sed's replacement
+# side (| and & are special there).
+urlenc() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
+sedrep() { printf '%s' "$1" | sed -e 's/[|&\\]/\\&/g'; }
+sed -e "s|CAM_USER|$(sedrep "$(urlenc "$CAM_USER")")|g" \
+    -e "s|CAM_PASS|$(sedrep "$(urlenc "$CAM_PASS")")|g" \
+    -e "s|CAM_IP|$(sedrep "$CAM_IP")|g" \
     "$REPO_DIR/conf/go2rtc.yaml" > "$DEST/go2rtc.yaml"
 chmod 600 "$DEST/go2rtc.yaml"
 
 # ---------------------------------------------------------- nginx ----------
 log "configuring nginx for $PUBLIC_HOST"
 install -d /etc/nginx/sites-available /etc/nginx/sites-enabled
-htpasswd -bc /etc/nginx/cctv.htpasswd "$CCTV_USER" "$CCTV_PASS" >/dev/null
+# -i reads the password from stdin, so it never shows up in `ps`.
+printf '%s\n' "$CCTV_PASS" | htpasswd -ic /etc/nginx/cctv.htpasswd "$CCTV_USER" >/dev/null 2>&1
 chmod 640 /etc/nginx/cctv.htpasswd
+chgrp www-data /etc/nginx/cctv.htpasswd 2>/dev/null || true
 
 sed "s|cctv.example.com|$PUBLIC_HOST|" \
   "$REPO_DIR/conf/nginx-cctv.conf" > "/etc/nginx/sites-available/$PUBLIC_HOST.conf"

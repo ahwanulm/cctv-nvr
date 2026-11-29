@@ -173,7 +173,14 @@ merestart layanan. Secret di box tidak disentuh.
 | `/rec/<file>` | File rekaman langsung (Range) |
 | `/play/<file>` | Playback hasil transcode |
 | `/hls/stream.m3u8` | Fallback HLS (on-demand) |
-| `/go2rtc/api/ws?src=h6c_mse` | WebSocket MSE (Basic auth) |
+| `/go2rtc/api/ws?src=h6c_mse` | WebSocket MSE (Basic auth, hanya dari origin panel) |
+
+Hanya WebSocket go2rtc yang dibuka lewat nginx; path `/go2rtc/` lainnya 404.
+API go2rtc lengkap memberi password RTSP kamera (`/api/config`) dan menerima
+sumber `exec:` (menjalankan perintah sebagai root), jadi jangan pernah membukanya.
+POST ke panel juga ditolak kalau `Origin` bukan host panel sendiri (CSRF), dan
+panel menolak semua request kalau `CCTV_PASS` kosong. Untuk uji lokal tanpa
+password, set `CCTV_NO_AUTH=1` secara eksplisit.
 
 ## Konfigurasi detektor gerak
 
@@ -282,6 +289,116 @@ Dikumpulkan di sini supaya tidak terulang.
     kembali memberi dua event dengan foto hampir identik. Cek
     `grep "api/ptz" /var/log/nginx/*.log` sebelum menyalahkan detektor.
 
+15. **`SIGTERM` from systemd skips `finally`.** The detector's evidence ring is
+    a child ffmpeg; relying on `try/finally` left it running after every
+    `systemctl restart`, so two muxers wrote the same `.latest.jpg` at ~20% of a
+    core each. Nothing errored -- the file stayed valid, only the load average
+    climbed (4.40 on a 4-core box). → a `SIGTERM` handler in `main()` plus a
+    sweep in `ring_start()` that kills any leftover muxer for that file, so even
+    a `SIGKILL` or a crash cannot double the cost.
+
+16. **A child process does not die with its parent -- count the real
+    processes.** After any restart involving ffmpeg, check
+    `ps -eo pid,args | grep ffmpeg` rather than trusting `systemctl is-active`:
+    the unit can be `active` while an old worker is still doing the job.
+
+17. **This camera has no absolute position, and every "home" it advertises is a
+    no-op or a drift.** Measured, not assumed:
+
+    | attempt | result |
+    |---|---|
+    | `GetNodes` spaces | only `VelocityGenericSpace`, `VelocitySpaceFOV` |
+    | `AbsoluteMove` | HTTP 500 `env:Sender` "the xml format error"; with a position space, `ter:SpaceNotSupported` |
+    | `GetStatus` | `PanTilt=IDLE\|MOVING` only, **no** `<tt:Position>` |
+    | `HomeSupported` | `false` |
+    | `GotoHomePosition` | HTTP 200, `GetStatus` never `MOVING`, picture unchanged |
+    | `GotoPreset` | moves, but never lands: 0.41, 0.43, 0.49, 0.50, 0.38, 0.44 over six calls |
+    | `SetPreset` with a token | 500 "the requested preset token does not exist"; without a token it assigns one, but the preset often does not survive a session drop (`GetPresets` came back empty) |
+    | ISAPI (Hikvision, since Ezviz is their brand) | every `/ISAPI/...` path 404 |
+
+    So a "look forward" button cannot be one command. `ptzd.py` keeps a ledger
+    of every move since the view was saved and mirrors it in reverse; that lands
+    within about one minimum move (measured 0.09–0.27 on a 0–1 scale where
+    identical is 0.00 and a full pan is 0.84).
+
+18. **The frame-difference ratio is a cliff, not a ramp -- it saturates.**
+    Calibrated on this camera: identical 0.00, one 125 ms move 0.28, one 250 ms
+    move 0.57, anything past ~750 ms **0.80**. Beyond roughly fifteen degrees
+    every direction measures the same, so a greedy hill climb has no gradient
+    and simply stalls (observed: 0.7995 → 0.7986 having accepted no move at
+    all). The metric only works near home, which is exactly where the ledger
+    replay leaves you.
+
+19. **A rejected probe must be undone by mirroring, never by an opposite move.**
+    Each ONVIF move has ~130 ms of dead time before the motor starts, so
+    `+step, -2step, +step` does not return to where it started. A polish loop
+    that "put it back" by hand walked the view from 0.26 to 0.47 while accepting
+    zero improvements. Logging the probe in the ledger and mirroring it is the
+    only cancellation that measured clean.
+
+20. **Short equal-and-opposite moves do NOT cancel; long ones do.** Because the
+    dead time is a fixed ~130 ms per command, it is ~6% of a 2000 ms move (which
+    therefore cancels to 0.005) and well over 100% of a 125 ms move (which
+    drifts monotonically, 0.40 → 0.55 over five rounds). Consequence: the polish
+    step must start *large* (~700 ms) and halve, and the finest step is limited
+    by that dead time -- a residual of about one step is the floor, not a bug.
+
+21. **The ring image lags the motor by ~2.4 s.** After a 1500 ms pan the frame
+    kept changing until t = 4.2 s while `GetStatus` already said `IDLE`. Any
+    capture made sooner is mid-travel, which silently corrupted most
+    measurements in this investigation. `_settled_gray()` therefore waits for
+    two consecutive frames to agree instead of using a fixed timer.
+
+22. **"The view is too high" was the mount, not the PTZ -- prove it before
+    moving anything.** Measured the vertical brightness in eight bands,
+    top->bottom: 142 166 167 154 142 131 121 112. The two brightest, most
+    uniform bands are the ceiling, and they filled the upper half of the frame.
+    Tilting down in 400 ms steps then moved that bias (top mean minus bottom
+    mean) only from 37.4 to 25.1 and it stopped changing from +1600 ms onward,
+    so the motor was already at its bottom limit. No amount of PTZ work could
+    fix it; the honest fix is to clip the top of the live picture (the
+    "Potong atas" button, 0/15/25/35/50%) while the recording keeps the full
+    frame, because it is a separate ffmpeg pipeline.
+
+23. **A click on an arrow must last longer than the motor's dead time.**
+    The panel sent `hold=1` on `pointerdown` and `stop` on `pointerup`, so a
+    normal click fired both back to back. Every ONVIF command has ~130 ms of
+    dead time before the motor starts, so the move was cancelled before it ever
+    began. Measured with that exact sequence the picture changed by 0.038
+    (noise); with the press held for a minimum 450 ms it changes by 0.81. This
+    is what "tidak mengikuti gerakan" actually was, and it is worth measuring
+    the stream first: the source was a healthy 1.2 s behind live with a fragment
+    every 100 ms, so nothing was wrong with the video at all.
+
+24. **Rewriting `innerHTML` deletes the wrapper someone else is styling.**
+    `startMse()` replaced `#vwrap`'s contents with a bare `<video>` and in doing
+    so removed the `#vclip` div that the "Potong atas" button applied its
+    transform to, so the button appeared to do nothing. Any code that rebuilds a
+    container must rebuild the wrappers inside it too, and apply the current
+    state afterwards. Also prefer a bottom-anchored `scale()` over a `clip-path`
+    for this: clipping the top leaves a black band, scaling keeps every pixel of
+    the remaining scene undistorted.
+
+25. **Trimming 2 s behind the playhead emptied the whole SourceBuffer, and that
+    was the black-then-grey picture.** This one cost the most because every
+    obvious suspect measured clean: the source was 1.2 s behind live, go2rtc
+    sent one init segment with zero timebase jumps and lost 0.00 s of media in
+    90 s, and the real `avcC` bytes were exactly `profile_idc=100`,
+    `level_idc=41` -- matching the announced `avc1.640029`. The fault was in the
+    player. Instrumenting `SourceBuffer.prototype.remove` in Chrome showed:
+
+        remove:CALL  s=0 e=6.61  before [[0, 8.8]]  currentTime 8.61
+        remove:DONE             after  []            <- entire buffer gone
+
+    After that the clock sat at 8.77 with `readyState 2` while fragments kept
+    arriving from 9.9 onward -- stranded in a hole it can never bridge -- until
+    the watchdog reconnected, which rebuilds the timeline and shows black then
+    grey. Rule: trim only for a genuinely huge backlog (a backgrounded tab),
+    cut far behind the playhead, and afterwards verify the clock is still inside
+    a buffered range, jumping it to the surviving range if not. A stuck clock in
+    front of buffered data is a stranded playhead, not a dead socket: rescue it
+    in place instead of reconnecting.
+
 ## Tombol "Depan" (reset PTZ)
 
 Panel punya dua tombol di kartu PTZ:
@@ -349,111 +466,3 @@ jadi motor sudah di batas bawah dan penyebabnya posisi pemasangan, bukan PTZ.
 ## Lisensi
 
 MIT.
-
-15. **`SIGTERM` from systemd skips `finally`.** The detector's evidence ring is
-    a child ffmpeg; relying on `try/finally` left it running after every
-    `systemctl restart`, so two muxers wrote the same `.latest.jpg` at ~20% of a
-    core each. Nothing errored -- the file stayed valid, only the load average
-    climbed (4.40 on a 4-core box). → a `SIGTERM` handler in `main()` plus a
-    sweep in `ring_start()` that kills any leftover muxer for that file, so even
-    a `SIGKILL` or a crash cannot double the cost.
-
-16. **A child process does not die with its parent -- count the real
-    processes.** After any restart involving ffmpeg, check
-    `ps -eo pid,args | grep ffmpeg` rather than trusting `systemctl is-active`:
-    the unit can be `active` while an old worker is still doing the job.
-
-17. **This camera has no absolute position, and every "home" it advertises is a
-    no-op or a drift.** Measured, not assumed:
-
-    | attempt | result |
-    |---|---|
-    | `GetNodes` spaces | only `VelocityGenericSpace`, `VelocitySpaceFOV` |
-    | `AbsoluteMove` | HTTP 500 `env:Sender` "the xml format error"; with a position space, `ter:SpaceNotSupported` |
-    | `GetStatus` | `PanTilt=IDLE\|MOVING` only, **no** `<tt:Position>` |
-    | `HomeSupported` | `false` |
-    | `GotoHomePosition` | HTTP 200, `GetStatus` never `MOVING`, picture unchanged |
-    | `GotoPreset` | moves, but never lands: 0.41, 0.43, 0.49, 0.50, 0.38, 0.44 over six calls |
-    | `SetPreset` with a token | 500 "the requested preset token does not exist"; without a token it assigns one, but the preset often does not survive a session drop (`GetPresets` came back empty) |
-    | ISAPI (Hikvision, since Ezviz is their brand) | every `/ISAPI/...` path 404 |
-
-    So a "look forward" button cannot be one command. `ptzd.py` keeps a ledger
-    of every move since the view was saved and mirrors it in reverse; that lands
-    within about one minimum move (measured 0.09–0.27 on a 0–1 scale where
-    identical is 0.00 and a full pan is 0.84).
-
-18. **The frame-difference ratio is a cliff, not a ramp -- it saturates.**
-    Calibrated on this camera: identical 0.00, one 125 ms move 0.28, one 250 ms
-    move 0.57, anything past ~750 ms **0.80**. Beyond roughly fifteen degrees
-    every direction measures the same, so a greedy hill climb has no gradient
-    and simply stalls (observed: 0.7995 → 0.7986 having accepted no move at
-    all). The metric only works near home, which is exactly where the ledger
-    replay leaves you.
-
-19. **A rejected probe must be undone by mirroring, never by an opposite move.**
-    Each ONVIF move has ~130 ms of dead time before the motor starts, so
-    `+step, -2step, +step` does not return to where it started. A polish loop
-    that "put it back" by hand walked the view from 0.26 to 0.47 while accepting
-    zero improvements. Logging the probe in the ledger and mirroring it is the
-    only cancellation that measured clean.
-
-20. **Short equal-and-opposite moves do NOT cancel; long ones do.** Because the
-    dead time is a fixed ~130 ms per command, it is ~6% of a 2000 ms move (which
-    therefore cancels to 0.005) and well over 100% of a 125 ms move (which
-    drifts monotonically, 0.40 → 0.55 over five rounds). Consequence: the polish
-    step must start *large* (~700 ms) and halve, and the finest step is limited
-    by that dead time -- a residual of about one step is the floor, not a bug.
-
-23. **A click on an arrow must last longer than the motor's dead time.**
-    The panel sent `hold=1` on `pointerdown` and `stop` on `pointerup`, so a
-    normal click fired both back to back. Every ONVIF command has ~130 ms of
-    dead time before the motor starts, so the move was cancelled before it ever
-    began. Measured with that exact sequence the picture changed by 0.038
-    (noise); with the press held for a minimum 450 ms it changes by 0.81. This
-    is what "tidak mengikuti gerakan" actually was, and it is worth measuring
-    the stream first: the source was a healthy 1.2 s behind live with a fragment
-    every 100 ms, so nothing was wrong with the video at all.
-
-25. **Trimming 2 s behind the playhead emptied the whole SourceBuffer, and that
-    was the black-then-grey picture.** This one cost the most because every
-    obvious suspect measured clean: the source was 1.2 s behind live, go2rtc
-    sent one init segment with zero timebase jumps and lost 0.00 s of media in
-    90 s, and the real `avcC` bytes were exactly `profile_idc=100`,
-    `level_idc=41` -- matching the announced `avc1.640029`. The fault was in the
-    player. Instrumenting `SourceBuffer.prototype.remove` in Chrome showed:
-
-        remove:CALL  s=0 e=6.61  before [[0, 8.8]]  currentTime 8.61
-        remove:DONE             after  []            <- entire buffer gone
-
-    After that the clock sat at 8.77 with `readyState 2` while fragments kept
-    arriving from 9.9 onward -- stranded in a hole it can never bridge -- until
-    the watchdog reconnected, which rebuilds the timeline and shows black then
-    grey. Rule: trim only for a genuinely huge backlog (a backgrounded tab),
-    cut far behind the playhead, and afterwards verify the clock is still inside
-    a buffered range, jumping it to the surviving range if not. A stuck clock in
-    front of buffered data is a stranded playhead, not a dead socket: rescue it
-    in place instead of reconnecting.
-
-24. **Rewriting `innerHTML` deletes the wrapper someone else is styling.**
-    `startMse()` replaced `#vwrap`'s contents with a bare `<video>` and in doing
-    so removed the `#vclip` div that the "Potong atas" button applied its
-    transform to, so the button appeared to do nothing. Any code that rebuilds a
-    container must rebuild the wrappers inside it too, and apply the current
-    state afterwards. Also prefer a bottom-anchored `scale()` over a `clip-path`
-    for this: clipping the top leaves a black band, scaling keeps every pixel of
-    the remaining scene undistorted.
-22. **"The view is too high" was the mount, not the PTZ -- prove it before
-    moving anything.** Measured the vertical brightness in eight bands,
-    top->bottom: 142 166 167 154 142 131 121 112. The two brightest, most
-    uniform bands are the ceiling, and they filled the upper half of the frame.
-    Tilting down in 400 ms steps then moved that bias (top mean minus bottom
-    mean) only from 37.4 to 25.1 and it stopped changing from +1600 ms onward,
-    so the motor was already at its bottom limit. No amount of PTZ work could
-    fix it; the honest fix is to clip the top of the live picture (the
-    "Potong atas" button, 0/15/25/35/50%) while the recording keeps the full
-    frame, because it is a separate ffmpeg pipeline.
-21. **The ring image lags the motor by ~2.4 s.** After a 1500 ms pan the frame
-    kept changing until t = 4.2 s while `GetStatus` already said `IDLE`. Any
-    capture made sooner is mid-travel, which silently corrupted most
-    measurements in this investigation. `_settled_gray()` therefore waits for
-    two consecutive frames to agree instead of using a fixed timer.

@@ -8,6 +8,7 @@ ENVF=/opt/cctv/web.env
 USER=$(sed -n 's/^CCTV_USER=//p' "$ENVF" 2>/dev/null | tr -d '"'"'"' ' | head -1)
 PASS=$(sed -n 's/^CCTV_PASS=//p' "$ENVF" 2>/dev/null | tr -d '"'"'"' ' | head -1)
 USER=${USER:-admin}
+[ -f /opt/cctv/cctv.env ] && . /opt/cctv/cctv.env
 HDD=${HDD_MOUNT:-/mnt/hdd}
 
 echo "===== SERVICES ====="

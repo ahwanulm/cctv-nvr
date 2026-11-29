@@ -8,10 +8,10 @@ api:
 rtsp:
   listen: "127.0.0.1:8554"
 
+# WebRTC is not used (the panel plays MSE over the nginx WebSocket), so it is
+# switched off instead of listening on every interface.
 webrtc:
-  listen: ":8555"
-  candidates:
-    - CAMERA_HOST_IP:8555
+  listen: ""
 
 # Credentials live here. Keep this file chmod 600.
 # install.sh fills these in from .env (CAM_USER / CAM_PASS / CAM_IP).

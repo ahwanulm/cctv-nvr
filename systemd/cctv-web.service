@@ -5,6 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# HDD_MOUNT (and other shared settings) written by install.sh from .env
+EnvironmentFile=-/opt/cctv/cctv.env
 ExecStart=/usr/bin/python3 /opt/cctv/web.py
 Restart=always
 RestartSec=5

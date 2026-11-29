@@ -75,8 +75,8 @@ RECONNECT_SECS = 5.0
 # GotoPreset actually lands. "Look forward" is therefore done by measuring the
 # picture and steering on it, which needs these knobs.
 HOME_FILE = os.environ.get("PTZ_HOME_FILE", "/opt/cctv/ptz_home.json")
-HOME_CURRENT = os.environ.get("PTZ_HOME_CURRENT",
-                              "/mnt/hdd/cctv/motion/.latest.jpg")
+HOME_CURRENT = os.environ.get("PTZ_HOME_CURRENT", os.path.join(
+    os.environ.get("HDD_MOUNT", "/mnt/hdd"), "cctv/motion/.latest.jpg"))
 HOME_TMP = os.environ.get("PTZ_HOME_TMP", "/tmp/.ptz_home_cur.jpg")
 HOME_W, HOME_H = 160, 90
 HOME_DELTA = 18          # pixel counts as changed above this grey difference

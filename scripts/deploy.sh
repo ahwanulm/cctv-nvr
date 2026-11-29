@@ -4,7 +4,8 @@
 #   ./scripts/deploy.sh            # uses the host from .env (DEPLOY_HOST)
 #   DEPLOY_HOST=root@1.2.3.4 ./scripts/deploy.sh
 #
-# Only code is copied; secrets on the box are left alone.
+# Code, systemd units and the nginx vhost are copied; secrets on the box
+# (web.env, camera.env, go2rtc.yaml, htpasswd) are left alone.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -17,6 +18,10 @@ fi
 HOST="${DEPLOY_HOST:-${STB_HOST:-}}"
 [[ -n "$HOST" ]] || { echo "set DEPLOY_HOST=root@<stb-ip> in .env" >&2; exit 1; }
 
+# accept-new trusts a box the first time and refuses if its key ever changes,
+# instead of `no`, which would hand root to anyone who answers on that IP.
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new)
+
 log() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 
 log "syntax check"
@@ -24,21 +29,38 @@ for f in "$REPO_DIR"/app/*.py; do
   python3 -m py_compile "$f"
 done
 
-log "backing up current web.py on $HOST"
-ssh -o StrictHostKeyChecking=no "$HOST" \
-  "cp -a $DEST/web.py $DEST/backup/web.py.\$(date +%Y%m%d-%H%M%S) 2>/dev/null || true"
+log "backing up current web.py and panel.html on $HOST"
+ssh "${SSH_OPTS[@]}" "$HOST" \
+  "ts=\$(date +%Y%m%d-%H%M%S); mkdir -p $DEST/backup;
+   cp -a $DEST/web.py $DEST/backup/web.py.\$ts 2>/dev/null || true;
+   cp -a $DEST/panel.html $DEST/backup/panel.html.\$ts 2>/dev/null || true"
 
 log "copying files"
-scp -o StrictHostKeyChecking=no "$REPO_DIR"/app/*.py "$REPO_DIR"/app/*.sh \
+scp "${SSH_OPTS[@]}" "$REPO_DIR"/app/*.py "$REPO_DIR"/app/*.sh \
     "$REPO_DIR"/app/panel.html "$HOST:$DEST/" >/dev/null
 
+if [[ -n "${HDD_MOUNT:-}" ]]; then
+  log "writing $DEST/cctv.env (HDD_MOUNT=$HDD_MOUNT)"
+  printf 'HDD_MOUNT=%s\n' "$HDD_MOUNT" | ssh "${SSH_OPTS[@]}" "$HOST" "cat > $DEST/cctv.env"
+fi
+
 log "installing systemd units"
-scp -o StrictHostKeyChecking=no "$REPO_DIR"/systemd/*.service "$HOST:/tmp/" >/dev/null
-ssh -o StrictHostKeyChecking=no "$HOST" \
-  "install -m 0644 /tmp/*.service /etc/systemd/system/ && systemctl daemon-reload"
+tmp=$(ssh "${SSH_OPTS[@]}" "$HOST" "mktemp -d")
+scp "${SSH_OPTS[@]}" "$REPO_DIR"/systemd/*.service "$HOST:$tmp/" >/dev/null
+ssh "${SSH_OPTS[@]}" "$HOST" \
+  "install -m 0644 $tmp/*.service /etc/systemd/system/ && rm -rf $tmp && systemctl daemon-reload"
+
+if [[ -n "${PUBLIC_HOST:-}" ]]; then
+  log "updating nginx vhost for $PUBLIC_HOST"
+  sed "s|cctv.example.com|$PUBLIC_HOST|" "$REPO_DIR/conf/nginx-cctv.conf" |
+    ssh "${SSH_OPTS[@]}" "$HOST" \
+      "f=/etc/nginx/sites-available/$PUBLIC_HOST.conf; cp -a \$f \$f.bak 2>/dev/null || true;
+       cat > \$f && if nginx -t 2>/dev/null; then systemctl reload nginx;
+       else echo '  nginx -t FAILED, restoring the old vhost' >&2; cp -a \$f.bak \$f; fi"
+fi
 
 log "restarting"
-ssh -o StrictHostKeyChecking=no "$HOST" \
+ssh "${SSH_OPTS[@]}" "$HOST" \
   "systemctl restart cctv-web cctv-recorder cctv-motion cctv-ptzd; sleep 3;
    for s in go2rtc cctv-web cctv-recorder cctv-motion cctv-ptzd nginx; do
      printf '  %-14s %s\n' \$s \$(systemctl is-active \$s);
