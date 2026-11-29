@@ -575,6 +575,26 @@ Dikumpulkan di sini supaya tidak terulang.
     lewat `playbackRate`, bukan seek (#7). Terukur stabil 0,64 detik di
     belakang ujung buffer.
 
+40. **"Kamera sering memaksa ke atas": dua bug yang saling menguatkan.**
+    (a) Tombol tahan yang tidak pernah berhenti: batas pengaman 60 detik
+    menghentikan motor sekali tapi thread pengulang tetap mengirim gerak tiap
+    0,5 detik selamanya, dan panel tidak mengirim stop bila jawaban "tahan"
+    lambat (log nginx: tahan tanpa stop). Terbukti: dengan ptzd dimatikan
+    kamera diam 40 detik; dengan ptzd jalan motor bergerak tiap ±4 detik
+    tanpa perintah. Kini tahan berupa **sewa 2,5 detik** yang diperbarui panel
+    tiap 0,8 detik, dan panel selalu mengirim stop. (b) Kamera ini selalu di
+    batas bawah tilt, jadi "turun" biasanya tidak bergerak — tapi lamanya
+    tekan tetap dicatat, dan Depan memutarnya balik sebagai **naik**. Kini
+    setelah tombol dilepas gambar sebelum/sesudah dibandingkan dengan
+    **pergeseran seluruh gambar** (korelasi fase), bukan persentase piksel:
+    orang yang bergerak di ruangan mengubah 7,6% piksel saat motor diam. Di
+    kamera ini tilt juga menggeser gambar ke samping (naik → dx=−9 dy=6),
+    jadi kedua sumbu dihitung, dan gambar "sesudah" diambil setelah 6 detik +
+    stabil (4 detik terlalu cepat: gerakan turun yang nyata terbaca dy=1).
+    Tekanan turun yang tidak menggeser gambar menandai **lantai tilt**;
+    gerakan turun berikutnya hanya dicatat sampai lantai itu (terukur: turun
+    1,6 detik setelah sudah kembali → dipotong ke 0 ms; tilt bersih 0).
+
 ## Tombol "Depan" (reset PTZ)
 
 Panel punya dua tombol di kartu PTZ:

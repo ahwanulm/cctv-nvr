@@ -60,6 +60,11 @@ SOCK = os.environ.get("PTZ_SOCK", "/run/cctv-ptz/ptzd.sock")
 SPEED_MAX = 7.0
 # A hold is force-stopped after this even if the release never arrives.
 HOLD_MAX_MS = 60000
+# A hold lasts this long unless the panel renews it (it does every ~0.8 s).
+HOLD_LEASE_MS = 2500
+# a move that shifted the picture by no more than this many pixels (of 160x90)
+# "did nothing": the motor is at a limit
+NO_EFFECT_PX = 1
 # A timed move is capped lower: nobody means to pan for more than this in one tap.
 MAX_MOVE_MS = 8000
 # The camera stops a ContinuousMove on its own after a moment (measured: a single
@@ -201,6 +206,8 @@ class Ptz:
         # forgets how to get back (README: "kalau cctv-ptzd di-restart,
         # catatan gerakan hilang").
         self.ledger = self._ledger_load()
+        # bottom tilt limit, relative to front in ledger ms (None = not seen yet)
+        self.tilt_floor = self._home_data().get("tilt_floor")
         self.held = None
         self.keepalive = None
         self.measuring = False     # pauses the hold keep-alive during home()
@@ -213,6 +220,7 @@ class Ptz:
         self.track_target = None
         self.track_last_move = None
         self.track_blocked = set()
+        self.last_move_end = 0.0  # when the last manual move stopped
 
     # ------------------------------------------------------------- session
     def ensure(self):
@@ -257,6 +265,15 @@ class Ptz:
 
         def fire():
             self.timer = None
+            if self.held:
+                # A hold whose lease ran out: the panel stopped renewing it
+                # (button released without a stop arriving, tab closed,
+                # network gone). This used to stop the motor ONCE and leave
+                # the keep-alive thread re-sending the move every 0.5 s for
+                # ever -- the camera kept pushing in the last direction.
+                log("hold: sewa habis, berhenti")
+                self.stop()
+                return
             try:
                 self.call(lambda c: c.stop())
                 log("auto-stop")
@@ -303,12 +320,19 @@ class Ptz:
         self._cancel_timer()
         self._keepalive_stop()
         mark_busy(0)
-        # A hold's duration is only known now: log what it actually travelled.
+        self.last_move_end = time.time()
+        # A hold's duration is only known now: log what it actually travelled
+        # -- if it travelled at all (see _check_effect).
         held = getattr(self, "held", None)
         if held:
             self.held = None
-            direction, t0 = held
-            self._ledger_add(direction, int((time.time() - t0) * 1000))
+            direction, t0, before = held
+            ms = int((time.time() - t0) * 1000)
+            idx = len(self.ledger)
+            self._ledger_add(direction, ms)
+            if len(self.ledger) > idx:
+                threading.Thread(target=self._check_effect,
+                                 args=(idx, self.ledger[idx], before), daemon=True).start()
         err = None
         for _ in range(2):
             try:
@@ -318,6 +342,70 @@ class Ptz:
             except Exception as e:
                 err = str(e)[:160]
         return {"ok": False, "error": err}
+
+    def _check_effect(self, idx, entry, before):
+        """Drop a ledger entry whose move did not change the picture.
+
+        This camera sits at its bottom tilt limit, so "down" is usually a
+        no-op -- but the hold's duration was still logged, and "Depan" (or
+        tracking's return to front) replayed it as the same time of tilt UP:
+        the camera was pushed up out of a position it never left. Compare the
+        picture before the press with the picture once the ring photo has
+        caught up (~3.5 s, README #37); unchanged = nothing moved.
+        """
+        if before is None:
+            log(f"ledger: {entry} dicatat tanpa cek (gambar awal tidak ada / belum stabil)")
+            return
+        # The ring photo trails the motor by up to ~3.6 s, plus the move's own
+        # length: reading it after 4 s took a real 1 s move back down as "no
+        # shift" (measured dy=1 instead of ~-17). Wait it out, then insist on
+        # two photos that agree.
+        time.sleep(6.0)
+        after = self._settled_gray(min_s=0.0, max_s=4.0)
+        if after is None:
+            return
+        # Whole-picture SHIFT, not "how many pixels changed": a person moving in
+        # the room changed 7.6 % of the pixels during a down-press at the
+        # limit (measured), which a ratio test reads as "it moved". A motor
+        # move shifts everything; a person does not shift the scene.
+        dx, dy = self._shift(before, after)
+        # either axis: on this mount a tilt also shifts the picture sideways
+        # (measured: up -> dx=-9 dy=6, back down -> dx=8 dy=0)
+        moved = max(abs(dx), abs(dy))
+        log(f"ledger: cek {entry}: geser dx={dx} dy={dy}")
+        if moved <= NO_EFFECT_PX and idx < len(self.ledger) and self.ledger[idx] == entry:
+            del self.ledger[idx]
+            self._ledger_save()
+            log(f"ledger: {entry} tidak mengubah gambar (batas motor), tidak dicatat")
+            if entry[0] == "tilt" and entry[1] < 0:
+                self._set_floor()
+
+    @staticmethod
+    def _shift(a, b):
+        """(dx, dy) pixels the scene moved from a to b (phase correlation)."""
+        if np is None:
+            return (0, 0) if Ptz._ratio(a, b) < 0.03 else (99, 99)
+        A = np.frombuffer(a, np.uint8).reshape(HOME_H, HOME_W).astype(np.float32)
+        B = np.frombuffer(b, np.uint8).reshape(HOME_H, HOME_W).astype(np.float32)
+        win = np.outer(np.hanning(HOME_H), np.hanning(HOME_W))
+        fa = np.fft.fft2((A - A.mean()) * win)
+        fb = np.fft.fft2((B - B.mean()) * win)
+        r = fb * np.conj(fa)
+        r /= np.abs(r) + 1e-9
+        c = np.real(np.fft.ifft2(r))
+        y, x = np.unravel_index(int(np.argmax(c)), c.shape)
+        dy = y - HOME_H if y > HOME_H // 2 else y
+        dx = x - HOME_W if x > HOME_W // 2 else x
+        return int(dx), int(dy)
+
+    def _grab_before(self, box):
+        # The "before" picture is only trustworthy if the previous move has
+        # had time to show in the ring photo; otherwise do not judge at all
+        # (keeping a real move is safer than dropping it).
+        if time.time() - self.last_move_end < 6.0:
+            box["img"] = None
+            return
+        box["img"] = self._grab_gray(timeout_s=2.0)
 
     def center(self):
         """Deprecated shim. GotoHomePosition is a no-op on this camera."""
@@ -493,6 +581,8 @@ class Ptz:
         keep["saved_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
         keep["w"], keep["h"] = HOME_W, HOME_H
         keep["ledger"] = []
+        keep.pop("tilt_floor", None)   # relative to the old front
+        self.tilt_floor = None
         self._home_write(keep)
         # 'front' is wherever the camera is right now, so the move history
         # before this moment is irrelevant to getting back here.
@@ -577,14 +667,41 @@ class Ptz:
         self.ledger = []
         self._ledger_save()
 
+    def _tilt_pos(self):
+        """Tilt relative to 'front' in ms of motor time (sum of the ledger)."""
+        return sum(ms for axis, ms in self.ledger if axis == "tilt")
+
     def _ledger_add(self, direction, ms):
-        """Record one move so it can be undone exactly later."""
+        """Record one move so it can be undone exactly later.
+
+        A press's DURATION is not its travel near a limit: measured, a 1.6 s
+        "down" that hit the bottom after ~3 px was logged as 1.6 s, and the
+        replay then tilted the camera UP by that much. Once the bottom has
+        been seen (tilt_floor, see _check_effect), a down move is recorded
+        only as far as the floor.
+        """
         sign = {"left": -1, "right": 1, "up": 1, "down": -1}.get(direction)
         if sign is None or ms <= 0:
             return
         axis = "pan" if direction in ("left", "right") else "tilt"
-        self.ledger.append((axis, sign * int(ms)))
+        ms = int(ms)
+        if direction == "down" and self.tilt_floor is not None:
+            room = self._tilt_pos() - self.tilt_floor
+            if ms > room:
+                log(f"ledger: turun {ms} ms dipotong ke {max(0, room)} ms (lantai tilt)")
+            ms = max(0, min(ms, room))
+            if ms == 0:
+                return
+        self.ledger.append((axis, sign * ms))
         self._ledger_save()
+
+    def _set_floor(self):
+        """We are at the bottom tilt limit right now."""
+        self.tilt_floor = self._tilt_pos()
+        d = self._home_data()
+        d["tilt_floor"] = self.tilt_floor
+        self._home_write(d)
+        log(f"ledger: lantai tilt = {self.tilt_floor} ms dari depan")
 
     def _replay_inverse(self, speed=HOME_SPEED):
         """Undo the recorded moves by mirroring them in reverse order.
@@ -857,7 +974,19 @@ class Ptz:
             return {"ok": False, "busy": True,
                     "error": "kamera sedang menuju depan — tekan ■ untuk membatalkan"}
         speed = max(0.5, min(float(speed), SPEED_MAX))
+        if hold and self.held and self.held[0] == direction and self.keepalive is not None:
+            # The panel renews a hold while the button is down: extend the
+            # lease, change nothing else (no restart, no jitter).
+            self._arm(HOLD_LEASE_MS)
+            mark_busy(HOLD_KEEPALIVE_S * 2)
+            return {"ok": True, "dir": direction, "hold": True, "renewed": True}
+        if self.held:
+            self.stop()                    # another direction: end the old hold first
         mark_busy(HOLD_KEEPALIVE_S * 2 if hold else min(int(ms or 400), MAX_MOVE_MS) / 1000.0)
+        before = {}
+        if hold:
+            # picture before the press, to tell later whether it moved at all
+            threading.Thread(target=self._grab_before, args=(before,), daemon=True).start()
         t0 = time.time()
         try:
             self.call(lambda c: c.move_dir(direction, speed))
@@ -868,12 +997,23 @@ class Ptz:
         self.started_at = time.time()
 
         if hold:
-            # Long safety cap, and re-send the move while the button is held:
-            # the camera ends a ContinuousMove on its own, which is what made a
-            # held button stutter (IDLE at 0.6 s, 6.4 s, 8.2 s in one press).
-            self._arm(HOLD_MAX_MS)
-            self.held = (direction, time.time())
+            # A LEASE, not a long cap: the panel renews it every ~0.8 s while
+            # the button is down, so a lost release (seen: no stop at all after
+            # holds that answered slowly) ends the move within HOLD_LEASE_MS
+            # instead of after a minute -- or, before the keep-alive fix, never.
+            # The keep-alive re-sends the move meanwhile: the camera ends a
+            # ContinuousMove on its own (IDLE at 0.6 s, 6.4 s, 8.2 s in one press).
+            self._arm(HOLD_LEASE_MS)
+            self.held = (direction, time.time(), None)
             self._keepalive_start(direction, speed)
+
+            def attach():
+                deadline = time.time() + 2.5
+                while "img" not in before and time.time() < deadline:
+                    time.sleep(0.05)
+                if self.held and self.held[0] == direction:
+                    self.held = (direction, self.held[1], before.get("img"))
+            threading.Thread(target=attach, daemon=True).start()
             return {"ok": True, "dir": direction, "hold": True,
                     "backend": "onvif", "took_ms": round(took)}
         if ms is None:
@@ -881,6 +1021,7 @@ class Ptz:
         self._keepalive_stop()
         ms = max(50, min(int(ms), MAX_MOVE_MS))
         self._arm(ms)
+        self.last_move_end = time.time() + ms / 1000.0
         # Remember it, so "home" can mirror it. A hold's real duration is not
         # known here (the stop arrives later), so holds are not logged; the
         # polish stage still copes, it just has less help.
@@ -1013,6 +1154,8 @@ def _track_step(p, boxes=None):
                 p.ledger.pop()
                 p._ledger_save()
             log(f"ikuti: {lm['dir']} tidak mengubah gambar (batas motor?), arah ini dihentikan")
+            if lm["dir"] == "down":
+                p._set_floor()
 
     ex, ey = cx - 0.5, cy - 0.5
     direction = None

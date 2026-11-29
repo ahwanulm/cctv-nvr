@@ -1126,34 +1126,45 @@ function bindHold(btn, dir){
   // button did nothing" or "it does not follow". Hold every press at least
   // MIN_HOLD_MS so a tap always produces a visible move.
   const MIN_HOLD_MS = 450;
-  let armed = false;
+  // The daemon holds a move only on a ~2.5 s lease that this renews while the
+  // button is down. Before, one hold request started a move that only a stop
+  // could end -- and when the hold answered slowly the panel took it as failed
+  // and never sent the stop (seen in the nginx log: holds with no stop), so
+  // the camera kept pushing in that direction.
+  const RENEW_MS = 800;
+  let pressed = false;
   let pressAt = 0;
+  let renew = null;
   const start = async (ev)=>{
     if(ev && ev.preventDefault) ev.preventDefault();
-    if(armed) return;
-    armed = true;
+    if(pressed) return;
+    pressed = true;
     pressAt = Date.now();
     btn.classList.add('held');
-    const r = await api('/api/ptz/'+dir+'?speed=5&hold=1', {method:'POST'});
-    if(!r || !r.ok){
-      armed = false;
-      btn.classList.remove('held');
-      msg('PTZ gagal: '+((r && r.error) || 'tidak diketahui'));
-    }else{
-      msg('PTZ '+dir+' bergerak…');
-    }
+    renew = setInterval(()=>{ if(pressed) api('/api/ptz/'+dir+'?speed=5&hold=1', {method:'POST'}).catch(()=>{}); }, RENEW_MS);
+    let r = null;
+    try{ r = await api('/api/ptz/'+dir+'?speed=5&hold=1', {method:'POST'}); }catch(e){}
+    if(!pressed) return;
+    if(r && r.ok) msg('PTZ '+dir+' bergerak…');
+    else if(r && r.busy) msg('PTZ: '+r.error);
+    else msg('PTZ: menunggu jawaban kamera…');
   };
   const end = async ()=>{
-    if(!armed) return;
-    armed = false;
+    if(!pressed) return;
+    pressed = false;
+    clearInterval(renew); renew = null;
     btn.classList.remove('held');
     const held = Date.now() - pressAt;
     if(held < MIN_HOLD_MS){
       // let the move actually happen before cancelling it
       await new Promise(r=>setTimeout(r, MIN_HOLD_MS - held));
     }
-    await api('/api/ptz/stop', {method:'POST'});
-    msg('PTZ berhenti');
+    // ALWAYS stop, even if the start looked failed: the daemon may have
+    // started moving anyway. Retry once if the stop itself fails.
+    let r = null;
+    try{ r = await api('/api/ptz/stop', {method:'POST'}); }catch(e){}
+    if(!r || !r.ok){ try{ r = await api('/api/ptz/stop', {method:'POST'}); }catch(e){} }
+    msg(r && r.ok ? 'PTZ berhenti' : 'PTZ: stop belum terkirim — kamera berhenti sendiri dalam ±3 detik');
   };
   btn.addEventListener('pointerdown', start);
   // Stop only when the press genuinely ends. 'pointerleave' made the camera
