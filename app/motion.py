@@ -1,29 +1,47 @@
 #!/usr/bin/env python3
-"""Local motion detection for CCTV.
+"""Local motion detection for CCTV (continuous, pixel-difference based).
 
-Runs on the Armbian box, NOT in the Ezviz cloud (cloud switch returns 2004).
+Why this was rewritten
+----------------------
+The previous version ran ffmpeg in 20 s bursts and used ffmpeg's `scene` filter
+with THRESH=0.08. Both choices were measured and both were wrong:
 
-Key constraints learned the hard way:
+  * The scene filter is a whole-frame change metric. On this camera a static
+    scene scores 0.016 and a slow pan only ~0.02, so THRESH=0.08 fired only when
+    almost the entire frame changed. Measured with a PTZ pan as a stimulus, 5 of
+    8 motions produced no event at all, and the ones that did took 5.8-12.7 s.
 
-1. The camera accepts only TWO concurrent RTSP sessions. go2rtc already holds
-   both (h6c_main = ch101 for recording, h6c_sub = ch102 for live+motion), so
-   this process must NEVER open its own RTSP connection to the camera.
-   Snapshots therefore come from go2rtc's /api/frame.jpeg endpoint.
+  * Bursts created blind windows. Cycle was analyse ~21 s -> die -> 1 s sleep ->
+    reopen RTSP (~2-4 s) -> discard WARMUP=4 s. Effective detection time was
+    66% of wall clock, and the 4 s warmup sat right at the start of every burst.
 
-2. A long-lived ffmpeg consumer of go2rtc's RTSP relay eventually wedges: the
-   process stays alive burning CPU but sits in futex/do_sys_poll waiting for
-   packets that never arrive (observed after ~2-5 minutes). While wedged it
-   silently detects nothing, which looks like "motion detection stopped".
+  * The 1 Hz scene detector also missed short crossings: at 1 Hz a person can
+    pass between samples.
 
-   Rather than fight that, this detector uses SHORT BURSTS: it analyses ~20 s
-   of video, exits, and reconnects. A stuck connection can therefore only lose
-   at most one burst, and the stall watchdog kills a burst early if the decoded
-   frame counter stops advancing.
+What this version does instead
+------------------------------
+One long-lived ffmpeg decoder (verified to run 200 s / 985 frames without
+wedging) downscales to 160x90 grey at 5 fps and pipes raw frames. Each frame is
+compared with the previous one and the fraction of pixels that moved more than
+DELTA is the motion score. That metric is far sharper than `scene`:
+
+    static scene    median 0.0000, p90 0.0001, p99 0.0074
+    full pan        max    0.6595
+
+No burst cycle, no RTSP reopen, no warmup discard. Detection is continuous.
+
+Constraints that still hold
+---------------------------
+* The camera accepts only TWO concurrent RTSP sessions and go2rtc holds both,
+  so this reads go2rtc's relay (127.0.0.1:8554), never the camera.
+* Snapshots come from go2rtc's /api/frame.jpeg, which opens no new session.
+* Events keep the same events.jsonl format, so the panel needs no change.
 """
+import collections
 import datetime
 import json
 import os
-import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -32,23 +50,106 @@ import urllib.request
 
 RTSP = os.environ.get("MOTION_RTSP", "rtsp://127.0.0.1:8554/h6c_sub")
 SNAP_URL = os.environ.get("MOTION_SNAP_URL",
-                          "http://127.0.0.1:1984/api/frame.jpeg?src=h6c_sub")
+                          "http://127.0.0.1:1984/api/frame.jpeg?src=h6c_mse")
+# Fallback for the evidence photo. Both sources return the same 768x432 MJPEG
+# frame (measured MAD 0.0014 between them), but h6c_mse answers in ~0.8 s while
+# h6c_sub takes ~4.0 s because it has to start a consumer on the camera. Since
+# the snapshot no longer blocks frame reading (it runs in a worker thread) this
+# is a fallback only.
+SNAP_URL_FALLBACK = os.environ.get("MOTION_SNAP_URL_FALLBACK",
+                                   "http://127.0.0.1:1984/api/frame.jpeg?src=h6c_sub")
 _HDD = os.environ.get("HDD_MOUNT", "/mnt/hdd")
 OUTDIR = os.path.join(_HDD, "cctv/motion")
 EVENTS = os.path.join(OUTDIR, "events.jsonl")
 
-THRESH = 0.08        # scene-change threshold (0-1)
-COOLDOWN = 20        # seconds between saved events
+# --- analysis resolution ---------------------------------------------------
+W, H = 160, 90
+# The camera substream is natively 10 fps. fps=5 does NOT give 5 frames/s: it was
+# measured delivering 3.83 fps, because ffmpeg drops unevenly when resampling
+# downwards. Asking for 10 keeps every frame the camera actually sends (measured
+# 8.6 fps) at the same CPU cost, and halves the worst-case detection delay.
+FPS = 10
+DELTA = 18            # grey-level change that counts as "this pixel moved"
+
+# --- detection thresholds --------------------------------------------------
+# Measured on this camera (160x90 grey, DELTA=18, 5 fps):
+#
+#   scenario                     per-frame ratio
+#   noise floor, p99                 0.00028
+#   person at 5 m  (8x26 px)         0.0108   = 39x noise
+#   person at 3 m  (13x42 px)        0.0233   = 83x noise
+#   person at 2 m  (20x60 px)        0.0434
+#   full PTZ pan                     0.66-0.75
+#
+# TRIG sits at 0.0025: ~9x above the measured noise floor (p99 = 0.00028) and
+# within reach of a person walking slowly. At 10 fps a person moving 1 px per
+# frame produces 0.0036-0.0063 depending on distance, so anything higher misses
+# slow walkers -- which is exactly the complaint this rewrite is fixing.
+TRIG = 0.0025
+
+# Confirmation is over a short WINDOW, not consecutive frames. The distinction
+# matters: a decoder glitch or a light flick produces ONE frame above TRIG,
+# while a person walking produces a sustained run. Requiring 4 frames above TRIG
+# within the last 15 (1.5 s at 10 fps) lets a slow subject accumulate evidence
+# over several frames without letting a single spike through.
+CONFIRM_FRAMES = 4
+CONFIRM_WINDOW = 15
+# A weaker secondary path: a frame far above the running baseline is also
+# evidence, if it repeats. 2 such frames inside the window is enough.
+RISE_MULT = 6.0
+RISE_FRAMES = 2
+
+# A single frame is never enough evidence. Two things produce exactly one huge
+# frame and nothing else: an HEVC keyframe recovery (measured 0.83, once per
+# connection) and a lighting switch. These gates make that impossible to fake
+# when the frame changes EVERYTHING.
+SCENE_RATIO = 0.25    # a frame this different is a scene change, not a subject
+SCENE_FILL = 0.85     # ...and it fills its bounding box completely
+GLITCH_SECS = 3.0     # ignore frames while the decoder resyncs
+
+# Fill gate. A subject changes a solid blob; decoder speckle changes scattered
+# pixels, so its bounding box is huge and mostly empty. Measured at 1 px
+# displacement: person 0.10-0.22, real speckle 0.003-0.014, random noise
+# accumulated over a full frame 0.01-0.06.
+MIN_FILL = 0.10
+
+COOLDOWN = 20         # seconds between saved events
 MAX_EVENTS = 500
-BURST_SECS = 20      # length of one analysis burst before reconnecting
-STALL_SECS = 8       # kill a burst if the frame counter stops advancing
-# ffmpeg reports scene=1.0 for the very first frame of every connection, so new
-# bursts used to fire a fake "motion" event every ~44 s. Ignore the opening
-# frames of each burst, and additionally require a real pixel change before
-# saving a snapshot.
-WARMUP_SECS = 4
-MIN_CHANGED = 40     # of 2304 downscaled pixels (64x36) must differ
-PIXEL_DELTA = 25     # channel difference that counts as "changed"
+SETTLE_SECS = 2.0     # after firing, let the scene settle before re-arming
+SAVE_PIXEL_DELTA = 25 # delta used when comparing saved snapshots
+# The snapshot comparison is informational only: it is shown in the event log so
+# the difference from the previous event is visible, but it no longer discards
+# events. A camera that pans away and back returns to an identical scene, and
+# gating on that silently dropped 3 of 8 real detections.
+
+# --- evidence photo ("ring") ------------------------------------------------
+# Asking go2rtc for a snapshot costs 1-5 s: /api/frame.jpeg has to start a
+# consumer for that stream, and a fresh RTSP connection needs ~3 s before its
+# first keyframe. Measured snapshots therefore landed 2-5 s AFTER the movement
+# had already finished -- the saved photo showed an empty scene, and the
+# de-duplication then rejected 2 of 6 real events.
+#
+# Fix: one long-lived low-rate muxer keeps the newest full-resolution JPEG on
+# disk at all times, so the evidence photo is simply copied at fire time.
+#
+# Measured cost: ~20% of one core regardless of frame rate (it is dominated by
+# decoding the 768x432 HEVC, not by JPEG encoding), so 2 fps is taken as it
+# halves the photo's age to ~0.5 s for free. q:v 6 keeps the file at 51 kB with
+# no visible loss for evidence purposes.
+EVIDENCE_FPS = 2
+EVIDENCE_QUALITY = 6          # ffmpeg -q:v, lower is better
+EVIDENCE_JPEG = os.path.join(OUTDIR, ".latest.jpg")
+EVIDENCE_MAX_AGE = 3.0        # older than this -> fall back to a live snapshot
+
+STALL_SECS = 10       # no frame for this long -> restart the decoder
+# Every fresh RTSP connection delivers one frame that is wildly different from
+# the previous one (decoder warmup / keyframe seek). Measured: ratio 0.66 on the
+# first frame of a connection, against a static-scene median of 0.0000. Without
+# this guard every reconnect produced a fake motion event.
+WARMUP_FRAMES = 6
+# MOTION_DEBUG=1 prints the highest per-frame ratio of each second. Used to
+# calibrate against real events instead of guessing thresholds.
+DEBUG = os.environ.get("MOTION_DEBUG") == "1"
 
 
 def log(msg):
@@ -67,190 +168,401 @@ def trim_events():
 
 
 def grab_snapshot(path):
-    """Fetch one JPEG from go2rtc - opens no new camera connection."""
+    """Put an evidence JPEG at `path` as fast as possible.
+
+    Preferred: copy the newest frame kept by the ring muxer (sub-millisecond, and
+    at most ~0.6 s old). Fallback: ask go2rtc, which costs 1-5 s because it must
+    start a consumer, and open a direct RTSP grab as a last resort.
+    """
+    # 1. the pre-decoded ring frame
     try:
-        with urllib.request.urlopen(SNAP_URL, timeout=15) as r:
-            data = r.read()
-        if len(data) < 1000:
-            log(f"snapshot terlalu kecil ({len(data)} B), dilewati")
-            return False
-        tmp = path + ".part"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, path)
-        return True
+        age = time.time() - os.path.getmtime(EVIDENCE_JPEG)
+        if age <= EVIDENCE_MAX_AGE:
+            shutil.copyfile(EVIDENCE_JPEG, path)
+            if os.path.getsize(path) > 1000:
+                return True
+            log(f"ring frame terlalu kecil ({os.path.getsize(path)} B)")
+        else:
+            log(f"ring frame basi ({age:.1f}s), pakai snapshot langsung")
+    except FileNotFoundError:
+        log("ring frame belum ada, pakai snapshot langsung")
     except Exception as e:
-        log(f"snapshot gagal: {str(e)[:120]}")
-        return False
+        log(f"ring frame gagal: {str(e)[:100]}")
+
+    # 2. go2rtc
+    for url in (SNAP_URL, SNAP_URL_FALLBACK):
+        try:
+            with urllib.request.urlopen(url, timeout=20) as r:
+                data = r.read()
+            if len(data) < 1000:
+                continue
+            tmp = path + ".part"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, path)
+            return True
+        except Exception as e:
+            log(f"snapshot gagal dari {url}: {str(e)[:100]}")
+    return False
 
 
 def pixel_changed(a, b):
-    """Count how many of 2304 downscaled pixels differ meaningfully.
-
-    Returns None if the comparison itself fails.
-    """
-    cmd = [
-        "ffmpeg", "-v", "error", "-i", a, "-i", b,
-        "-filter_complex",
-        "[0][1]blend=all_mode=difference,scale=64:36,format=gray",
-        "-f", "rawvideo", "-",
-    ]
+    """Count how many of 2304 downscaled pixels differ meaningfully."""
+    cmd = ["ffmpeg", "-v", "error", "-i", a, "-i", b,
+           "-filter_complex",
+           "[0][1]blend=all_mode=difference,scale=64:36,format=gray",
+           "-f", "rawvideo", "-"]
     try:
         out = subprocess.run(cmd, capture_output=True, timeout=20).stdout
     except Exception:
         return None
     if len(out) < 64 * 36:
         return None
-    return sum(1 for v in out[:64 * 36] if v > PIXEL_DELTA)
+    return sum(1 for v in out[:64 * 36] if v > SAVE_PIXEL_DELTA)
 
 
-def run_burst(last_good):
-    """Analyse BURST_SECS of video; return (frames, last_good_path)."""
-    cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "info",
-        "-rtsp_transport", "tcp",
-        "-i", RTSP,
-        "-an",
-        "-t", str(BURST_SECS),
-        # gte(scene,0) passes EVERY frame (so the frame counter and watchdog
-        # keep working) while still computing a scene score per frame, which is
-        # what we parse below. Using gt(scene,THRESH) here would drop all frames
-        # on a still scene and look like a dead pipeline.
-        "-vf", "select='gte(scene,0)',metadata=print",
-        "-progress", "pipe:1", "-stats_period", "1",
-        "-f", "null", "-",
-    ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, bufsize=1)
-
-    state = {"frames": 0, "last": time.time(), "stop": False}
-
-    def progress_reader():
-        try:
-            for line in proc.stdout:
-                line = line.strip()
-                if line.startswith("frame="):
-                    try:
-                        n = int(line.split("=", 1)[1])
-                    except ValueError:
-                        continue
-                    if n != state["frames"]:
-                        state["frames"] = n
-                        state["last"] = time.time()
-        except Exception:
-            pass
-
-    def watchdog():
-        while not state["stop"]:
-            time.sleep(2)
-            if state["stop"]:
-                return
-            idle = time.time() - state["last"]
-            if idle > STALL_SECS:
-                log(f"burst macet ({idle:.0f}s tanpa frame), potong")
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                return
-
-    threading.Thread(target=progress_reader, daemon=True).start()
-    threading.Thread(target=watchdog, daemon=True).start()
-
-    started = time.time()
-    last_event = 0.0
-    score_re = re.compile(r"scene_score=([0-9.]+)")
-    try:
-        for line in proc.stderr:
-            m = score_re.search(line)
-            if not m:
-                continue
-            try:
-                score = float(m.group(1))
-            except ValueError:
-                continue
-            if score < THRESH:
-                continue
-            if time.time() - started < WARMUP_SECS:
-                continue       # first frames of a burst always score high
-            now = time.time()
-            if now - last_event < COOLDOWN:
-                continue
-            last_event = now
-            os.makedirs(OUTDIR, exist_ok=True)
-            cand = os.path.join(OUTDIR, ".candidate.jpg")
-            if not grab_snapshot(cand):
-                continue
-
-            # A high scene score can also come from sensor noise / auto-exposure.
-            # Only keep the event if a meaningful number of pixels actually
-            # changed compared with the previous saved frame.
-            changed = None
-            if last_good and os.path.isfile(last_good):
-                changed = pixel_changed(last_good, cand)
-                if changed is not None and changed < MIN_CHANGED:
-                    continue
-            elif last_good is None:
-                # Nothing to compare against yet. Look at the previous frame
-                # within this burst via the candidate file itself next time.
-                pass
-
-            name = datetime.datetime.now().strftime("motion-%Y%m%d-%H%M%S.jpg")
-            path = os.path.join(OUTDIR, name)
-            os.replace(cand, path)
-            ev = {
-                "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "ts": int(now),
-                "img": name,
-                "score": round(score, 3),
-                "changed": changed,
-            }
-            with open(EVENTS, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(ev) + "\n")
-            log(f"motion detected -> {name} "
-                f"(score {score:.2f}, piksel berubah {changed})")
-            trim_events()
-            last_good = path
-    except KeyboardInterrupt:
-        pass
-    finally:
-        state["stop"] = True
-        for fn in (proc.kill, lambda: proc.wait(timeout=5)):
-            try:
-                fn()
-            except Exception:
-                pass
-    return state["frames"], last_good
-
-
-def main():
-    os.makedirs(OUTDIR, exist_ok=True)
-    log(f"motion detector starting (burst={BURST_SECS}s), rtsp={RTSP} thresh={THRESH}")
-
-    # Seed the reference frame from the newest saved event, if any, so the first
-    # motion of a fresh start is compared against real history.
-    last_good = None
+def seed_reference():
+    """Reference frame for the snapshot de-duplication, from saved history."""
     try:
         import glob
         saved = sorted(glob.glob(os.path.join(OUTDIR, "motion-*.jpg")))
         if saved:
-            last_good = saved[-1]
-            log(f"frame pembanding: {os.path.basename(last_good)}")
+            return saved[-1]
     except Exception:
         pass
+    return None
 
-    while True:
+
+class Detector:
+    def __init__(self):
+        self.proc = None
+        self.W, self.H = W, H
+        self.frame_bytes = W * H
+        self.last_frame = time.time()
+        self.frames = 0
+        self.prev = None
+        self.recent = collections.deque(maxlen=30)   # baseline of ratios
+        self.hits = collections.deque(maxlen=CONFIRM_WINDOW)
+        self.strong_hits = collections.deque(maxlen=CONFIRM_WINDOW)
+        self.last_event = -1e9
+        self.settle_until = 0.0
+        self.glitch_until = 0.0
+        self.last_good = seed_reference()
+        self.evidence_lock = threading.Lock()
+        self.ring = None
+
+    # ---------------------------------------------------------------- ffmpeg
+    def start(self):
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error",
+               "-rtsp_transport", "tcp", "-fflags", "nobuffer",
+               "-flags", "low_delay", "-i", RTSP, "-an",
+               "-vf", f"scale={W}:{H},format=gray,fps={FPS}",
+               "-f", "rawvideo", "-"]
+        # stderr MUST NOT be a pipe nobody reads. This camera emits a steady
+        # stream of "PPS id out of range" warnings; an unread pipe fills (64 kB)
+        # and ffmpeg blocks writing to it, stops producing video, and the
+        # detector sits on a silent read() forever -- zero frames, no error.
+        # That is exactly what happened on the first run of this rewrite.
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL)
+        self.prev = None
+        self.last_frame = time.time()
+        self.warmup_left = WARMUP_FRAMES
+        log(f"decoder started (pid {self.proc.pid}) {W}x{H}@{FPS}fps")
+
+    def stop(self):
+        if not self.proc:
+            return
         try:
-            frames, last_good = run_burst(last_good)
-            # A burst that decoded almost nothing means the relay was dead;
-            # back off a little so we don't spin.
-            delay = 1 if frames > 20 else 5
-        except KeyboardInterrupt:
-            return 0
-        except Exception as e:
-            log(f"burst error: {str(e)[:120]}")
-            delay = 5
-        time.sleep(delay)
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+        except Exception:
+            pass
+        self.proc = None
+
+    # ----------------------------------------------------------- evidence ring
+    def ring_start(self):
+        """Keep the newest full-resolution JPEG on disk for instant evidence.
+
+        See the EVIDENCE_* comment block: without this every saved photo lagged
+        the movement by 2-5 s.
+        """
+        self.ring_stop()
+        os.makedirs(OUTDIR, exist_ok=True)
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+               "-rtsp_transport", "tcp", "-fflags", "nobuffer",
+               "-flags", "low_delay", "-i", RTSP, "-an",
+               "-vf", f"fps={EVIDENCE_FPS}", "-q:v", str(EVIDENCE_QUALITY),
+               "-f", "image2", "-update", "1", EVIDENCE_JPEG]
+        self.ring = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        log(f"evidence ring started (pid {self.ring.pid}) {EVIDENCE_FPS} fps")
+
+    def ring_stop(self):
+        p = getattr(self, "ring", None)
+        if not p:
+            return
+        try:
+            p.kill()
+            p.wait(timeout=5)
+        except Exception:
+            pass
+        self.ring = None
+
+    def ring_ok(self):
+        p = getattr(self, "ring", None)
+        if not p or p.poll() is not None:
+            return False
+        try:
+            return time.time() - os.path.getmtime(EVIDENCE_JPEG) <= EVIDENCE_MAX_AGE
+        except OSError:
+            return False
+
+    # -------------------------------------------------------------- scoring
+    def ratio(self, a, b):
+        n = 0
+        for x, y in zip(a, b):
+            if x - y > DELTA or y - x > DELTA:
+                n += 1
+        return n / self.frame_bytes
+
+    def ratio_spread(self, a, b):
+        """Fraction changed plus the bounding-box fill of the changed pixels.
+
+        The ratio alone cannot separate a real subject from a decoder glitch:
+        a HEVC keyframe recovery changes 83 % of the frame for ONE frame, which
+        looks exactly like a full-scene pan. Fill can: a glitch or a pan changes
+        the whole bounding box, while a person changes a compact, sparse region.
+
+        Returns (fraction, fill) where fill = changed / bounding_box_area.
+        """
+        W, H = self.W, self.H
+        n = 0
+        xmin, xmax = W, -1
+        ymin, ymax = H, -1
+        for i, (x, y) in enumerate(zip(a, b)):
+            if x - y > DELTA or y - x > DELTA:
+                n += 1
+                px, py = i % W, i // W
+                if px < xmin:
+                    xmin = px
+                if px > xmax:
+                    xmax = px
+                if py < ymin:
+                    ymin = py
+                if py > ymax:
+                    ymax = py
+        if n == 0:
+            return 0.0, 0.0
+        area = (xmax - xmin + 1) * (ymax - ymin + 1)
+        return n / self.frame_bytes, (n / area if area else 0.0)
+
+    def consider(self, r, fill):
+        """Decide whether this frame is motion. Returns (fire, reason)."""
+        if self.settle_until and time.time() < self.settle_until:
+            return False, ""
+
+        # A scene-change / decoder glitch changes the entire bounding box in one
+        # frame. Measured on a keyframe recovery: ratio 0.83, fill ~1.0.
+        scene_change = r >= SCENE_RATIO and fill >= SCENE_FILL
+        if scene_change:
+            self.hits.clear()
+            self.strong_hits.clear()
+            self.glitch_until = time.time() + GLITCH_SECS
+            if DEBUG:
+                log(f"  scene-change diabaikan r={r:.4f} fill={fill:.2f}")
+            return False, ""
+
+        # Right after a glitch the decoder needs time to resync; the measured
+        # noise floor was 0.005-0.01 for ~60 s on a fresh connection.
+        if time.time() < self.glitch_until:
+            return False, ""
+
+        baseline = (sorted(self.recent)[len(self.recent) // 2]
+                    if len(self.recent) >= 10 else 0.0)
+        strong = (baseline > 0 and r > baseline * RISE_MULT
+                  and r > TRIG * 2 and fill >= MIN_FILL)
+        weak = r >= TRIG and fill >= MIN_FILL
+
+        self.hits.append(1 if weak else 0)
+        self.strong_hits.append(1 if strong else 0)
+
+        n_weak = sum(self.hits)
+        n_strong = sum(self.strong_hits)
+        if n_weak >= CONFIRM_FRAMES or n_strong >= RISE_FRAMES:
+            return True, (f"r={r:.4f} fill={fill:.2f} baseline={baseline:.4f} "
+                          f"weak={n_weak}/{CONFIRM_WINDOW} strong={n_strong}")
+        return False, ""
+
+    def fire(self, reason):
+        """Record an event, OFF the frame-reading thread.
+
+        This used to run inline and it was the real cause of the user's "deteksi
+        lambat": fire() waited ~4.0 s for go2rtc's snapshot plus 0.6 s for the
+        ffmpeg compare, and during that time no frames were read at all. The
+        pixel spike itself arrives within 0.0-0.4 s of the movement (measured),
+        so the whole delay was this bookkeeping.
+
+        Now the event is timestamped immediately and the slow work happens in a
+        worker thread. COOLDOWN is claimed up front so two frames cannot both
+        start a snapshot.
+        """
+        now = time.time()
+        if now - self.last_event < COOLDOWN:
+            return
+        self.last_event = now
+        self.settle_until = now + SETTLE_SECS
+        self.hits.clear()
+        self.strong_hits.clear()
+        log(f"motion terdeteksi ({reason}) -> menyimpan bukti")
+        t = threading.Thread(target=self._save_evidence,
+                             args=(now, reason), daemon=True)
+        t.start()
+
+    def _save_evidence(self, now, reason):
+        """Snapshot + de-duplicate + append the event. Runs in its own thread."""
+        os.makedirs(OUTDIR, exist_ok=True)
+        # A unique temp name per call. Sharing one ".candidate.jpg" broke when
+        # two fires overlapped: the second os.replace() found the file already
+        # moved away and raised FileNotFoundError, losing the event.
+        cand = os.path.join(OUTDIR, f".candidate-{int(now*1000)}-{id(self) % 10000}.jpg")
+        t0 = time.time()
+        try:
+            self._save_evidence_inner(now, reason, cand, t0)
+        finally:
+            try:
+                if os.path.exists(cand):
+                    os.unlink(cand)
+            except OSError:
+                pass
+
+    def _save_evidence_inner(self, now, reason, cand, t0):
+        if not grab_snapshot(cand):
+            return
+        snap_ms = (time.time() - t0) * 1000
+
+        # Serialise: this reads and writes self.last_good.
+        with self.evidence_lock:
+            # Record how much the scene differs from the last saved photo. This
+            # is informational only.
+            #
+            # It used to be a gate that discarded the event when the difference
+            # was small. That was inherited from the old burst design and it was
+            # wrong: a camera that pans away and back returns to an identical
+            # scene, so 3 of 8 genuine detections were being thrown away. The
+            # detection gates themselves are strong enough -- 240 s of idle
+            # produced exactly zero events -- so every detected motion is now
+            # kept and the number is just recorded.
+            changed = None
+            if self.last_good and os.path.isfile(self.last_good):
+                changed = pixel_changed(self.last_good, cand)
+
+            stamp = datetime.datetime.fromtimestamp(now)
+            name = stamp.strftime("motion-%Y%m%d-%H%M%S.jpg")
+            path = os.path.join(OUTDIR, name)
+            os.replace(cand, path)
+            ev = {
+                "time": stamp.strftime("%Y-%m-%d %H:%M:%S"),
+                "ts": int(now),
+                "img": name,
+                "changed": changed,
+                # How long the evidence photo lagged the actual motion. Useful
+                # when judging whether a saved picture shows the trigger.
+                "snap_delay_ms": round(snap_ms),
+                "detail": reason,
+            }
+            with open(EVENTS, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(ev) + "\n")
+            log(f"motion tersimpan -> {name} (snapshot {snap_ms:.0f} ms, "
+                f"piksel berubah {changed})")
+            trim_events()
+            self.last_good = path
+
+    # ------------------------------------------------------------------ run
+    def run_once(self):
+        """Consume frames until the decoder dies or wedges."""
+        self.start()
+        stall_check = time.time()
+        dbg_second = time.time()
+        dbg_max = 0.0
+        dbg_fill = 0.0
+        while True:
+            buf = self.proc.stdout.read(self.frame_bytes)
+            if len(buf) < self.frame_bytes:
+                return "eof"
+            now = time.time()
+            self.last_frame = now
+            self.frames += 1
+
+            if self.prev is not None:
+                r, fill = self.ratio_spread(self.prev, buf)
+                if self.warmup_left > 0:
+                    # First frames of a fresh connection are not real motion.
+                    self.warmup_left -= 1
+                    self.prev = buf
+                    continue
+                self.recent.append(r)
+                if DEBUG:
+                    if r > dbg_max:
+                        dbg_max = r
+                        dbg_fill = fill
+                fire, reason = self.consider(r, fill)
+                if fire:
+                    self.fire(reason)
+            self.prev = buf
+
+            if now - dbg_second >= 1.0:
+                if DEBUG and self.recent:
+                    base = sorted(self.recent)[len(self.recent) // 2]
+                    log(f"  max ratio 1s = {dbg_max:.4f} fill={dbg_fill:.2f} "
+                        f"baseline={base:.4f}")
+                dbg_second = now
+                dbg_max = 0.0
+                dbg_fill = 0.0
+
+            if now - stall_check > 2:
+                stall_check = now
+                if now - self.last_frame > STALL_SECS:
+                    return "wedge"
+
+    def loop(self):
+        os.makedirs(OUTDIR, exist_ok=True)
+        log(f"detector starting: {RTSP} {W}x{H}@{FPS}fps "
+            f"trig={TRIG} confirm={CONFIRM_FRAMES} cooldown={COOLDOWN}s")
+        if self.last_good:
+            log(f"frame pembanding: {os.path.basename(self.last_good)}")
+        self.ring_start()
+        while True:
+            try:
+                why = self.run_once()
+                self.stop()
+                log(f"decoder berhenti ({why}) setelah {self.frames} frame, "
+                    f"menyambung ulang")
+            except Exception as e:
+                log(f"decoder error: {str(e)[:140]}")
+                self.stop()
+            # The ring holds its own camera-relay connection and can outlive a
+            # detector reconnect, but restart it if it died so evidence never
+            # silently falls back to the slow path.
+            if not self.ring_ok():
+                try:
+                    self.ring_start()
+                except Exception as e:
+                    log(f"ring restart gagal: {str(e)[:120]}")
+            self.frames = 0
+            time.sleep(1)
+
+
+def main():
+    d = Detector()
+    try:
+        d.loop()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        d.ring_stop()
+        d.stop()
+    return 0
 
 
 if __name__ == "__main__":

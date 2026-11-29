@@ -1,0 +1,21 @@
+[Unit]
+Description=CCTV PTZ daemon (ONVIF over LAN, session kept warm)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/cctv/ptzd.py
+Restart=always
+RestartSec=5
+User=root
+RuntimeDirectory=cctv-ptz
+Environment=PTZ_SOCK=/run/cctv-ptz/ptzd.sock
+# CAM_IP / CAM_USER / CAM_PASS live here, not in git.
+EnvironmentFile=-/opt/cctv/camera.env
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cctv-ptzd
+
+[Install]
+WantedBy=multi-user.target

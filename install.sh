@@ -73,6 +73,14 @@ EZVIZ_PASS=${EZVIZ_PASS:-}
 EZVIZ_SN=${EZVIZ_SN:-}
 ENV
 
+# PTZ runs over ONVIF on the LAN and needs the camera credentials too.
+# Kept in its own file so the service unit never carries a password.
+cat > "$DEST/camera.env" <<ENV
+CAM_IP=$CAM_IP
+CAM_USER=$CAM_USER
+CAM_PASS=$CAM_PASS
+ENV
+
 # ------------------------------------------------------- go2rtc config ------
 log "rendering go2rtc.yaml"
 sed -e "s|CAM_USER|$CAM_USER|g" \
@@ -104,7 +112,7 @@ systemctl daemon-reload
 
 log "enabling services"
 # cctv-hls stays disabled: web.py starts it on demand. See systemd/cctv-hls.service
-for s in go2rtc cctv-web cctv-recorder cctv-motion; do
+for s in go2rtc cctv-web cctv-recorder cctv-motion cctv-ptzd; do
   systemctl enable "$s" >/dev/null 2>&1 || true
   systemctl restart "$s"
 done
@@ -113,7 +121,7 @@ systemctl disable --now cctv-hls >/dev/null 2>&1 || true
 # ------------------------------------------------------------- check -------
 sleep 3
 log "service status"
-for s in go2rtc cctv-web cctv-recorder cctv-motion nginx; do
+for s in go2rtc cctv-web cctv-recorder cctv-motion cctv-ptzd nginx; do
   printf '  %-14s %s\n' "$s" "$(systemctl is-active "$s")"
 done
 

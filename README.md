@@ -18,8 +18,14 @@ open source, semua rekaman tetap di HDD lokal.
                      │recorder │─────▶│ HDD /mnt │
                      └─────────┘      └──────────┘
                      ┌─────────┐
-                     │ motion  │  ffmpeg scene-detect, burst 20 s
-                     └─────────┘
+                     │ motion  │  selisih piksel + gerbang fill
+                     └────┬────┘
+                          │ ring 2 fps
+                          ▼
+                  motion/.latest.jpg  (foto bukti instan)
+
+ PTZ: panel ──unix socket──▶ ptzd.py ──ONVIF/HTTP LAN──▶ kamera
+      (cloud Ezviz membalas "sukses" tanpa menggerakkan apa pun)
 ```
 
 ## Fitur
@@ -28,9 +34,9 @@ open source, semua rekaman tetap di HDD lokal.
 |---|---|
 | **Live view** | go2rtc **MSE over WebSocket**, transcode H.264 sekali di server. Latensi ~0.1 s, bukan 3–10 s seperti HLS. |
 | **Rekam ke HDD** | Segmentasi 2 menit, `-c:v copy` (nol transcode, HEVC asli). Retensi 14 hari, berhenti kalau sisa disk < 15 GB. |
-| **PTZ** | Pan/tilt/zoom lewat API lokal kamera (`/api/ptz/{dir}`). |
-| **Deteksi gerak** | ffmpeg `scene` filter lokal, burst 20 detik. Tidak butuh cloud. |
-| **Akses publik** | nginx + Cloudflare Tunnel. Panel di balik HTTP Basic auth. |
+| **PTZ** | **ONVIF langsung di LAN** lewat daemon socket (`/api/ptz/{dir}`), ~60 ms per perintah. Tekan-tahan untuk bergerak. |
+| **Deteksi gerak** | Selisih piksel lokal (160×90 grey, 10 fps) dengan gerbang *fill* + konfirmasi jendela. Foto bukti dari ring muxer, bukan snapshot on-demand. |
+| **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Panel di balik HTTP Basic auth. |
 | **Playback** | Transcode on-demand HEVC → H.264 dengan cache 8 GB, agar browser bisa memutar rekaman. |
 
 ## Kenapa arsitekturnya begini
@@ -51,6 +57,25 @@ segmentasi. MSE mengirim fragmen fMP4 tiap ~0.1 detik lewat WebSocket.
 penonton. Di box 4-core yang juga menjalankan rekaman + encoder MSE, itu
 membuat live view tersendat. `web.py` menyalakannya saat ada request `/hls/`
 dan mematikannya setelah 120 detik idle.
+
+**PTZ lewat ONVIF, bukan cloud.** Cloud Ezviz menjawab `meta.code=200` untuk
+setiap perintah sementara gambar tidak berubah sama sekali — diukur terhadap
+kontrol tanpa perintah, pan 12 detik mengubah piksel sebanyak diam. ONVIF di LAN
+benar-benar menggerakkan motor. Satu perangkap penting: `ContinuousMove` **tidak
+boleh** menyertakan elemen `<Zoom>`, karena kamera ini tidak punya zoom space dan
+menolak seluruh perintah dengan `ter:SpaceNotSupported` (HTTP 500).
+
+**Deteksi gerak memakai selisih piksel, bukan filter `scene`.** `scene` bernilai
+~1.0 pada frame pertama setiap koneksi (keyframe HEVC), sehingga setiap reconnect
+menghasilkan gerakan palsu, dan untuk orang yang berjalan pelan nilainya
+mendekati nol. Selisih piksel memberi dua angka yang bisa dikalibrasi: *ratio*
+(berapa persen frame berubah) dan *fill* (seberapa padat perubahan itu). Subjek
+nyata punya fill ≈ 0.5, bintik noise ≈ 0.01 — terpisah 35×.
+
+**Foto bukti diambil dari ring muxer.** `/api/frame.jpeg` butuh 1–5 detik karena
+harus menyalakan consumer dan menunggu keyframe. Satu muxer kecil yang terus
+menulis `.latest.jpg` pada 2 fps membuat foto bukti hanya perlu disalin: 5–47 ms,
+umur ≤ 0.5 s.
 
 ## Instalasi
 
@@ -90,6 +115,14 @@ ingress:
 
 Lalu `systemctl enable --now cloudflared`.
 
+**Wajib: `--protocol http2`.** Dengan QUIC (default) tunnel putus-terputus di
+banyak jalur ISP, dengan log `failed to accept QUIC stream: timeout`. Ubah
+`ExecStart` di unit cloudflared menjadi:
+
+```ini
+ExecStart=/usr/bin/cloudflared --no-autoupdate --protocol http2 --config /etc/cloudflared/config.yml tunnel run
+```
+
 ## Deploy perubahan
 
 ```bash
@@ -106,12 +139,34 @@ merestart layanan. Secret di box tidak disentuh.
 |---|---|
 | `/` | Panel web (Basic auth) |
 | `/api/status` | Status sistem, kamera, motion |
-| `/api/ptz/<arah>` | `up` `down` `left` `right` `stop`, `?ms=2000&speed=6` |
+| `/api/ptz/<arah>` | `up` `down` `left` `right` `center` `stop`, `?ms=2000&speed=6` |
+| `/api/ptz/<arah>?hold=1` | mulai bergerak, tetap bergerak sampai `/api/ptz/stop` |
 | `/api/recordings` | Daftar rekaman |
 | `/rec/<file>` | File rekaman langsung (Range) |
 | `/play/<file>` | Playback hasil transcode |
 | `/hls/stream.m3u8` | Fallback HLS (on-demand) |
 | `/go2rtc/api/ws?src=h6c_mse` | WebSocket MSE (Basic auth) |
+
+## Konfigurasi detektor gerak
+
+Nilai default sudah dikalibrasi pada kamera ini (160×90 grey, `DELTA=18`, 10 fps):
+
+| Variabel | Nilai | Keterangan |
+|---|---|---|
+| `FPS` | 10 | `fps=5` hanya memberi 3,83 fps nyata; 10 memberi 8,56 fps dengan CPU sama |
+| `TRIG` | 0.0025 | ~9× noise floor (p99 0.00028) |
+| `MIN_FILL` | 0.10 | subjek 0.5, bintik noise 0.01 |
+| `CONFIRM_FRAMES` / `CONFIRM_WINDOW` | 4 / 15 | 4 frame kandidat dalam 1,5 detik |
+| `RISE_MULT` / `RISE_FRAMES` | 6.0 / 2 | jalur kedua untuk lonjakan kuat |
+| `SCENE_RATIO` / `SCENE_FILL` | 0.25 / 0.85 | scene-change dibuang |
+| `WARMUP_FRAMES` | 6 | buang frame awal tiap koneksi |
+| `COOLDOWN` | 20 s | jarak antar event tersimpan |
+
+Kalau `FPS` diubah, `TRIG` dan `MIN_FILL` **harus dikalibrasi ulang**: pada 10 fps
+pergeseran antar-frame separuh, sehingga rasio orang ikut turun.
+
+`MOTION_DEBUG=1` mencetak rasio dan fill tertinggi tiap detik — pakai itu untuk
+kalibrasi, jangan menebak.
 
 ## Diagnosa
 
@@ -167,6 +222,36 @@ Dikumpulkan di sini supaya tidak terulang.
    terlihat sebagai lompatan. Dua konstanta yang saling bertentangan
    (`KEEP_BUFFER=2.0` vs `DRIFT_MAX=1.0`) pernah membuat player memangkas lalu
    langsung melompat, setiap 5 detik.
+
+8. **Cloudflare Tunnel dengan QUIC putus di jalur ISP tertentu.** Gejalanya
+   `failed to accept QUIC stream: timeout` dan WebSocket putus-terputus.
+   Perbaikannya `--protocol http2`, bukan menambah retry.
+
+9. **Pipa stderr ffmpeg yang tidak dibaca mematikan detektor tanpa error.**
+   Kamera terus mengirim `PPS id out of range`; pipa 64 kB penuh, ffmpeg
+   memblokir, berhenti mengeluarkan frame, detektor menunggu `read()` selamanya.
+   Proses tetap "hidup", nol frame, nol error. → `stderr=subprocess.DEVNULL`.
+
+10. **`ContinuousMove` dengan `<Zoom>` ditolak seluruhnya.** Kamera H6C tidak
+    punya zoom space (`DefaultContinuousZoomVelocitySpace` kosong) sehingga
+    membalas `ter:SpaceNotSupported` dengan HTTP 500. Fault-nya hanya ada di body
+    SOAP. Kirim `PanTilt` saja.
+
+11. **Snapshot on-demand tertinggal 2–5 detik.** Setiap koneksi RTSP baru butuh
+    ~3 detik sebelum keyframe pertama. Jangan memakainya untuk foto bukti;
+    pertahankan ring muxer.
+
+12. **Background subtraction 100× lebih buruk di kamera ini.** Noise idle
+    median 0.028 vs 0.0000 untuk selisih antar-frame, karena auto-exposure
+    terus memperbarui model latar. Sudah diuji, jangan diganti tanpa mengukur.
+
+13. **Mengukur latensi deteksi dengan polling log membulatkan ke detik.**
+    `ts` integer membuat setiap percobaan tampak ~2,1 detik. Ukur dengan stempel
+    waktu di dalam proses: hasil sebenarnya 93–1418 ms.
+
+14. **Event "tanpa gerakan" sering berarti ada yang menekan PTZ.** Pan lalu
+    kembali memberi dua event dengan foto hampir identik. Cek
+    `grep "api/ptz" /var/log/nginx/*.log` sebelum menyalahkan detektor.
 
 ## Spesifikasi yang dipakai
 

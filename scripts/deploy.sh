@@ -32,10 +32,15 @@ log "copying files"
 scp -o StrictHostKeyChecking=no "$REPO_DIR"/app/*.py "$REPO_DIR"/app/*.sh \
     "$HOST:$DEST/" >/dev/null
 
+log "installing systemd units"
+scp -o StrictHostKeyChecking=no "$REPO_DIR"/systemd/*.service "$HOST:/tmp/" >/dev/null
+ssh -o StrictHostKeyChecking=no "$HOST" \
+  "install -m 0644 /tmp/*.service /etc/systemd/system/ && systemctl daemon-reload"
+
 log "restarting"
 ssh -o StrictHostKeyChecking=no "$HOST" \
-  "systemctl restart cctv-web cctv-recorder cctv-motion; sleep 3;
-   for s in go2rtc cctv-web cctv-recorder cctv-motion nginx; do
+  "systemctl restart cctv-web cctv-recorder cctv-motion cctv-ptzd; sleep 3;
+   for s in go2rtc cctv-web cctv-recorder cctv-motion cctv-ptzd nginx; do
      printf '  %-14s %s\n' \$s \$(systemctl is-active \$s);
    done"
 

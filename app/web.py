@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -307,30 +308,53 @@ def take_snapshot():
 
 
 PTZ_DIRS = ("up", "down", "left", "right")
+PTZ_SOCK = os.environ.get("PTZ_SOCK", "/run/cctv-ptz/ptzd.sock")
 
 
 def ptz(dirname, action="start", speed=5, ms=900):
-    """PTZ via Ezviz cloud API (helper script on this box)."""
-    script = "/opt/cctv/ptz.py"
-    if not os.path.exists(script):
-        return {"ok": False, "error": "ptz helper missing"}
-    args = ["python3", script]
-    if dirname == "stop":
-        args.append("stop")
-    elif dirname == "center":
-        args += ["center", str(speed)]
-    else:
-        args += [dirname, str(speed), str(ms)]
-    try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=30)
-        out = (r.stdout or "").strip()
+    """PTZ through the always-on ONVIF daemon.
+
+    Two things had to change here:
+
+    * The old helper logged in to the Ezviz cloud on every press (~3.2 s before
+      the camera moved) and, worse, the cloud API answers 200 whether or not the
+      motor actually runs -- and on this camera it never runs. Measured against
+      a no-command control group, a 12 s cloud pan changed exactly as many
+      pixels as doing nothing.
+    * ONVIF over the LAN does move it, in one round trip. ``action="hold"``
+      starts the motor and leaves it running until a stop arrives, so the panel
+      can move while the button is held instead of only on release.
+    """
+    def ask(req, timeout=6.0):
         try:
-            return json.loads(out)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(PTZ_SOCK)
+                s.sendall((json.dumps(req) + "\n").encode())
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+            return json.loads(buf.decode("utf-8", "replace") or "{}")
         except Exception:
-            return {"ok": r.returncode == 0, "raw": out[:300],
-                    "err": (r.stderr or "")[:300]}
-    except Exception as e:
-        return {"ok": False, "error": str(e)[:200]}
+            return None
+
+    if dirname == "stop":
+        req = {"cmd": "stop"}
+    elif dirname == "center":
+        req = {"cmd": "center"}
+    elif action == "hold":
+        req = {"cmd": "move", "dir": dirname, "speed": speed, "hold": True}
+    else:
+        req = {"cmd": "move", "dir": dirname, "speed": speed, "ms": ms}
+
+    res = ask(req)
+    if res is not None:
+        return res
+    return {"ok": False,
+            "error": f"daemon PTZ tidak berjalan ({PTZ_SOCK})"}
 
 
 def motion_events(limit=20):
@@ -452,7 +476,6 @@ li a:hover{text-decoration:underline}
 <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
 <script>
 const $ = s => document.querySelector(s);
-let holdTimer = null, holdMs = 0;
 function msg(t){ $('#msg').textContent = t; }
 async function api(p, opt){ const r = await fetch(p, opt); return r.json().catch(()=>({})); }
 async function status(){
@@ -544,25 +567,37 @@ async function ptzStop(){
   const r = await api('/api/ptz/stop', {method:'POST'});
   msg(r.ok ? 'PTZ berhenti' : 'gagal berhenti');
 }
-// press-and-hold: the longer you hold, the further it moves
+// Press and hold to pan: the camera starts moving the moment the button goes
+// down and stops when it comes up. The old version sent one command on release,
+// so nothing happened until you let go, and then it moved for a canned 0.9 s.
 function bindHold(btn, dir){
-  const start = ()=>{
-    holdMs = 0;
-    holdTimer = setInterval(()=>{ holdMs += 200; }, 200);
+  let armed = false;
+  const start = async (ev)=>{
+    if(ev && ev.preventDefault) ev.preventDefault();
+    if(armed) return;
+    armed = true;
+    btn.style.background = '#2b6cb0';
+    const r = await api('/api/ptz/'+dir+'?speed=5&hold=1', {method:'POST'});
+    if(!r || !r.ok){
+      armed = false;
+      btn.style.background = '';
+      msg('PTZ gagal: '+((r && r.error) || 'tidak diketahui'));
+    }else{
+      msg('PTZ '+dir+' bergerak…');
+    }
   };
   const end = async ()=>{
-    if(holdTimer){ clearInterval(holdTimer); holdTimer = null; }
-    const ms = Math.min(3500, Math.max(400, holdMs + 500));
-    await ptz(dir, ms);
+    if(!armed) return;
+    armed = false;
+    btn.style.background = '';
+    await api('/api/ptz/stop', {method:'POST'});
+    msg('PTZ berhenti');
   };
   btn.addEventListener('pointerdown', start);
   btn.addEventListener('pointerup', end);
-  btn.addEventListener('pointerleave', ()=>{
-    if(holdTimer){ clearInterval(holdTimer); holdTimer = null; holdMs = 0; }
-  });
-  btn.addEventListener('pointercancel', ()=>{
-    if(holdTimer){ clearInterval(holdTimer); holdTimer = null; holdMs = 0; }
-  });
+  btn.addEventListener('pointerleave', end);
+  btn.addEventListener('pointercancel', end);
+  btn.addEventListener('contextmenu', e=>e.preventDefault());
 }
 async function snap(){
   msg('mengambil snapshot…');
@@ -1193,21 +1228,20 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 ms = 900
             ms = max(150, min(ms, 4000))
-            speed = max(0, min(speed, 7))   # Ezviz: speed must be 0-7
+            speed = max(0.5, min(float(speed), 7))   # 0..7 scale -> ONVIF 0..1
+            hold = qs.get("hold", ["0"])[0] in ("1", "true", "yes")
 
             if d == "stop":
                 return self._send(200, json.dumps(ptz("stop")))
             if d == "center":
-                # H6C does not expose CENTER; report clearly instead of failing silently
-                return self._send(400, json.dumps({
-                    "ok": False,
-                    "error": "kamera H6C tidak mendukung perintah 'center'",
-                    "hint": "gunakan tombol arah atau /api/ptz/stop"}))
+                # No presets on this camera, but GotoHomePosition is accepted.
+                return self._send(200, json.dumps(ptz("center")))
             if d not in PTZ_DIRS:
                 return self._send(400, json.dumps({
                     "ok": False, "error": f"arah tidak didukung: {d}",
                     "valid": list(PTZ_DIRS) + ["stop", "center"]}))
-            return self._send(200, json.dumps(ptz(d, speed=speed, ms=ms)))
+            return self._send(200, json.dumps(
+                ptz(d, action="hold" if hold else "start", speed=speed, ms=ms)))
 
         if path == "/api/snapshot":
             name = take_snapshot()
