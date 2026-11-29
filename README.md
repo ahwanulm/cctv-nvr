@@ -266,3 +266,16 @@ Dikumpulkan di sini supaya tidak terulang.
 ## Lisensi
 
 MIT.
+
+15. **`SIGTERM` from systemd skips `finally`.** The detector's evidence ring is
+    a child ffmpeg; relying on `try/finally` left it running after every
+    `systemctl restart`, so two muxers wrote the same `.latest.jpg` at ~20% of a
+    core each. Nothing errored -- the file stayed valid, only the load average
+    climbed (4.40 on a 4-core box). → a `SIGTERM` handler in `main()` plus a
+    sweep in `ring_start()` that kills any leftover muxer for that file, so even
+    a `SIGKILL` or a crash cannot double the cost.
+
+16. **A child process does not die with its parent -- count the real
+    processes.** After any restart involving ffmpeg, check
+    `ps -eo pid,args | grep ffmpeg` rather than trusting `systemctl is-active`:
+    the unit can be `active` while an old worker is still doing the job.
