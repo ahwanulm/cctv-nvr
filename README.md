@@ -377,6 +377,16 @@ MIT.
     step must start *large* (~700 ms) and halve, and the finest step is limited
     by that dead time -- a residual of about one step is the floor, not a bug.
 
+22. **"The view is too high" was the mount, not the PTZ -- prove it before
+    moving anything.** Measured the vertical brightness in eight bands,
+    top->bottom: 142 166 167 154 142 131 121 112. The two brightest, most
+    uniform bands are the ceiling, and they filled the upper half of the frame.
+    Tilting down in 400 ms steps then moved that bias (top mean minus bottom
+    mean) only from 37.4 to 25.1 and it stopped changing from +1600 ms onward,
+    so the motor was already at its bottom limit. No amount of PTZ work could
+    fix it; the honest fix is to clip the top of the live picture (the
+    "Potong atas" button, 0/15/25/35/50%) while the recording keeps the full
+    frame, because it is a separate ffmpeg pipeline.
 21. **The ring image lags the motor by ~2.4 s.** After a 1500 ms pan the frame
     kept changing until t = 4.2 s while `GetStatus` already said `IDLE`. Any
     capture made sooner is mid-travel, which silently corrupted most
