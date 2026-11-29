@@ -124,6 +124,55 @@ class Aborted(Exception):
     """home() was cancelled by a stop."""
 
 
+# ---------------------------------------------------------------- tracking
+# "Ikuti orang": turn towards a person the detector found. What the numbers
+# allow on this camera (tools/ptz_calib.py, measured):
+#   * the evidence photo trails the motor by ~3.2-3.7 s, and a person check
+#     costs ~1.5 s, so a correction can be made every ~4-5 s -- a slow
+#     follow, not smooth tracking;
+#   * one frame width of pan is ~3400 ms at speed 5 (0.093 px/ms on 320 px).
+# Each step re-centres the person by a fraction (GAIN < 1) so a moving person
+# is not overshot, and the next step waits for the picture to show the move.
+TRACK_FILE = os.environ.get("PTZ_TRACK_FILE", "/opt/cctv/ptz_track.json")
+SEEN_FILE = os.environ.get("PTZ_SEEN_FILE", os.path.join(os.path.dirname(SOCK), "person_seen"))
+TRACK_TMP = "/tmp/.ptz_track.jpg"
+TRACK_LAG = 3.7            # s until the photo shows a finished move
+TRACK_FULL_PAN_MS = 3400   # ms of pan for one frame width
+TRACK_FULL_TILT_MS = 1900  # assumed: same angular rate, 16:9 frame
+TRACK_GAIN = 0.7
+TRACK_DEAD_X = 0.15        # |offset| from centre that needs no move (of width)
+TRACK_DEAD_Y = 0.25
+TRACK_MIN_MS, TRACK_MAX_MS = 200, 1500   # <~130 ms is dead time (README #20/#23)
+TRACK_LOST = 3             # checks in a row without a person end a session
+MANUAL_PAUSE = 45          # s: any button press from a person wins over tracking
+try:
+    import person as person_det
+    if not person_det.available():
+        person_det = None
+except Exception:          # pragma: no cover
+    person_det = None
+
+
+def track_cfg():
+    d = {"enabled": False, "return_after": 120}
+    try:
+        with open(TRACK_FILE, "r", encoding="utf-8") as fh:
+            d.update(json.load(fh))
+    except (OSError, ValueError):
+        pass
+    return d
+
+
+def track_cfg_save(**kw):
+    d = track_cfg()
+    d.update(kw)
+    tmp = TRACK_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(d, fh)
+    os.replace(tmp, TRACK_FILE)
+    return d
+
+
 def log(msg):
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
 
@@ -146,6 +195,11 @@ class Ptz:
         self.measuring = False     # pauses the hold keep-alive during home()
         self.homing = False        # home() running: arrows are refused
         self.abort = False         # a stop during home() cancels it
+        self.manual_at = 0.0       # last press by a person (pauses tracking)
+        self.tracking = False      # a follow session is running
+        self.track_moved = False   # tracking turned the camera since "front"
+        self.track_last_person = 0.0
+        self.track_target = None
 
     # ------------------------------------------------------------- session
     def ensure(self):
@@ -675,7 +729,9 @@ class Ptz:
         self._ledger_add(direction, ms)
         return True
 
-    def move(self, direction, speed=5.0, ms=None, hold=False):
+    def move(self, direction, speed=5.0, ms=None, hold=False, auto=False):
+        if not auto:
+            self.manual_at = time.time()
         if self.homing:
             return {"ok": False, "busy": True,
                     "error": "kamera sedang menuju depan — tekan ■ untuk membatalkan"}
@@ -712,6 +768,99 @@ class Ptz:
                 "backend": "onvif", "took_ms": round(took)}
 
 
+def _track_step(p):
+    """One check-and-turn. Returns True if a person was seen."""
+    try:
+        shutil.copyfile(HOME_CURRENT, TRACK_TMP)
+        persons = person_det.detect(TRACK_TMP)
+    except Exception as e:
+        log(f"ikuti: deteksi gagal ({str(e)[:80]})")
+        return False
+    if not persons:
+        return False
+    # the largest box is the nearest person; on ties the most certain one
+    def area(q):
+        b = q["box"]
+        return (b[2] - b[0]) * (b[3] - b[1])
+    tgt = max(persons, key=lambda q: (round(area(q), 2), q["score"]))
+    b = tgt["box"]
+    cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+    p.track_last_person = time.time()
+    p.track_target = {"box": b, "score": tgt["score"], "at": time.strftime("%H:%M:%S")}
+    ex, ey = cx - 0.5, cy - 0.5
+    if abs(ex) > TRACK_DEAD_X:
+        ms = int(min(TRACK_MAX_MS, max(TRACK_MIN_MS, abs(ex) * TRACK_FULL_PAN_MS * TRACK_GAIN)))
+        direction = "right" if ex > 0 else "left"
+    elif abs(ey) > TRACK_DEAD_Y:
+        ms = int(min(TRACK_MAX_MS, max(TRACK_MIN_MS, abs(ey) * TRACK_FULL_TILT_MS * TRACK_GAIN)))
+        direction = "down" if ey > 0 else "up"
+    else:
+        return True                                   # already centred
+    r = p.move(direction, 5, ms, auto=True)
+    if r.get("ok"):
+        p.track_moved = True
+        log(f"ikuti: orang di x={cx:.2f} y={cy:.2f} -> {direction} {ms} ms")
+        time.sleep(ms / 1000.0 + TRACK_LAG)           # until the photo shows it
+    return True
+
+
+def track_loop(p):
+    """Wake on a person event from motion.py and follow until they are gone."""
+    if person_det is None:
+        log("ikuti orang: nonaktif (onnxruntime/model tidak ada)")
+        return
+    last_hint = 0.0
+    try:
+        last_hint = os.path.getmtime(SEEN_FILE)       # ignore anything older
+    except OSError:
+        pass
+    while True:
+        time.sleep(1.0)
+        cfg = track_cfg()
+        idle = (not cfg.get("enabled") or p.homing
+                or time.time() - p.manual_at < MANUAL_PAUSE)
+        try:
+            hint = os.path.getmtime(SEEN_FILE)
+        except OSError:
+            hint = 0.0
+        if idle or hint <= last_hint:
+            # gone for a while after following: look forward again
+            ra = float(cfg.get("return_after") or 0)
+            if (not idle and ra and p.track_moved and p.ledger
+                    and time.time() - max(p.track_last_person, last_hint) > ra):
+                p.track_moved = False
+                log("ikuti: tidak ada orang, kembali ke depan")
+                try:
+                    p.home()
+                except Exception as e:
+                    log(f"ikuti: kembali ke depan gagal ({str(e)[:80]})")
+            if hint > last_hint and idle:
+                last_hint = hint
+            continue
+        last_hint = hint
+        p.tracking = True
+        misses = 0
+        log("ikuti: sesi mulai (ada orang)")
+        try:
+            while misses < TRACK_LOST:
+                cfg = track_cfg()
+                if (not cfg.get("enabled") or p.homing
+                        or time.time() - p.manual_at < MANUAL_PAUSE):
+                    break
+                if _track_step(p):
+                    misses = 0
+                else:
+                    misses += 1
+                    time.sleep(1.0)
+        finally:
+            p.tracking = False
+            log("ikuti: sesi selesai (orang tidak terlihat lagi)")
+            try:
+                last_hint = max(last_hint, os.path.getmtime(SEEN_FILE))
+            except OSError:
+                pass
+
+
 ptz = Ptz()
 
 
@@ -737,13 +886,35 @@ def handle(req):
             return {"ok": False, "error": str(e)[:200]}
 
     if cmd == "stop":
+        ptz.manual_at = time.time()
         return ptz.stop()
+
+    if cmd in ("track/on", "track/off"):
+        cfg = track_cfg_save(enabled=cmd.endswith("on"))
+        if cmd.endswith("on"):
+            ptz.manual_at = 0.0           # do not wait out a pause just set
+        return {"ok": True, "enabled": cfg["enabled"],
+                "available": person_det is not None}
+
+    if cmd == "track/status":
+        cfg = track_cfg()
+        paused = time.time() - ptz.manual_at < MANUAL_PAUSE
+        return {"ok": True, "enabled": bool(cfg.get("enabled")),
+                "available": person_det is not None,
+                "active": ptz.tracking, "paused_manual": paused and bool(cfg.get("enabled")),
+                "return_after": cfg.get("return_after"),
+                "last_person": (time.strftime("%H:%M:%S", time.localtime(ptz.track_last_person))
+                                if ptz.track_last_person else None),
+                "target": ptz.track_target}
 
     if cmd == "center":
         return ptz.center()
 
     if cmd == "home":
-        return ptz.home()
+        ptz.manual_at = time.time()      # a person asked for it
+        r = ptz.home()
+        ptz.manual_at = time.time()      # and gets to look at the result
+        return r
 
     if cmd == "home/save":
         return ptz.home_save()
@@ -818,6 +989,7 @@ def main():
                 time.sleep(RECONNECT_SECS)
 
     threading.Thread(target=warm, daemon=True).start()
+    threading.Thread(target=track_loop, args=(ptz,), daemon=True).start()
 
     srv = Server(SOCK, Handler)
     os.chmod(SOCK, 0o660)

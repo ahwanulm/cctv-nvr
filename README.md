@@ -56,6 +56,7 @@ open source, semua rekaman tetap di HDD lokal.
 | **PTZ** | **ONVIF langsung di LAN** lewat daemon socket (`/api/ptz/{dir}`), ~60 ms per perintah. Tekan-tahan untuk bergerak. "Depan" bisa dibatalkan, catatan gerakannya tersimpan di disk. |
 | **Deteksi gerak** | Selisih piksel lokal (160×90 grey, 10 fps, numpy) dengan gerbang *fill* + konfirmasi jendela. Satu decoder untuk deteksi + foto bukti. Diabaikan selama kamera diputar. **Zona abaikan** digambar di panel (ikon zona di rail). Notifikasi Telegram opsional, default hanya untuk orang. |
 | **Deteksi orang** | YOLOX-nano (onnxruntime) pada foto setiap kejadian gerak — sampai 3 foto berjarak 1 detik, yang terbaik disimpan dengan kotaknya. Tab **Ada orang** di panel, warna oranye di timeline. ±1,3 detik CPU per foto; bukan deteksi atau pengenalan wajah. |
+| **Ikuti orang** | Tombol di pad PTZ. Saat ada kejadian berisi orang, ptzd memutar kamera ke arah orang itu, satu koreksi tiap ±4–5 detik, sampai orangnya tidak terlihat lagi; 120 detik tanpa orang → kembali ke "Depan". Tombol apa pun yang ditekan orang menjeda pelacakan 45 detik. |
 | **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Panel di balik HTTP Basic auth. |
 | **Kesehatan** | Panel memperingatkan kalau rekaman berhenti ditulis > 5 menit, HDD tidak ter-mount / hampir penuh, kamera offline, atau deteksi mati. |
 
@@ -526,6 +527,20 @@ Dikumpulkan di sini supaya tidak terulang.
     diberi label lewat `person.py --backfill` ke `persons.jsonl` (file
     terpisah, supaya tidak bertabrakan dengan motion.py yang sedang menulis
     `events.jsonl`).
+
+36. **"Ikuti orang" hanya bisa pelan di kamera ini — ukur sebelum menyetel.**
+    `tools/ptz_calib.py` (pan kanan lalu kiri dengan durasi sama, jadi kamera
+    kembali): foto bukti baru berubah **3,2–3,7 detik** setelah perintah, dan
+    satu lebar gambar ≈ **3400 ms** pan pada speed 5 (0,093 px/ms di frame
+    320 px). Ditambah ±1,5 detik deteksi orang, satu langkah koreksi butuh
+    ±4–5 detik. Karena itu setiap langkah hanya memusatkan 70% dari jarak
+    (supaya orang yang terus berjalan tidak terlewati), area tengah ±15% lebar
+    tidak memicu gerakan, langkah dibatasi 200–1500 ms (di bawah ±130 ms motor
+    tidak bergerak, #20/#23), dan langkah berikutnya menunggu sampai foto
+    menunjukkan gerakan itu selesai. Hati-hati saat mengukur: dua foto yang
+    "sama" segera setelah perintah belum berarti diam — gambarnya memang belum
+    berubah. Setiap gerakan pelacakan masuk catatan "Depan", jadi tombol
+    Depan tetap mengembalikan kamera.
 
 ## Tombol "Depan" (reset PTZ)
 

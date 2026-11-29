@@ -99,7 +99,9 @@ button.chip{cursor:pointer;min-height:28px}
 .ptz button.held{background:var(--accent);color:#111316}
 .ptz .home{background:#fff;color:#111316}
 .ptz .home:disabled{opacity:.6}
-.ptz .save{grid-column:1/4;width:auto;height:32px;font-size:12px;font-weight:700}
+.ptz .save,.ptz .follow{grid-column:1/4;width:auto;height:32px;font-size:12px;font-weight:700}
+.ptz .follow.on{background:var(--accent);color:#111316}
+.chip.follow{background:var(--accent);color:#111316}
 .ptz-state{grid-column:1/4;font-size:11px;text-align:center;opacity:.9;min-height:16px}
 
 /* ---- day row + timeline --------------------------------------------------- */
@@ -249,6 +251,7 @@ dialog.wide{width:min(900px,96vw)}
 
       <div class="ov tl-ov">
         <span class="chip live" id="modeChip">LIVE</span>
+        <span class="chip follow" id="followChip" hidden>MENGIKUTI ORANG</span>
         <button type="button" class="chip" id="qChip" onclick="toggleQuality()" title="HD = 2304×1296 (±1,5 Mbit/s), SD = 768×432 (hemat kuota)">HD</button>
         <button type="button" class="chip" id="kindChip" onclick="toggleKind()" title="ganti mode stream (HLS kalau video tidak muncul)">MSE</button>
       </div>
@@ -299,6 +302,7 @@ dialog.wide{width:min(900px,96vw)}
         <span></span>
         <button type="button" data-dir="down" aria-label="Bawah"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
         <span></span>
+        <button type="button" class="follow" id="followBtn" onclick="toggleFollow()" title="kamera berputar mengikuti orang yang terdeteksi (pelan: satu koreksi tiap ±4–5 detik)">Ikuti orang: mati</button>
         <button type="button" class="save" onclick="homeSave()" title="simpan posisi sekarang sebagai 'depan'">Simpan sbg depan</button>
         <div class="ptz-state" id="homeState"></div>
       </div>
@@ -867,6 +871,7 @@ function setMode(m){
   $('#vwrap').style.visibility = play ? 'hidden' : '';
   $('#pctl').hidden = !play;
   $('#ptz').hidden = play || !ptzShown;
+  $('#followChip').hidden = play || !(track.enabled && track.active);
   $('#ptzBtn').hidden = play;
   $('#cropBtn').hidden = play;
   $('#recBtn').hidden = play;
@@ -1070,6 +1075,32 @@ async function homeRefresh(){
     if(!r.saved){ setHome('posisi depan belum disimpan'); return; }
     setHome('selisih dari depan ' + r.ratio + (r.at_home ? ' ✓' : ''));
   }catch(e){}
+}
+// "Ikuti orang": ptzd turns the camera towards a detected person. It is slow
+// by nature on this camera (photo lag ~3.5 s + detection ~1.5 s per step) and
+// it yields to any button press for 45 s.
+let track = {};
+function renderTrack(){
+  const b = $('#followBtn'), c = $('#followChip');
+  if(track.available === false){ b.textContent = 'Ikuti orang: tidak tersedia'; b.disabled = true; c.hidden = true; return; }
+  b.disabled = false;
+  b.classList.toggle('on', !!track.enabled);
+  b.textContent = !track.enabled ? 'Ikuti orang: mati'
+    : track.paused_manual ? 'Ikuti orang: jeda (tombol ditekan)'
+    : track.active ? 'Ikuti orang: mengikuti…' : 'Ikuti orang: aktif';
+  c.hidden = !(track.enabled && track.active) || S.mode !== 'live';
+}
+async function trackRefresh(){
+  try{ const r = await api('/api/ptz/track/status'); if(r && r.ok){ track = r; renderTrack(); } }catch(e){}
+}
+async function toggleFollow(){
+  const on = !track.enabled;
+  const r = await api('/api/ptz/track/' + (on ? 'on' : 'off'), {method:'POST'});
+  if(r && r.ok){
+    track.enabled = r.enabled; track.available = r.available; track.paused_manual = false;
+    msg(on ? 'Ikuti orang aktif — kamera akan berputar ke arah orang yang terdeteksi' : 'Ikuti orang dimatikan');
+    renderTrack();
+  }else msg('gagal: ' + ((r && r.error) || 'daemon PTZ tidak menjawab'));
 }
 // Press and hold to pan: the camera starts moving the moment the button goes
 // down and stops when it comes up.
@@ -1641,5 +1672,7 @@ setInterval(()=>{
   loadDays();
 }, 30000);
 setInterval(homeRefresh, 30000);
+trackRefresh();
+setInterval(()=>{ if(S.mode === 'live') trackRefresh(); }, 4000);
 </script>
 </body></html>

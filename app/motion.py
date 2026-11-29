@@ -164,6 +164,7 @@ DEBUG = os.environ.get("MOTION_DEBUG") == "1"
 # is still moving into this file -- motor time plus the ~2.4 s the image lags
 # behind the motor -- and the detector ignores frames until then.
 PTZ_BUSY = os.environ.get("PTZ_BUSY_FILE", "/run/cctv-ptz/busy_until")
+PTZ_SEEN = os.environ.get("PTZ_SEEN_FILE", "/run/cctv-ptz/person_seen")
 
 # --- notification (optional) -------------------------------------------------
 # Off unless both are set, e.g. in /opt/cctv/notify.env. Sends the evidence
@@ -757,6 +758,12 @@ class Detector:
             self.last_good = path
         is_person = pscore is not None and pscore >= person.CONF
         if is_person:
+            # wake ptzd's "Ikuti orang" (it re-detects on fresh photos itself)
+            try:
+                with open(PTZ_SEEN, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"ts": now, "boxes": ev.get("boxes", [])}))
+            except OSError:
+                pass
             notify(path, f"Orang terdeteksi {ev['time']} ({round(pscore * 100)}%)")
         elif NOTIFY_ON == "all" or pscore is None:
             notify(path, f"Gerakan terdeteksi {ev['time']}")

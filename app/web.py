@@ -1004,6 +1004,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(
                 ptz_raw({"cmd": "home/status"}, timeout=30.0)))
 
+        if path == "/api/ptz/track/status":
+            return self._send(200, json.dumps(
+                ptz_raw({"cmd": "track/status"}, timeout=5.0)))
+
         qs = urllib.parse.parse_qs(u.query)
 
         def qint(name, default, lo, hi):
@@ -1140,6 +1144,8 @@ class Handler(BaseHTTPRequestHandler):
             if d == "home/clear":
                 return self._send(200, json.dumps(
                     ptz_raw({"cmd": "home/clear"}, timeout=15.0)))
+            if d in ("track/on", "track/off"):
+                return self._send(200, json.dumps(ptz_raw({"cmd": d}, timeout=5.0)))
 
             if d == "stop":
                 return self._send(200, json.dumps(ptz("stop")))
