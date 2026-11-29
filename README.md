@@ -37,7 +37,7 @@ open source, semua rekaman tetap di HDD lokal.
 | **PTZ** | **ONVIF langsung di LAN** lewat daemon socket (`/api/ptz/{dir}`), ~60 ms per perintah. Tekan-tahan untuk bergerak. |
 | **Deteksi gerak** | Selisih piksel lokal (160×90 grey, 10 fps) dengan gerbang *fill* + konfirmasi jendela. Foto bukti dari ring muxer, bukan snapshot on-demand. |
 | **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Panel di balik HTTP Basic auth. |
-| **Playback** | Transcode on-demand HEVC → H.264 dengan cache 8 GB, agar browser bisa memutar rekaman. |
+| **Playback** | Transcode on-demand HEVC → H.264 dengan cache 8 GB, dari rekaman **substream** (768×432, ±16 detik per klip). Main stream tetap direkam utuh untuk unduhan. |
 
 ## Kenapa arsitekturnya begini
 
@@ -427,6 +427,20 @@ Dikumpulkan di sini supaya tidak terulang.
     request > 60 detik; berjalan ke `moov` di ujung tetap 18 detik karena seek
     acak. Ukuran `mdat` di awal file sudah cukup (ditulis hanya saat ditutup):
     satu hari kini ~1 detik.
+
+30. **Putar ulang dari main stream terlalu lambat untuk box ini.** Transcode
+    2304×1296 HEVC berjalan ~0,85× waktu nyata saat live view aktif (klip 2
+    menit ≈ 2,5 menit), dan setiap klik memulai job baru yang tak pernah
+    dibatalkan: terukur 4 job bersamaan, load 7,9, tak satu pun selesai.
+    Dekoder HEVC hardware (`hevc_v4l2m2m`, meson) membuat ffmpeg macet di kernel
+    sampai harus `kill -9` — jangan dipakai. Solusinya: perekam juga merekam
+    substream ke `rec-sub/` (~90 kbit/s, ±1 GB/hari, tanpa sesi kamera
+    tambahan karena dari go2rtc), dan putar ulang memakai itu: 20 detik video
+    dikonversi dalam 2,7 detik, satu klip siap ±16 detik. Konversi dibatasi 1
+    sekaligus, dan job yang tidak lagi ditanyakan klien selama 12 detik
+    dibunuh. Nama segmen kedua stream bisa beda beberapa detik (keyframe
+    masing-masing), jadi pasangannya dicari yang terdekat dalam ±10 detik.
+    Klip lama tanpa pasangan substream tetap dari main stream (lambat).
 
 ## Tombol "Depan" (reset PTZ)
 

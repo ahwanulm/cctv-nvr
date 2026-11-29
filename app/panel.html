@@ -446,6 +446,9 @@ async function loadDay(){
   S.clips = r.items || [];
   S.events = e.items || [];
   S.clips.forEach(c => { c.s = sod(c.start); c.motion = 0; });
+  const perMin = {};
+  S.clips.forEach(c => { const k = c.start.slice(0, 5); perMin[k] = (perMin[k] || 0) + 1; });
+  S.clips.forEach(c => { c.dup = perMin[c.start.slice(0, 5)] > 1; });
   S.events.forEach(ev => {
     ev.s = sod(ev.time);
     const c = clipAt(ev.s);
@@ -613,9 +616,9 @@ function renderClips(){
       : `<button type="button" class="clip${S.mode === 'play' && S.cur === i ? ' on' : ''}" onclick="playClip(${i}, 0)"
           title="${(c.size / 1048576).toFixed(1)} MB">${c.motion ? '<span class="m"></span>' : ''}${clipLabel(c)}</button>`).join('');
 }
-// Segments normally start on the even minute; one that does not (a restart
-// mid-segment) shows its seconds, so two clips never read the same "14:00".
-function clipLabel(c){ return c.start.endsWith(':00') ? c.start.slice(0, 5) : c.start; }
+// Show HH:MM, and the seconds only where two clips would read the same
+// minute (a restart or power cut mid-segment); see loadDay for c.dup.
+function clipLabel(c){ return c.dup ? c.start : c.start.slice(0, 5); }
 
 // ---------------------------------------------------------------------------
 // Feed
@@ -701,8 +704,12 @@ function playClip(i, offset){
     try{
       const r = await fetch(url, {method:'HEAD'});
       if(r.status === 503){
-        m.textContent = 'video sedang disiapkan (dikonversi sekali)… ' + (n*4) + ' detik';
-        playTimer = setTimeout(()=>attempt(n+1), 4000);
+        // keep polling: the server cancels a conversion nobody polls any more
+        const st = r.headers.get('X-Play-State'), pct = r.headers.get('X-Play-Progress');
+        m.textContent = st === 'queued'
+          ? 'menunggu giliran konversi (klip lain sedang disiapkan)…'
+          : 'menyiapkan video (dikonversi sekali)… ' + (pct !== null ? pct + '%' : (n*3) + ' detik');
+        playTimer = setTimeout(()=>attempt(n+1), 3000);
         return;
       }
       if(r.status === 409){ m.textContent = 'segmen masih direkam, coba lagi nanti'; return; }

@@ -184,12 +184,23 @@ def mp4_closed(path, size, mtime):
 
 
 # --- playback cache ------------------------------------------------------
-# Transcoding HEVC on this S905x costs minutes of CPU per 2-minute clip. Cache
-# the result so a clip is converted once, and cap the work so live video is
-# never starved.
+# Browsers cannot decode HEVC, so a clip is transcoded once and cached.
+#
+# Measured on this S905X with live view running: the 2304x1296 main stream
+# transcodes at ~0.85x real time (a 2-minute clip ~2.5 min), and every click
+# used to start its own job that was never cancelled -- four ran at once (load
+# 7.9) and none finished. Hence:
+#   * the source is the substream recording when there is one (~7x real
+#     time, ~17 s per clip), the main stream only for older clips;
+#   * at most PLAY_JOBS conversions at a time;
+#   * a job nobody has polled for PLAY_STALE seconds (the viewer clicked
+#     another clip or closed the tab) is killed.
 PLAY_CACHE = os.path.join(_HDD, "cctv/playcache")
+REC_SUB_DIR = os.path.join(_HDD, "cctv/rec-sub")
+PLAY_JOBS = 1
+PLAY_STALE = 12.0
 _play_lock = threading.Lock()
-_play_busy = set()
+_play_jobs = {}     # cached path -> {"proc", "seen", "dur", "prog", "part"}
 
 
 def playback_key(full):
@@ -200,45 +211,140 @@ def playback_key(full):
     return hashlib.sha1(raw.encode()).hexdigest()[:20]
 
 
-def _ensure_playback_cache(full, cached):
-    """Build the H.264 cache exactly once; return False if already running."""
-    os.makedirs(PLAY_CACHE, exist_ok=True)
-    with _play_lock:
-        if cached in _play_busy:
-            return False
-        _play_busy.add(cached)
-
-    part = cached + ".part.mp4"
-    cmd = [
-        "nice", "-n", "19", "ionice", "-c", "3",
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-threads", "2",
-        "-i", full, "-an",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
-        "-vf", "scale='min(854,iw)':-2",
-        "-movflags", "+faststart",
-        "-f", "mp4", part,
-    ]
-
-    def work():
+def playback_source(full):
+    """The file to convert for ``full``: its substream twin if usable."""
+    # The two recorders cut on their own keyframes, so a segment's name can
+    # differ by a few seconds between streams (main 13:00:02, sub 13:00:00).
+    # Match the sub segment whose start is nearest, within SUB_MATCH seconds.
+    m = _SEG_RE.fullmatch(os.path.basename(full))
+    if not m:
+        return full, False
+    t0 = datetime.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S")
+    day = os.path.basename(os.path.dirname(full))
+    best = None
+    for p in glob.glob(os.path.join(REC_SUB_DIR, day, t0.strftime("%Y%m%d-%H") + "*.mp4")) + \
+            glob.glob(os.path.join(REC_SUB_DIR, day, (t0 - datetime.timedelta(minutes=1)).strftime("%Y%m%d-%H%M") + "*.mp4")):
+        sm = _SEG_RE.fullmatch(os.path.basename(p))
+        if not sm:
+            continue
+        dt = abs((datetime.datetime.strptime(sm.group(1), "%Y%m%d-%H%M%S") - t0).total_seconds())
+        if dt <= SUB_MATCH and (best is None or dt < best[0]):
+            best = (dt, p)
+    if best:
+        sub = best[1]
         try:
-            subprocess.run(cmd, timeout=1800,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if os.path.isfile(part) and os.path.getsize(part) > 10000:
-                os.replace(part, cached)
+            st = os.stat(sub)
+            if st.st_size > 1024 and mp4_closed(sub, st.st_size, int(st.st_mtime)):
+                return sub, True
+        except OSError:
+            pass
+    return full, False
+
+
+SUB_MATCH = 10
+
+
+def _clip_seconds(path):
+    m = _SEG_RE.fullmatch(os.path.basename(path))
+    try:
+        start = datetime.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S").timestamp()
+        d = os.path.getmtime(path) - start
+        return d if 5 <= d <= 900 else 120.0
+    except Exception:
+        return 120.0
+
+
+def _job_progress(job):
+    """0..99 from ffmpeg's -progress file (out_time_us of the last block)."""
+    try:
+        with open(job["prog"], "r", encoding="utf-8") as fh:
+            txt = fh.read()[-2000:]
+        us = [int(x) for x in re.findall(r"out_time_us=(\d+)", txt)]
+        if us:
+            return max(0, min(99, int(us[-1] / 1e6 / job["dur"] * 100)))
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _kill_job(cached, job):
+    try:
+        job["proc"].kill()
+    except Exception:
+        pass
+    for p in (job["part"], job["prog"]):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    _play_jobs.pop(cached, None)
+
+
+def reap_play_jobs():
+    """Finish completed jobs and kill abandoned ones. Called often."""
+    now = time.time()
+    with _play_lock:
+        for cached, job in list(_play_jobs.items()):
+            rc = job["proc"].poll()
+            if rc is not None:
+                if rc == 0 and os.path.isfile(job["part"]) and os.path.getsize(job["part"]) > 10000:
+                    os.replace(job["part"], cached)
+                _kill_job(cached, job)
+            elif now - job["seen"] > PLAY_STALE:
+                _kill_job(cached, job)
+
+
+def playback_state(full):
+    """("ready", path) | ("working", pct) | ("queued", 0) for one clip."""
+    src, is_sub = playback_source(full)
+    cached = os.path.join(PLAY_CACHE, playback_key(src) + ".mp4")
+    if os.path.isfile(cached) and os.path.getsize(cached) > 10000:
+        return "ready", cached
+    reap_play_jobs()
+    with _play_lock:
+        job = _play_jobs.get(cached)
+        if job:
+            job["seen"] = time.time()
+            return "working", _job_progress(job)
+        if len(_play_jobs) >= PLAY_JOBS:
+            return "queued", 0
+        os.makedirs(PLAY_CACHE, exist_ok=True)
+        part = cached + ".part.mp4"
+        prog = cached + ".progress"
+        cmd = [
+            "nice", "-n", "19", "ionice", "-c", "3",
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-threads", "2",
+            "-i", src, "-an",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+            "-vf", "scale='min(854,iw)':-2",
+            "-movflags", "+faststart",
+            "-progress", prog,
+            "-f", "mp4", part,
+        ]
+        if not is_sub:
+            # main stream only: the cheaper HEVC decode modes buy ~20 %
+            cmd[cmd.index("-i"):cmd.index("-i")] = ["-flags2", "+fast", "-skip_loop_filter", "all"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _play_jobs[cached] = {"proc": proc, "seen": time.time(), "part": part,
+                              "prog": prog, "dur": _clip_seconds(src)}
+        return "working", 0
+
+
+def _play_reaper():
+    # Leftovers of jobs killed by a restart can never complete.
+    for p in glob.glob(os.path.join(PLAY_CACHE, "*.part.mp4")) + \
+            glob.glob(os.path.join(PLAY_CACHE, "*.progress")):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    while True:
+        try:
+            reap_play_jobs()
         except Exception:
             pass
-        finally:
-            try:
-                if os.path.isfile(part):
-                    os.remove(part)
-            except OSError:
-                pass
-            with _play_lock:
-                _play_busy.discard(cached)
-
-    threading.Thread(target=work, daemon=True).start()
-    return True
+        time.sleep(3)
 
 
 def prune_play_cache(max_gb=8):
@@ -721,24 +827,22 @@ class Handler(BaseHTTPRequestHandler):
         Instead the result is cached once on disk, and the transcode itself is
         capped to 1-2 threads at low priority so live streaming keeps running.
         Repeat views become a plain Range-served file with no CPU at all.
+        See playback_state() for the source choice, queue and cancellation.
+
+        While not ready the reply is 503 with X-Play-State (working|queued)
+        and X-Play-Progress (0-99) headers, so a HEAD poll can show progress.
         """
         if not os.path.isfile(full):
             return self._send(404, json.dumps({"error": "not found"}))
 
-        cached = os.path.join(PLAY_CACHE, playback_key(full) + ".mp4")
-        if not (os.path.isfile(cached) and os.path.getsize(cached) > 10000):
-            started = _ensure_playback_cache(full, cached)
-            # Either we just started the conversion, or another request is
-            # already doing it. Both mean "not ready yet" -> tell the client to
-            # poll, rather than failing with a 500.
-            if started or not os.path.isfile(cached):
-                return self._send(503, json.dumps({
-                    "error": "sedang menyiapkan video, coba lagi sebentar",
-                    "retry": 10,
-                }), extra={"Retry-After": "10"})
-        if not os.path.isfile(cached):
-            return self._send(500, json.dumps({"error": "cache gagal dibuat"}))
-        return self._serve_file(cached, ctype="video/mp4")
+        state, info = playback_state(full)
+        if state == "ready":
+            return self._serve_file(info, ctype="video/mp4")
+        return self._send(503, json.dumps({
+            "error": "sedang menyiapkan video, coba lagi sebentar",
+            "state": state, "progress": info, "retry": 3,
+        }), extra={"Retry-After": "3", "X-Play-State": state,
+                   "X-Play-Progress": str(info)})
 
     def do_HEAD(self):
         self.do_GET()
@@ -968,6 +1072,7 @@ def main():
     port = int(os.environ.get("CCTV_PORT", "8090"))
     threading.Thread(target=_cache_janitor, daemon=True).start()
     threading.Thread(target=_hls_janitor, daemon=True).start()
+    threading.Thread(target=_play_reaper, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(f"cctv web server on 127.0.0.1:{port}", flush=True)
     srv.serve_forever()

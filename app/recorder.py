@@ -1,24 +1,50 @@
 #!/usr/bin/env python3
 """CCTV recorder for Ezviz CS-H6C via go2rtc -> $HDD_MOUNT/cctv
 
-Writes segmented MP4 (2 min) continuously and keeps snapshots.
-Designed to run as a systemd service; survives reconnect with -rtsp_flags.
-"""
-import os
-import subprocess
-import signal
-import sys
-import time
-import glob
-import threading
-import datetime
+Writes segmented MP4 (2 min) continuously, twice:
 
-RTSP = os.environ.get("REC_RTSP", "rtsp://127.0.0.1:8554/h6c_main")
+* ``rec/``     the main stream (2304x1296 HEVC), the evidence copy, downloads.
+* ``rec-sub/`` the substream (768x432 HEVC, ~90 kbit/s), used for playback.
+
+Why the second copy: browsers cannot decode HEVC, so every clip has to be
+transcoded on this S905X before it plays. From the main stream that runs at
+~0.85x real time (a 2-minute clip took ~2.5 min, measured with live view
+running), and the box's hardware HEVC decoder hangs ffmpeg in the kernel. The
+substream transcodes at ~7x real time (20 s in 2.7 s), so a clip is ready in
+~17 s, at the same size the main stream was being scaled down to anyway. It
+costs ~1 GB a day and no camera session: both come from go2rtc's own RTSP
+server.
+
+Designed to run as a systemd service with KillMode=mixed: only this process is
+signalled, and it stops each ffmpeg cleanly so the open segment gets its
+trailer.
+"""
+import datetime
+import glob
+import os
+import signal
+import subprocess
+import threading
+import time
+
 _HDD = os.environ.get("HDD_MOUNT", "/mnt/hdd")
-OUTROOT = os.path.join(_HDD, "cctv/rec")
+STREAMS = [
+    # (name, source, output root)
+    ("main", os.environ.get("REC_RTSP", "rtsp://127.0.0.1:8554/h6c_main"),
+     os.path.join(_HDD, "cctv/rec")),
+    ("sub", os.environ.get("REC_SUB_RTSP", "rtsp://127.0.0.1:8554/h6c_sub"),
+     os.path.join(_HDD, "cctv/rec-sub")),
+]
+if os.environ.get("REC_SUB", "1") == "0":
+    STREAMS = STREAMS[:1]
+OUTROOT = STREAMS[0][2]
 SEG_SECONDS = 120
 KEEP_DAYS = 14
 MIN_FREE_GB = 15
+
+# ffmpeg repeats these for every packet of this camera; they say nothing new
+NOISE = ("Timestamps are unset", "Non-monotonic DTS", "PPS id out of range",
+         "Last message repeated")
 
 
 def log(msg):
@@ -34,13 +60,19 @@ def free_gb(path):
 def cleanup():
     cutoff = time.time() - KEEP_DAYS * 86400
     deleted = 0
-    for path in glob.glob(os.path.join(OUTROOT, "**", "*.mp4"), recursive=True):
-        try:
-            if os.path.getmtime(path) < cutoff:
-                os.remove(path)
-                deleted += 1
-        except OSError:
-            pass
+    for _, _, root in STREAMS:
+        for path in glob.glob(os.path.join(root, "**", "*.mp4"), recursive=True):
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+                    deleted += 1
+            except OSError:
+                pass
+        for d in glob.glob(os.path.join(root, "*")):
+            try:
+                os.rmdir(d)          # only succeeds when empty
+            except OSError:
+                pass
     if deleted:
         log(f"cleanup: removed {deleted} files older than {KEEP_DAYS} days")
 
@@ -56,11 +88,12 @@ def ensure_day_dirs():
     """
     while True:
         now = datetime.datetime.now()
-        for d in (now, now + datetime.timedelta(days=1)):
-            try:
-                os.makedirs(os.path.join(OUTROOT, d.date().isoformat()), exist_ok=True)
-            except OSError:
-                pass
+        for _, _, root in STREAMS:
+            for d in (now, now + datetime.timedelta(days=1)):
+                try:
+                    os.makedirs(os.path.join(root, d.date().isoformat()), exist_ok=True)
+                except OSError:
+                    pass
         time.sleep(60)
 
 
@@ -88,26 +121,23 @@ def wait_for_clock(limit=90):
     return False
 
 
-_proc = None
+_procs = {}
+_stopping = threading.Event()
 
 
-def run():
-    threading.Thread(target=ensure_day_dirs, daemon=True).start()
-    global _proc
-
-    while True:
-        if free_gb(OUTROOT) < MIN_FREE_GB:
-            log(f"WARNING: low disk space ({free_gb(OUTROOT):.1f} GB free), emergency cleanup")
+def record(name, rtsp, root):
+    """Keep one segmenting ffmpeg alive for one stream."""
+    while not _stopping.is_set():
+        if free_gb(root if os.path.isdir(root) else _HDD) < MIN_FREE_GB:
+            log(f"WARNING: low disk space ({free_gb(_HDD):.1f} GB free), emergency cleanup")
             cleanup()
-
-        day_dir = os.path.join(OUTROOT, datetime.date.today().isoformat())
+        day_dir = os.path.join(root, datetime.date.today().isoformat())
         os.makedirs(day_dir, exist_ok=True)
-        pattern = os.path.join(OUTROOT, "%Y-%m-%d", "%Y%m%d-%H%M%S.mp4")
-
+        pattern = os.path.join(root, "%Y-%m-%d", "%Y%m%d-%H%M%S.mp4")
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "warning",
             "-rtsp_transport", "tcp",
-            "-i", RTSP,
+            "-i", rtsp,
             "-c:v", "copy",
             "-an",
             "-f", "segment",
@@ -119,61 +149,53 @@ def run():
             "-movflags", "+faststart",
             pattern,
         ]
-        log("starting recorder: " + " ".join(cmd))
+        log(f"[{name}] starting recorder: " + " ".join(cmd))
         started = time.time()
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, bufsize=1)
-        _proc = proc
-        try:
-            for line in proc.stdout:
-                line = line.rstrip()
-                if line:
-                    log("ffmpeg: " + line[:300])
-        except KeyboardInterrupt:
-            proc.terminate()
-            raise
+        _procs[name] = proc
+        # Reading the log is also what keeps ffmpeg from blocking on a full
+        # pipe, including while it writes its trailer at shutdown.
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line and not any(n in line for n in NOISE):
+                log(f"[{name}] ffmpeg: " + line[:300])
         proc.wait()
-        ran = time.time() - started
-        log(f"recorder exited after {ran:.0f}s (code {proc.returncode}), restarting in 5s")
+        if _stopping.is_set():
+            return
+        log(f"[{name}] recorder exited after {time.time() - started:.0f}s "
+            f"(code {proc.returncode}), restarting in 5s")
         for f in glob.glob(os.path.join(day_dir, "*.mp4")):
-            if os.path.getsize(f) < 1024:
-                try:
+            try:
+                if os.path.getsize(f) < 1024:
                     os.remove(f)
-                except OSError:
-                    pass
+            except OSError:
+                pass
         time.sleep(5)
 
 
 def main():
-    os.makedirs(OUTROOT, exist_ok=True)
+    for _, _, root in STREAMS:
+        os.makedirs(root, exist_ok=True)
 
     def shutdown(signum, frame):
         log(f"signal {signum}, stopping")
-        # Let ffmpeg write the trailer (moov) of the segment in progress;
-        # without it that file can never be played. SIGINT is ffmpeg's clean
-        # stop. Waiting is bounded so systemd's TimeoutStopSec is not hit.
-        #
-        # Two things broke this, measured on the box: systemd signalled ffmpeg
-        # directly as well (KillMode=control-group), and nobody read ffmpeg's
-        # log pipe while we waited. The unit now uses KillMode=mixed so only
-        # this process is signalled, and the pipe is drained here.
-        p = _proc
-        if p and p.poll() is None:
-            def drain():
-                try:
-                    for line in p.stdout:
-                        line = line.rstrip()
-                        if line and "Timestamps are unset" not in line:
-                            log("ffmpeg: " + line[:300])
-                except Exception:
-                    pass
-            threading.Thread(target=drain, daemon=True).start()
+        _stopping.set()
+        # Let each ffmpeg write the trailer (moov) of its open segment; without
+        # it that file can never be played. SIGINT is ffmpeg's clean stop.
+        live = [(n, p) for n, p in _procs.items() if p.poll() is None]
+        for _, p in live:
             try:
                 p.send_signal(signal.SIGINT)
-                p.wait(timeout=10)
-                log(f"ffmpeg stopped cleanly (code {p.returncode})")
             except Exception:
-                log("ffmpeg did not stop in 10 s, killing it")
+                pass
+        deadline = time.time() + 10
+        for n, p in live:
+            try:
+                p.wait(timeout=max(0.1, deadline - time.time()))
+                log(f"[{n}] ffmpeg stopped cleanly (code {p.returncode})")
+            except Exception:
+                log(f"[{n}] ffmpeg did not stop in 10 s, killing it")
                 try:
                     p.kill()
                 except Exception:
@@ -183,9 +205,14 @@ def main():
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    log(f"recorder service starting, out={OUTROOT} seg={SEG_SECONDS}s keep={KEEP_DAYS}d")
+    log(f"recorder service starting, streams={[s[0] for s in STREAMS]} "
+        f"seg={SEG_SECONDS}s keep={KEEP_DAYS}d")
     wait_for_clock()
-    run()
+    threading.Thread(target=ensure_day_dirs, daemon=True).start()
+    for name, rtsp, root in STREAMS:
+        threading.Thread(target=record, args=(name, rtsp, root), daemon=True).start()
+    while True:
+        signal.pause()
 
 
 if __name__ == "__main__":
