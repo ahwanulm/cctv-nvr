@@ -59,10 +59,33 @@ def free_gb(path):
     return st.f_bavail * st.f_frsize / (1024 ** 3)
 
 
+# Every folder that holds recordings, whether or not it is recorded right now
+# (a disabled substream still has old files that must expire).
+REC_ROOTS = [os.path.join(_HDD, "cctv/rec"), os.path.join(_HDD, "cctv/rec-sub")]
+PLAY_CACHE = os.path.join(_HDD, "cctv/playcache")
+# Emergency cleanup frees space until this much is free, not just MIN_FREE_GB,
+# so it does not run again on the very next segment.
+FREE_TARGET_GB = MIN_FREE_GB + 10
+JANITOR_SECS = 600
+
+
+def _protected_dirs():
+    """Today's and tomorrow's folders: never removed, even when empty."""
+    now = datetime.datetime.now()
+    return {d.date().isoformat() for d in (now, now + datetime.timedelta(days=1))}
+
+
 def cleanup():
+    """Delete recordings older than KEEP_DAYS, then empty day folders.
+
+    This used to run only when ffmpeg (re)started or the service stopped --
+    and ffmpeg runs for days -- so retention was effectively never applied.
+    It now runs from janitor() every JANITOR_SECS.
+    """
     cutoff = time.time() - KEEP_DAYS * 86400
     deleted = 0
-    for _, _, root in STREAMS:
+    keep_dirs = _protected_dirs()
+    for root in REC_ROOTS:
         for path in glob.glob(os.path.join(root, "**", "*.mp4"), recursive=True):
             try:
                 if os.path.getmtime(path) < cutoff:
@@ -71,12 +94,81 @@ def cleanup():
             except OSError:
                 pass
         for d in glob.glob(os.path.join(root, "*")):
+            # Removing the pre-made folder for tomorrow made the first
+            # segment after midnight fail to open (ffmpeg cannot mkdir).
+            if os.path.basename(d) in keep_dirs:
+                continue
             try:
                 os.rmdir(d)          # only succeeds when empty
             except OSError:
                 pass
     if deleted:
         log(f"cleanup: removed {deleted} files older than {KEEP_DAYS} days")
+
+
+def ensure_space():
+    """Free disk space when it runs low, oldest material first.
+
+    The old "emergency cleanup" only called cleanup(), which deletes nothing
+    younger than KEEP_DAYS: a disk that filled up sooner (the HDD also holds
+    ~228 GB of other data) simply stopped recording. Now, below MIN_FREE_GB:
+      1. the playback cache (regenerated on demand),
+      2. then the oldest recordings, one by one,
+    until FREE_TARGET_GB is free. Segments written in the last 10 minutes are
+    never touched -- one of them is the file ffmpeg has open.
+    """
+    try:
+        if free_gb(_HDD) >= MIN_FREE_GB:
+            return 0
+    except OSError:
+        return 0
+    log(f"WARNING: disk {free_gb(_HDD):.1f} GB free (< {MIN_FREE_GB}), freeing space")
+    removed = 0
+    young = time.time() - 600
+    groups = [
+        ("cache", glob.glob(os.path.join(PLAY_CACHE, "*.mp4"))),
+        ("rekaman", [p for root in REC_ROOTS
+                     for p in glob.glob(os.path.join(root, "**", "*.mp4"), recursive=True)]),
+    ]
+    for label, paths in groups:
+        aged = []
+        for p in paths:
+            try:
+                m = os.path.getmtime(p)
+            except OSError:
+                continue
+            if m < young:
+                aged.append((m, p))
+        aged.sort()
+        n = 0
+        for _, p in aged:
+            # statvfs is cheap; checking before every file deletes no more
+            # recordings than needed
+            if free_gb(_HDD) >= FREE_TARGET_GB:
+                break
+            try:
+                os.remove(p)
+                n += 1
+            except OSError:
+                pass
+        if n:
+            log(f"ensure_space: {n} file {label} terlama dihapus")
+        removed += n
+        if free_gb(_HDD) >= FREE_TARGET_GB:
+            break
+    log(f"ensure_space: sekarang {free_gb(_HDD):.1f} GB bebas")
+    return removed
+
+
+def janitor():
+    """Retention and disk space, every JANITOR_SECS while recording runs."""
+    while True:
+        try:
+            ensure_space()
+            cleanup()
+        except Exception as e:
+            log(f"janitor error: {str(e)[:120]}")
+        time.sleep(JANITOR_SECS)
 
 
 def ensure_day_dirs():
@@ -130,9 +222,7 @@ _stopping = threading.Event()
 def record(name, rtsp, root):
     """Keep one segmenting ffmpeg alive for one stream."""
     while not _stopping.is_set():
-        if free_gb(root if os.path.isdir(root) else _HDD) < MIN_FREE_GB:
-            log(f"WARNING: low disk space ({free_gb(_HDD):.1f} GB free), emergency cleanup")
-            cleanup()
+        ensure_space()
         day_dir = os.path.join(root, datetime.date.today().isoformat())
         os.makedirs(day_dir, exist_ok=True)
         pattern = os.path.join(root, "%Y-%m-%d", "%Y%m%d-%H%M%S.mp4")
@@ -211,6 +301,7 @@ def main():
         f"seg={SEG_SECONDS}s keep={KEEP_DAYS}d")
     wait_for_clock()
     threading.Thread(target=ensure_day_dirs, daemon=True).start()
+    threading.Thread(target=janitor, daemon=True).start()
     for name, rtsp, root in STREAMS:
         threading.Thread(target=record, args=(name, rtsp, root), daemon=True).start()
     while True:

@@ -481,6 +481,18 @@ Dikumpulkan di sini supaya tidak terulang.
     `$host` tanpa port, jadi panel yang dibuka di port selain 80/443 ditolak
     403 dan live view hitam tanpa pesan.
 
+34. **Retensi dan "pembersihan darurat" tidak pernah benar-benar jalan.**
+    Keduanya hanya dipanggil saat ffmpeg (re)start atau layanan berhenti — dan
+    ffmpeg berjalan berhari-hari. Selain itu pembersihan darurat hanya
+    menghapus file > 14 hari, jadi disk yang penuh lebih cepat (HDD ini juga
+    menyimpan ±228 GB data lain) membuat perekaman berhenti diam-diam, dan
+    `rmdir` folder kosong ikut menghapus folder besok yang sudah disiapkan.
+    Sekarang janitor tiap 10 menit: di bawah 15 GB ia menghapus cache putar
+    ulang lalu rekaman terlama satu per satu sampai 25 GB bebas (segmen < 10
+    menit tidak disentuh), lalu menerapkan retensi 14 hari; folder hari ini dan
+    besok tidak pernah dihapus. Laju H.264 terukur 11,9 GB/hari, jadi 14 hari
+    ≈ 167 GB.
+
 ## Tombol "Depan" (reset PTZ)
 
 Panel punya dua tombol di kartu PTZ:
