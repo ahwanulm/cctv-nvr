@@ -10,6 +10,10 @@ Type=simple
 EnvironmentFile=-/opt/cctv/cctv.env
 ExecStart=/usr/bin/python3 /opt/cctv/recorder.py
 Restart=always
+# recorder.py stops ffmpeg with SIGINT and waits up to 10 s for the trailer
+TimeoutStopSec=20
+# signal only recorder.py; it stops ffmpeg itself so the open segment is closed
+KillMode=mixed
 RestartSec=10
 User=root
 StandardOutput=journal

@@ -39,6 +39,7 @@ Constraints that still hold
 """
 import collections
 import datetime
+import glob
 import json
 import os
 import shutil
@@ -115,7 +116,12 @@ GLITCH_SECS = 3.0     # ignore frames while the decoder resyncs
 MIN_FILL = 0.10
 
 COOLDOWN = 20         # seconds between saved events
-MAX_EVENTS = 500
+# Events (and their photos) are kept as long as the recordings they point at.
+# A fixed 500 lines used to hold barely half a day on a busy day, so the panel
+# showed yesterday with 0 events next to 479 recorded clips.
+KEEP_DAYS = 14
+MAX_EVENTS = 100_000     # hard cap, only against a runaway detector
+TRIM_EVERY = 3600        # seconds between trims; each one rereads the file
 SETTLE_SECS = 2.0     # after firing, let the scene settle before re-arming
 SAVE_PIXEL_DELTA = 25 # delta used when comparing saved snapshots
 # The snapshot comparison is informational only: it is shown in the event log so
@@ -157,15 +163,42 @@ def log(msg):
     print(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
 
 
-def trim_events():
+_last_trim = 0.0
+
+
+def trim_events(force=False):
+    """Drop events older than KEEP_DAYS, and their photos."""
+    global _last_trim
+    now = time.time()
+    if not force and now - _last_trim < TRIM_EVERY:
+        return
+    _last_trim = now
+    cutoff = now - KEEP_DAYS * 86400
     try:
         with open(EVENTS, "r", encoding="utf-8") as fh:
             lines = fh.readlines()
-        if len(lines) > MAX_EVENTS:
-            with open(EVENTS, "w", encoding="utf-8") as fh:
-                fh.writelines(lines[-MAX_EVENTS:])
     except FileNotFoundError:
-        pass
+        lines = []
+    keep = []
+    for line in lines:
+        try:
+            ts = json.loads(line).get("ts") or 0
+        except Exception:
+            continue
+        if ts >= cutoff:
+            keep.append(line)
+    keep = keep[-MAX_EVENTS:]
+    if len(keep) != len(lines):
+        tmp = EVENTS + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.writelines(keep)
+        os.replace(tmp, EVENTS)
+    for p in glob.glob(os.path.join(OUTDIR, "motion-*.jpg")):
+        try:
+            if os.path.getmtime(p) < cutoff:
+                os.remove(p)
+        except OSError:
+            pass
 
 
 def grab_snapshot(path):

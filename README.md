@@ -399,6 +399,35 @@ Dikumpulkan di sini supaya tidak terulang.
     front of buffered data is a stranded playhead, not a dead socket: rescue it
     in place instead of reconnecting.
 
+26. **Listrik mati meninggalkan segmen yang tidak akan pernah bisa diputar.**
+    MP4 baru bisa dibaca setelah ffmpeg menulis trailer (`moov`); sampai saat
+    itu header `mdat` berukuran 0. Box ini tidak punya RTC berbaterai, jadi
+    setelah listrik kembali jam mulai dari 1970 lalu dimajukan ke waktu
+    tersimpan terakhir — tertinggal beberapa menit — sehingga nama segmen baru
+    bertabrakan dengan yang lama (dua klip "14:00"). Perekam sekarang menunggu
+    NTP (maks 90 detik), dan panel menandai segmen yang tidak tertutup dan sudah
+    berhenti ditulis > 3 menit sebagai **tidak lengkap**, bukan "sedang direkam".
+
+27. **Restart layanan juga bisa merusak segmen yang sedang ditulis.** Dengan
+    `KillMode=control-group` systemd mengirim SIGTERM ke python dan ffmpeg
+    sekaligus, dan tidak ada yang membaca pipa log ffmpeg; terukur satu dari dua
+    restart meninggalkan `mdat` = 0. Sekarang `KillMode=mixed`: hanya
+    `recorder.py` yang menerima sinyal, lalu ia menghentikan ffmpeg dengan SIGINT
+    sambil menguras pipanya. Tiga restart uji berturut-turut: ketiganya tertutup.
+
+28. **Folder harian dipilih sekali, padahal ffmpeg berjalan berhari-hari.**
+    Semua segmen setelah tengah malam masuk folder kemarin (pagi 29 Nov ada di
+    `2026-11-28`). Folder kini bagian dari pola strftime, dan perekam membuat
+    folder hari ini dan besok terlebih dulu karena ffmpeg tidak bisa membuat
+    direktori. Panel memilih segmen berdasarkan tanggal di NAMA file, jadi
+    rekaman lama yang salah folder tetap muncul di hari yang benar.
+
+29. **Mengecek "file sudah ditutup" dari ujung file membaca HDD habis-habisan.**
+    Membaca 2 MB terakhir tiap segmen berarti >1 GB untuk satu hari dan
+    request > 60 detik; berjalan ke `moov` di ujung tetap 18 detik karena seek
+    acak. Ukuran `mdat` di awal file sudah cukup (ditulis hanya saat ditutup):
+    satu hari kini ~1 detik.
+
 ## Tombol "Depan" (reset PTZ)
 
 Panel punya dua tombol di kartu PTZ:

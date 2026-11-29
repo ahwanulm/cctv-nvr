@@ -119,7 +119,16 @@ def hls_start():
 
 
 def hls_stop_if_idle():
-    if not _hls_last_use or time.time() - _hls_last_use < HLS_IDLE_SECS:
+    global _hls_last_use
+    if not _hls_last_use:
+        # Nothing used HLS since this process started -- but a muxer may still
+        # be running from before a restart, and with no timestamp it was never
+        # stopped (found running on the box after a deploy). Give it one idle
+        # period from now, then stop it like any other.
+        if hls_running():
+            _hls_last_use = time.time()
+        return
+    if time.time() - _hls_last_use < HLS_IDLE_SECS:
         return
     with _hls_lock:
         try:
@@ -137,12 +146,35 @@ def mp4_closed(path, size, mtime):
     key = (path, size, mtime)
     if key in _MOOV_CACHE:
         return _MOOV_CACHE[key]
+    # Read the atom headers at the START of the file instead of scanning the
+    # tail for b"moov". The scan read the last 2 MB of every file: listing one
+    # day (~570 segments) pulled over 1 GB off the HDD and took > 60 s; walking
+    # to the moov at the end still cost a random seek per file (18 s cold).
+    #
+    # Measured on this recorder: a closed segment is ftyp, free, mdat(<size>),
+    # moov. One still being written -- or cut off by a power loss -- has
+    # mdat with size 0, because ffmpeg only fills the mdat size in when it
+    # writes the trailer. So the first ~64 bytes decide it.
     closed = False
     try:
         with open(path, "rb") as fh:
-            tail = max(0, size - 2_000_000)
-            fh.seek(tail)
-            closed = b"moov" in fh.read()
+            head = fh.read(256)
+        off = 0
+        while off + 8 <= len(head):
+            n = int.from_bytes(head[off:off + 4], "big")
+            kind = head[off + 4:off + 8]
+            if n == 1 and off + 16 <= len(head):
+                n = int.from_bytes(head[off + 8:off + 16], "big")
+            if kind == b"moov":            # faststart layout: moov up front
+                closed = True
+                break
+            if kind == b"mdat":
+                # 0 = "runs to end of file", i.e. no trailer written yet
+                closed = n >= 8 and off + n < size
+                break
+            if n < 8:
+                break
+            off += n
     except OSError:
         closed = False
     if len(_MOOV_CACHE) > 4000:
@@ -265,10 +297,8 @@ def rec_day(day):
     end. The timeline needs the start, so it comes from the name.
     """
     items = []
-    for p in glob.glob(os.path.join(REC_DIR, day, "*.mp4")):
+    for p in _day_files(day):
         m = _SEG_RE.fullmatch(os.path.basename(p))
-        if not m:
-            continue
         try:
             st = os.stat(p)
         except OSError:
@@ -276,26 +306,69 @@ def rec_day(day):
         if st.st_size < 1024:
             continue
         start = datetime.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S")
+        closed = mp4_closed(p, st.st_size, int(st.st_mtime))
+        # An unclosed file is "being recorded" only while ffmpeg still writes
+        # it. One that stopped growing minutes ago lost its trailer (power cut,
+        # killed ffmpeg) and will never become playable -- say so instead of
+        # showing "sedang direkam" forever.
+        live = not closed and time.time() - st.st_mtime < STALE_SECS
         items.append({
             "file": os.path.relpath(p, REC_DIR),
             "size": st.st_size,
             "start": start.strftime("%H:%M:%S"),
             "start_ts": int(start.timestamp()),
             "end_ts": int(st.st_mtime),
-            "active": not mp4_closed(p, st.st_size, int(st.st_mtime)),
+            "active": live,
+            "broken": not closed and not live,
         })
     items.sort(key=lambda x: x["start_ts"])
     return items
 
 
+STALE_SECS = 180   # a segment is 120 s; no write for longer means ffmpeg is gone
+
+
+def _day_files(day):
+    """Segments that BELONG to ``day``, wherever they were filed.
+
+    The recorder used to keep writing into the previous day's folder after
+    midnight, so a day's morning can sit in yesterday's folder. The segment
+    name carries the real date, so select by name across both folders.
+    """
+    stamp = day.replace("-", "")
+    prev = (datetime.date.fromisoformat(day) - datetime.timedelta(days=1)).isoformat()
+    out = []
+    for d in (prev, day):
+        for p in glob.glob(os.path.join(REC_DIR, d, stamp + "-*.mp4")):
+            if _SEG_RE.fullmatch(os.path.basename(p)):
+                out.append(p)
+    return out
+
+
+_ev_cache = {"key": None, "items": []}
+
+
 def _read_events():
+    """All local events, parsed once per change of the file.
+
+    The file now holds 14 days (thousands of lines) and the panel polls it
+    every 30 s, so parsing it on every request would be wasted CPU on the STB.
+    """
+    path = os.path.join(_HDD, "cctv/motion/events.jsonl")
     try:
-        with open(os.path.join(_HDD, "cctv/motion/events.jsonl"), "r",
-                  encoding="utf-8") as fh:
+        st = os.stat(path)
+    except OSError:
+        return []
+    key = (st.st_mtime_ns, st.st_size)
+    if _ev_cache["key"] == key:
+        return _ev_cache["items"]
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
             lines = fh.readlines()
     except OSError:
         return []
-    out = []
+    _ev_cache["key"] = key
+    _ev_cache["items"] = out = []
     for line in lines:
         line = line.strip()
         if not line:
@@ -312,9 +385,15 @@ def days_list(limit=14):
     counts = {}
     try:
         for d in os.listdir(REC_DIR):
-            if _DAY_RE.fullmatch(d):
-                counts.setdefault(d, [0, 0])[0] = len(
-                    glob.glob(os.path.join(REC_DIR, d, "*.mp4")))
+            if not _DAY_RE.fullmatch(d):
+                continue
+            # count by the date in the segment NAME (see _day_files)
+            for p in glob.glob(os.path.join(REC_DIR, d, "*.mp4")):
+                m = _SEG_RE.fullmatch(os.path.basename(p))
+                if m:
+                    s = m.group(1)
+                    k = f"{s[0:4]}-{s[4:6]}-{s[6:8]}"
+                    counts.setdefault(k, [0, 0])[0] += 1
     except OSError:
         pass
     for e in _read_events():
@@ -684,9 +763,12 @@ class Handler(BaseHTTPRequestHandler):
                 rec_active = out.stdout.strip() == "active"
             except Exception:
                 pass
-            today_dir = os.path.join(REC_DIR, datetime.date.today().isoformat())
-            files_today = len(glob.glob(os.path.join(today_dir, "*.mp4")))
+            files_today = len(_day_files(datetime.date.today().isoformat()))
             return self._send(200, json.dumps({
+                # The box's own clock and date: the panel draws "now" and picks
+                # "today" from this, not from the viewer's device, which may be
+                # in another time zone or simply wrong.
+                "now": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "camera": cam, "recorder": rec_active,
                 "files_today": files_today, "disk": disk_info(),
                 "motion": motion_info(),
@@ -743,6 +825,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(403, json.dumps({"error": "forbidden"}))
             if os.path.isfile(full) and not mp4_closed(
                     full, os.path.getsize(full), int(os.path.getmtime(full))):
+                if time.time() - os.path.getmtime(full) >= STALE_SECS:
+                    return self._send(410, json.dumps(
+                        {"error": "segmen tidak lengkap: perekaman terputus "
+                                  "sebelum file ditutup"}))
                 return self._send(409, json.dumps(
                     {"error": "segmen masih direkam, coba lagi nanti"}))
             return self._stream_transcode(full)

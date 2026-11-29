@@ -114,8 +114,13 @@ button.chip{cursor:pointer;min-height:28px}
 .tl-bar{position:relative;height:22px;margin-top:6px;border-radius:5px;background:var(--chip);overflow:hidden;cursor:pointer}
 .tl-run{position:absolute;top:0;height:22px;background:var(--track)}
 .tl-run.live{background:var(--rec);opacity:.55}
-.tl-tick{position:absolute;top:0;width:3px;height:22px;background:var(--accent);pointer-events:none}
-.tl-head{position:absolute;top:20px;width:2px;height:28px;background:var(--ink);pointer-events:none}
+.tl-run.bad,.legend i.bad{background:repeating-linear-gradient(45deg,var(--rec) 0 3px,transparent 3px 6px);opacity:.7}
+/* Motion as a density lane: one bar per bin, height = how many events. Single
+ * 3 px ticks merged into a solid orange band on a busy day (60-120/hour). */
+.tl-mot{position:relative;height:22px;margin-top:3px;cursor:pointer;border-bottom:1px solid var(--line)}
+.tl-mb{position:absolute;bottom:0;background:var(--accent);border-radius:2px 2px 0 0;pointer-events:none}
+.clip.bad{color:var(--muted);cursor:not-allowed;text-decoration:line-through}
+.tl-head{position:absolute;top:20px;width:2px;height:56px;background:var(--ink);pointer-events:none}
 .tl-head span{position:absolute;bottom:30px;left:1px;transform:translateX(-50%);padding:2px 7px;border-radius:5px;
   background:var(--inv-bg);color:var(--inv-ink);font-size:11px;font-weight:700;white-space:nowrap}
 .legend{display:flex;flex-wrap:wrap;gap:14px;margin-top:8px;font-size:12px;color:var(--muted)}
@@ -290,11 +295,13 @@ dialog h2{margin:0 0 12px;font-size:18px}
     <div class="tl" id="tl">
       <div class="tl-labels" id="tlLabels"></div>
       <div class="tl-bar" id="tlBar" title="klik untuk memutar rekaman pada jam itu"></div>
+      <div class="tl-mot" id="tlMot" title="kepadatan gerakan — klik untuk memutar"></div>
       <div class="tl-head" id="tlHead" hidden><span id="tlHeadT"></span></div>
       <div class="legend">
         <span><i style="background:var(--track)"></i>Terekam</span>
-        <span><i style="background:var(--accent);width:3px;height:12px"></i>Gerakan</span>
+        <span><i class="bad"></i>Tidak lengkap</span>
         <span><i style="background:var(--chip);border:1px solid var(--track)"></i>Celah</span>
+        <span><i style="background:var(--accent);width:10px;height:12px"></i>Gerakan (makin tinggi makin sering)</span>
       </div>
     </div>
 
@@ -361,15 +368,25 @@ const S = {
   evSel: null,
 };
 const SPANS = [24, 12, 6, 3, 1];
-const isToday = () => S.day === ymd(new Date());
+const isToday = () => S.day === ymd(boxNow());
 
 // ---------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------
 let lastStatus = {};
+// "Now" and "today" follow the BOX's clock (from /api/status), not the
+// viewer's device: the box runs in its own time zone and every timestamp in
+// the recordings is box-local. A Date shifted by this offset reads the box's
+// wall clock through the ordinary local getters.
+let clockOff = 0;
+function boxNow(){ return new Date(Date.now() + clockOff); }
 async function status(){
   const s = await api('/api/status');
   lastStatus = s;
+  if(s.now){
+    const [d, t] = s.now.split(' '), [y, mo, da] = d.split('-').map(Number), [h, mi, se] = t.split(':').map(Number);
+    clockOff = new Date(y, mo - 1, da, h, mi, se).getTime() - Date.now();
+  }
   $('#camDot').className = 'dot ' + (s.camera ? 'ok' : 'red');
   $('#camTxt').textContent = s.camera ? 'Kamera online' : 'Kamera offline';
   const rb = $('#recBtn');
@@ -406,7 +423,7 @@ async function loadDays(){
   renderDays();
 }
 function renderDays(){
-  const today = new Date();
+  const today = boxNow();
   const out = [];
   for(let i = 6; i >= 0; i--){
     const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
@@ -469,7 +486,7 @@ function win(){
   let w0 = Math.max(0, Math.min(c - span / 2, 86400 - span));
   return [w0, w0 + span];
 }
-function nowSod(){ const d = new Date(); return d.getHours()*3600 + d.getMinutes()*60 + d.getSeconds(); }
+function nowSod(){ const d = boxNow(); return d.getHours()*3600 + d.getMinutes()*60 + d.getSeconds(); }
 function renderTimeline(){
   const [w0, w1] = win(), span = w1 - w0;
   const pct = s => ((s - w0) / span * 100);
@@ -482,21 +499,28 @@ function renderTimeline(){
   let filtered = S.filter === 'motion' ? S.clips.filter(c => c.motion) : S.clips;
   for(const c of filtered){
     const e = c.active ? Math.max(c.s + 5, isToday() ? nowSod() : c.s + 120) : c.s + Math.max(5, Math.min(130, c.end_ts - c.start_ts));
+    const kind = c.active ? 'live' : c.broken ? 'bad' : '';
     const last = runs[runs.length - 1];
-    if(last && c.s - last.e < 10 && last.live === !!c.active) last.e = Math.max(last.e, e);
-    else runs.push({s: c.s, e, live: !!c.active});
+    if(last && c.s - last.e < 10 && last.kind === kind) last.e = Math.max(last.e, e);
+    else runs.push({s: c.s, e, kind});
   }
   const html = [];
   for(const r of runs){
     if(r.e < w0 || r.s > w1) continue;
     const l = Math.max(0, pct(r.s)), w = Math.max(0.15, Math.min(100, pct(r.e)) - l);
-    html.push(`<div class="tl-run${r.live ? ' live' : ''}" style="left:${l}%;width:${w}%"></div>`);
-  }
-  for(const ev of S.events){
-    if(ev.s < w0 || ev.s > w1) continue;
-    html.push(`<div class="tl-tick" style="left:${pct(ev.s)}%"></div>`);
+    html.push(`<div class="tl-run ${r.kind}" style="left:${l}%;width:${w}%"></div>`);
   }
   $('#tlBar').innerHTML = html.join('');
+  // motion density: ~120 bins across the window (12 min each at 24 h, 30 s at 1 h)
+  const BINS = 120, bins = new Array(BINS).fill(0);
+  for(const ev of S.events){
+    if(ev.s < w0 || ev.s >= w1) continue;
+    bins[Math.floor((ev.s - w0) / span * BINS)]++;
+  }
+  const top = Math.max(1, ...bins), bw = 100 / BINS;
+  $('#tlMot').innerHTML = bins.map((n, i) => n
+    ? `<div class="tl-mb" style="left:${i * bw}%;width:${bw * 0.8}%;height:${Math.max(12, Math.sqrt(n / top) * 100)}%" title="${n}"></div>`
+    : '').join('');
   $('#zoomLbl').textContent = S.span + ' jam';
   renderHead();
 }
@@ -512,14 +536,16 @@ function renderHead(){
   h.style.left = ((s - w0) / (w1 - w0) * 100) + '%';
   $('#tlHeadT').textContent = S.mode === 'play' ? hms(s) : 'LIVE';
 }
-$('#tlBar').addEventListener('click', ev => {
+function onTimelineClick(ev){
   const r = ev.currentTarget.getBoundingClientRect();
   const [w0, w1] = win();
   const s = w0 + (ev.clientX - r.left) / r.width * (w1 - w0);
   const c = clipAt(s);
   if(!c){ msg('tidak ada rekaman pada ' + hms(s).slice(0, 5)); return; }
   playClip(S.clips.indexOf(c), s - c.s);
-});
+}
+$('#tlBar').addEventListener('click', onTimelineClick);
+$('#tlMot').addEventListener('click', onTimelineClick);
 function zoom(d){
   const i = Math.max(0, Math.min(SPANS.length - 1, SPANS.indexOf(S.span) + d));
   if(S.center === null){ const h = headSod(); if(h !== null) S.center = h; }
@@ -581,10 +607,15 @@ function renderClips(){
   el.innerHTML = S.clips.map((c, i) => ({c, i}))
     .filter(x => Math.floor(x.c.s / 3600) === S.hour && (S.filter === 'all' || x.c.motion))
     .map(({c, i}) => c.active
-      ? `<span class="clip rec"><span class="dot red"></span>${c.start.slice(0, 5)} sedang direkam</span>`
+      ? `<span class="clip rec"><span class="dot red"></span>${clipLabel(c)} sedang direkam</span>`
+      : c.broken
+      ? `<button type="button" class="clip bad" disabled title="perekaman terputus sebelum file ditutup (mis. listrik mati) — tidak bisa diputar">${clipLabel(c)} tidak lengkap</button>`
       : `<button type="button" class="clip${S.mode === 'play' && S.cur === i ? ' on' : ''}" onclick="playClip(${i}, 0)"
-          title="${(c.size / 1048576).toFixed(1)} MB">${c.motion ? '<span class="m"></span>' : ''}${c.start.slice(0, 5)}</button>`).join('');
+          title="${(c.size / 1048576).toFixed(1)} MB">${c.motion ? '<span class="m"></span>' : ''}${clipLabel(c)}</button>`).join('');
 }
+// Segments normally start on the even minute; one that does not (a restart
+// mid-segment) shows its seconds, so two clips never read the same "14:00".
+function clipLabel(c){ return c.start.endsWith(':00') ? c.start.slice(0, 5) : c.start; }
 
 // ---------------------------------------------------------------------------
 // Feed
@@ -614,6 +645,7 @@ function playEvent(i){
   const c = clipAt(ev.s);
   if(!c){ msg('rekaman untuk gerakan ini tidak ditemukan'); return; }
   if(c.active){ msg('gerakan ini masih di segmen yang sedang direkam — coba lagi ±2 menit'); return; }
+  if(c.broken){ msg('rekaman saat gerakan ini tidak lengkap (perekaman terputus), hanya fotonya yang ada'); return; }
   // start a few seconds before the trigger so the subject is seen entering
   playClip(S.clips.indexOf(c), Math.max(0, ev.s - c.s - 3));
 }
@@ -647,6 +679,7 @@ function playClip(i, offset){
   const c = S.clips[i];
   if(!c) return;
   if(c.active){ msg('segmen ini masih direkam'); return; }
+  if(c.broken){ msg('segmen ini tidak lengkap dan tidak bisa diputar'); return; }
   if(playTimer){ clearTimeout(playTimer); playTimer = null; }
   if(S.mode !== 'play') closeMse();
   setMode('play');
@@ -655,6 +688,9 @@ function playClip(i, offset){
   renderStrip(); renderClips(); renderHead();
   const v = $('#pv'), m = $('#smsg');
   v.pause(); v.removeAttribute('src'); v.load();
+  // nothing is playing until the conversion is done: show "play", not "pause"
+  ppIcon(false);
+  $('#ptime').textContent = '00:00 / --:--';
   $('#seek').value = 0;
   $('#ttl').textContent = CAM_TITLE + ' · ' + S.day;
   $('#clock').textContent = c.start;
@@ -670,6 +706,7 @@ function playClip(i, offset){
         return;
       }
       if(r.status === 409){ m.textContent = 'segmen masih direkam, coba lagi nanti'; return; }
+      if(r.status === 410){ m.textContent = 'segmen tidak lengkap: perekaman terputus sebelum file ditutup'; return; }
       if(!r.ok){ m.textContent = 'gagal memuat video (' + r.status + ')'; return; }
       m.textContent = '';
       v.src = url;
@@ -688,7 +725,7 @@ function goLive(){
   const v = $('#pv'); v.pause(); v.removeAttribute('src'); v.load();
   $('#smsg').textContent = '';
   S.cur = -1;
-  if(S.day !== ymd(new Date())){ S.day = ymd(new Date()); S.hour = null; S.center = null; renderDays(); loadDay(); }
+  if(S.day !== ymd(boxNow())){ S.day = ymd(boxNow()); S.hour = null; S.center = null; renderDays(); loadDay(); }
   setMode('live');
   $('#ttl').textContent = CAM_TITLE;
   renderClips(); renderHead();
@@ -698,7 +735,7 @@ function playPause(){ const v = $('#pv'); if(v.paused) v.play().catch(()=>{}); e
 function skip(d){ const v = $('#pv'); if(v.duration) v.currentTime = Math.max(0, Math.min(v.duration - 0.2, v.currentTime + d)); }
 function stepClip(d){
   let i = S.cur + d;
-  while(S.clips[i] && (S.clips[i].active || (S.filter === 'motion' && !S.clips[i].motion))) i += d;
+  while(S.clips[i] && (S.clips[i].active || S.clips[i].broken || (S.filter === 'motion' && !S.clips[i].motion))) i += d;
   if(S.clips[i]) playClip(i, 0); else msg(d > 0 ? 'ini klip terakhir hari ini' : 'ini klip pertama hari ini');
 }
 const RATES = [1, 2, 4];
@@ -706,13 +743,20 @@ let rateI = 0;
 function cycleRate(){ rateI = (rateI + 1) % RATES.length; $('#pv').playbackRate = RATES[rateI]; $('#rateBtn').textContent = RATES[rateI] + '×'; }
 function fullscreen(){ const st = $('#stage'); (document.fullscreenElement ? document.exitFullscreen() : (st.requestFullscreen || st.webkitRequestFullscreen).call(st)); }
 function downloadClip(){ const c = S.clips[S.cur]; if(c) window.open('/rec/' + c.file, '_blank'); }
-(function wirePlayer(){
-  const v = $('#pv'), sk = $('#seek');
-  const ico = on => $('#ppIco').innerHTML = on
+function ppIcon(on){
+  $('#ppIco').innerHTML = on
     ? '<rect x="6" y="5" width="4" height="14" fill="currentColor"/><rect x="14" y="5" width="4" height="14" fill="currentColor"/>'
     : '<path d="M7 5v14l12-7z" fill="currentColor"/>';
-  v.addEventListener('play', ()=>ico(true));
+}
+(function wirePlayer(){
+  const v = $('#pv'), sk = $('#seek');
+  const ico = ppIcon;
+  // 'playing', not 'play': 'play' fires as soon as play() is asked for, even
+  // when nothing can play yet, which showed "pause" over a black picture.
+  v.addEventListener('playing', ()=>ico(true));
   v.addEventListener('pause', ()=>ico(false));
+  v.addEventListener('emptied', ()=>ico(false));
+  v.addEventListener('waiting', ()=>ico(!v.paused));
   v.addEventListener('timeupdate', ()=>{
     if(S.mode !== 'play') return;
     if(v.duration){ sk.max = v.duration; if(!sk.matches(':active')) sk.value = v.currentTime; }
@@ -1312,16 +1356,32 @@ document.querySelectorAll('#ptz button[data-dir]').forEach(b => bindHold(b, b.da
 
 setInterval(()=>{
   if(S.mode === 'live'){
-    const d = new Date();
+    const d = boxNow();
     $('#clock').textContent = d.getDate() + ' ' + BULAN[d.getMonth()] + ' ' + d.getFullYear() + ' · ' + hms(nowSod());
   }
 }, 1000);
 setInterval(()=>{ if(S.mode === 'live') renderHead(); }, 15000);
 
-status(); loadDays(); loadDay(); homeRefresh();
+// "today" comes from the box clock, so learn it before loading the day
+(async ()=>{
+  try{ await status(); }catch(e){}
+  S.day = ymd(boxNow());
+  loadDays(); loadDay();
+})();
+homeRefresh();
 startLive();
 setInterval(status, 15000);
-setInterval(()=>{ if(isToday()) loadDay(); loadDays(); }, 30000);
+let lastToday = null;
+setInterval(()=>{
+  const t = ymd(boxNow());
+  // past midnight while watching "today": follow it to the new day
+  if(lastToday && t !== lastToday && S.day === lastToday && S.mode === 'live'){
+    S.day = t; S.hour = null; S.center = null;
+  }
+  lastToday = t;
+  if(isToday()) loadDay();
+  loadDays();
+}, 30000);
 setInterval(homeRefresh, 30000);
 </script>
 </body></html>

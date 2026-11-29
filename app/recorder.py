@@ -10,6 +10,7 @@ import signal
 import sys
 import time
 import glob
+import threading
 import datetime
 
 RTSP = os.environ.get("REC_RTSP", "rtsp://127.0.0.1:8554/h6c_main")
@@ -44,9 +45,55 @@ def cleanup():
         log(f"cleanup: removed {deleted} files older than {KEEP_DAYS} days")
 
 
+def ensure_day_dirs():
+    """Keep today's and tomorrow's folders in existence.
+
+    The day folder used to be picked once, when ffmpeg started -- and ffmpeg
+    runs for days. Every segment after midnight therefore landed in the
+    previous day's folder (measured: the morning of 29 Nov sat in 2026-11-28).
+    Now the folder is part of the strftime pattern, but ffmpeg cannot create
+    directories, so they are made ahead of time.
+    """
+    while True:
+        now = datetime.datetime.now()
+        for d in (now, now + datetime.timedelta(days=1)):
+            try:
+                os.makedirs(os.path.join(OUTROOT, d.date().isoformat()), exist_ok=True)
+            except OSError:
+                pass
+        time.sleep(60)
+
+
+def wait_for_clock(limit=90):
+    """Do not name segments after a clock that is still wrong.
+
+    This box has no battery-backed RTC: after a power cut the kernel starts at
+    1970 and systemd advances it to the last saved time, which can be minutes
+    behind. Recording at once produced segments whose names overlapped the
+    ones written before the cut (two "14:00" clips, measured). Wait for NTP,
+    but never longer than ``limit`` seconds -- a recording with a slightly
+    wrong name beats no recording.
+    """
+    deadline = time.time() + limit
+    while time.time() < deadline:
+        try:
+            out = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized",
+                                  "--value"], capture_output=True, text=True, timeout=5)
+            if out.stdout.strip() == "yes":
+                return True
+        except Exception:
+            return False
+        time.sleep(3)
+    log(f"WARNING: clock not NTP-synchronised after {limit}s, recording anyway")
+    return False
+
+
+_proc = None
+
+
 def run():
-    day_dir = os.path.join(OUTROOT, datetime.date.today().isoformat())
-    os.makedirs(day_dir, exist_ok=True)
+    threading.Thread(target=ensure_day_dirs, daemon=True).start()
+    global _proc
 
     while True:
         if free_gb(OUTROOT) < MIN_FREE_GB:
@@ -55,7 +102,7 @@ def run():
 
         day_dir = os.path.join(OUTROOT, datetime.date.today().isoformat())
         os.makedirs(day_dir, exist_ok=True)
-        pattern = os.path.join(day_dir, "%Y%m%d-%H%M%S.mp4")
+        pattern = os.path.join(OUTROOT, "%Y-%m-%d", "%Y%m%d-%H%M%S.mp4")
 
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "warning",
@@ -76,6 +123,7 @@ def run():
         started = time.time()
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, bufsize=1)
+        _proc = proc
         try:
             for line in proc.stdout:
                 line = line.rstrip()
@@ -101,12 +149,42 @@ def main():
 
     def shutdown(signum, frame):
         log(f"signal {signum}, stopping")
+        # Let ffmpeg write the trailer (moov) of the segment in progress;
+        # without it that file can never be played. SIGINT is ffmpeg's clean
+        # stop. Waiting is bounded so systemd's TimeoutStopSec is not hit.
+        #
+        # Two things broke this, measured on the box: systemd signalled ffmpeg
+        # directly as well (KillMode=control-group), and nobody read ffmpeg's
+        # log pipe while we waited. The unit now uses KillMode=mixed so only
+        # this process is signalled, and the pipe is drained here.
+        p = _proc
+        if p and p.poll() is None:
+            def drain():
+                try:
+                    for line in p.stdout:
+                        line = line.rstrip()
+                        if line and "Timestamps are unset" not in line:
+                            log("ffmpeg: " + line[:300])
+                except Exception:
+                    pass
+            threading.Thread(target=drain, daemon=True).start()
+            try:
+                p.send_signal(signal.SIGINT)
+                p.wait(timeout=10)
+                log(f"ffmpeg stopped cleanly (code {p.returncode})")
+            except Exception:
+                log("ffmpeg did not stop in 10 s, killing it")
+                try:
+                    p.kill()
+                except Exception:
+                    pass
         cleanup()
-        sys.exit(0)
+        os._exit(0)
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     log(f"recorder service starting, out={OUTROOT} seg={SEG_SECONDS}s keep={KEEP_DAYS}d")
+    wait_for_clock()
     run()
 
 
