@@ -411,6 +411,26 @@ MIT.
     the stream first: the source was a healthy 1.2 s behind live with a fragment
     every 100 ms, so nothing was wrong with the video at all.
 
+25. **Trimming 2 s behind the playhead emptied the whole SourceBuffer, and that
+    was the black-then-grey picture.** This one cost the most because every
+    obvious suspect measured clean: the source was 1.2 s behind live, go2rtc
+    sent one init segment with zero timebase jumps and lost 0.00 s of media in
+    90 s, and the real `avcC` bytes were exactly `profile_idc=100`,
+    `level_idc=41` -- matching the announced `avc1.640029`. The fault was in the
+    player. Instrumenting `SourceBuffer.prototype.remove` in Chrome showed:
+
+        remove:CALL  s=0 e=6.61  before [[0, 8.8]]  currentTime 8.61
+        remove:DONE             after  []            <- entire buffer gone
+
+    After that the clock sat at 8.77 with `readyState 2` while fragments kept
+    arriving from 9.9 onward -- stranded in a hole it can never bridge -- until
+    the watchdog reconnected, which rebuilds the timeline and shows black then
+    grey. Rule: trim only for a genuinely huge backlog (a backgrounded tab),
+    cut far behind the playhead, and afterwards verify the clock is still inside
+    a buffered range, jumping it to the surviving range if not. A stuck clock in
+    front of buffered data is a stranded playhead, not a dead socket: rescue it
+    in place instead of reconnecting.
+
 24. **Rewriting `innerHTML` deletes the wrapper someone else is styling.**
     `startMse()` replaced `#vwrap`'s contents with a bare `<video>` and in doing
     so removed the `#vclip` div that the "Potong atas" button applied its

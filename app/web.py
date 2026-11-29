@@ -797,7 +797,7 @@ function startMse(){
       if(e && e.name === 'QuotaExceededError'){
         // Buffer full: free space behind the playhead and retry once. Dropping
         // the fragment would break the timeline, so it stays queued.
-        try{ trimOld(); }catch(_){}
+        try{ trimOld(true); }catch(_){}
         try{ sb.appendBuffer(frag); queue.shift(); }catch(_){}
       }else{
         queue.shift();   // genuinely undecodable
@@ -830,15 +830,55 @@ function startMse(){
   // Works on the CONTINUOUS timeline too (one range): that is now the normal
   // case, and without handling it the buffer grows without limit -- a CCTV tab
   // left open for hours would eat all memory.
-  function trimOld(){
+  // Guard against a buffer collapse, measured on this exact stream.
+  //
+  // This used to trim whenever more than MAX_BUFFER was buffered, cutting only
+  // TRIM_BEHIND behind the playhead. Instrumented in Chrome: with ranges
+  // [[0, 8.8]] and currentTime 8.61, remove(0, 6.61) left the SourceBuffer with
+  // NO ranges at all. The clock then sat at 8.77 with readyState 2 forever,
+  // fragments kept arriving at 9.9+, and the watchdog restarted the player --
+  // which is the black-then-grey picture the user saw. A trim this close behind
+  // the playhead is what triggers it.
+  //
+  // So: only trim when the backlog is genuinely huge (a backgrounded tab), cut
+  // well behind the playhead, and afterwards verify the clock is still inside a
+  // buffered range. If it is not, jump it to the surviving range instead of
+  // leaving it stranded in a hole.
+  function rescuePlayhead(){
+    if(!sb) return;
+    const r = ranges();
+    if(!r.length) return;
+    const ct = v.currentTime;
+    for(const [s0, e0] of r){
+      if(ct >= s0 - 0.25 && ct <= e0) return;    // already fine
+    }
+    // Stranded: resume at the closest range instead of stalling forever.
+    let target = null;
+    for(const [s0, e0] of r){
+      if(e0 > ct){ target = s0 + 0.05; break; }
+    }
+    if(target === null) target = r[r.length - 1][0] + 0.05;
+    try{
+      v.currentTime = Math.max(0, target);
+      v.play().catch(()=>{});
+    }catch(e){}
+  }
+
+  function trimOld(force){
     if(!sb || sb.updating) return;
     const r = ranges();
     if(!r.length) return;
     const first = r[0];
+    if(!force && bufferedSize() < MAX_BUFFER) return;
     const keepUntil = v.currentTime - TRIM_BEHIND;   // never touch recent video
     const cutTo = Math.min(keepUntil, first[1]);
-    if(cutTo > first[0] + 2.0){
-      try{ sb.remove(first[0], cutTo); }catch(e){}
+    if(cutTo <= first[0] + 5.0) return;              // nothing worth cutting
+    const once = ()=>{ sb.removeEventListener('updateend', once); rescuePlayhead(); };
+    try{
+      sb.addEventListener('updateend', once);
+      sb.remove(first[0], cutTo);
+    }catch(e){
+      try{ sb.removeEventListener('updateend', once); }catch(_){}
     }
   }
 
@@ -945,8 +985,8 @@ function startMse(){
   // chasing it constantly is what makes a stream look like it stutters.
   const NUDGE_AT = 3.0;      // seconds of lag before playing faster
   const JUMP_AT = 12.0;      // seconds of lag before jumping to the edge
-  const MAX_BUFFER = 8.0;    // keep at most this much video ahead
-  const TRIM_BEHIND = 2.0;   // keep this much video behind the playhead
+  const MAX_BUFFER = 30.0;   // trim only past this much backlog (backgrounded tab)
+  const TRIM_BEHIND = 12.0;  // and cut well behind the playhead, never 2 s
 
   const chase = setInterval(()=>{
     if(closed || !sb) return;
@@ -983,6 +1023,14 @@ function startMse(){
     const noData = now - lastData > STALL_MS;
     const stuck = now - lastAdv > STALL_MS;
     if(noData || stuck){
+      // A stuck clock in front of buffered data is not a dead socket: the
+      // playhead is stranded in a hole. Rescue it in place; reconnecting throws
+      // away the timeline and shows black, which is a much worse outcome.
+      if(bufferedSize() > 0.5){
+        rescuePlayhead();
+        lastAdv = now;
+        return;
+      }
       if(reconnects >= 8){ msg('stream tidak stabil, muat ulang halaman'); return; }
       reconnects++;
       socketDied();
