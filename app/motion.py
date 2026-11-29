@@ -789,7 +789,7 @@ class Detector:
             self.last_good = path
         is_person = pscore is not None and pscore >= person.CONF
         if is_person:
-            notify(path, f"Orang terdeteksi {ev['time']} ({round(pscore * 100)}%)")
+            notify(path, f"Orang terdeteksi {ev['time']}")
         elif NOTIFY_ON == "all" or pscore is None:
             notify(path, f"Gerakan terdeteksi {ev['time']}")
 

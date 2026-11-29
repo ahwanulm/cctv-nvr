@@ -791,7 +791,7 @@ function renderEvents(){
       <span class="thumb"><img loading="lazy" src="${esc(ev.pic)}" alt="">${boxesHtml(ev)}</span>
       <span style="display:flex;flex-direction:column;min-width:0">
         <span class="et">${evTitle(ev)}</span>
-        <span class="es">${ev.is_person ? 'yakin ' + Math.round(ev.person * 100) + '%' : esc(evLabel(ev))}</span>
+        <span class="es">${ev.is_person ? 'ada orang di foto' : esc(evLabel(ev))}</span>
         <span class="es">${esc(String(ev.time || '?').slice(11, 19))}</span>
       </span></button>`; }).join('');
 }
