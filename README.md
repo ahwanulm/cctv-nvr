@@ -123,6 +123,19 @@ banyak jalur ISP, dengan log `failed to accept QUIC stream: timeout`. Ubah
 ExecStart=/usr/bin/cloudflared --no-autoupdate --protocol http2 --config /etc/cloudflared/config.yml tunnel run
 ```
 
+### Kalau live view tersendat, tentukan dulu siapa yang salah
+
+Membuka layar dan menebak tidak berguna. Jalankan `tools/gap_attrib.py`: skrip
+itu membuka **dua** WebSocket sekaligus — satu ke nginx di LAN, satu lewat
+hostname publik — dari satu proses, jadi waktunya sebanding. Kalau keduanya
+berhenti pada detik yang sama, yang tersendat adalah kamera (keyframe HEVC,
+koneksi putus sendiri). Kalau hanya jalur publik yang berhenti, barulah
+tunnel/nginx disalahkan.
+
+```bash
+python3 tools/gap_attrib.py 300
+```
+
 ## Deploy perubahan
 
 ```bash
@@ -176,6 +189,7 @@ berada. Semua membaca kredensial dari environment:
 ```bash
 export CCTV_USER=admin CCTV_PASS=... CCTV_HOST=cctv.example.com
 python3 tools/pub_ws.py 200      # WebSocket publik tahan berapa lama
+python3 tools/gap_attrib.py 300  # siapa yang jeda: kamera atau tunnel
 python3 tools/tfdt_cont.py       # timeline media kontinu atau melompat
 python3 tools/ping_test.py       # apakah go2rtc menjawab ping
 node tools/plain_longrun.js      # panel asli, ukur freeze sungguhan
