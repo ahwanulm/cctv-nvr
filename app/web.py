@@ -652,11 +652,19 @@ async function homeRefresh(){
 // down and stops when it comes up. The old version sent one command on release,
 // so nothing happened until you let go, and then it moved for a canned 0.9 s.
 function bindHold(btn, dir){
+  // A tap must still move the camera. Each ONVIF command has ~130 ms of dead
+  // time before the motor starts, so a press that lasted less than that sends
+  // hold+stop back to back and the picture never changes -- which reads as "the
+  // button did nothing" or "it does not follow". Hold every press at least
+  // MIN_HOLD_MS so a tap always produces a visible move.
+  const MIN_HOLD_MS = 450;
   let armed = false;
+  let pressAt = 0;
   const start = async (ev)=>{
     if(ev && ev.preventDefault) ev.preventDefault();
     if(armed) return;
     armed = true;
+    pressAt = Date.now();
     btn.style.background = '#2b6cb0';
     const r = await api('/api/ptz/'+dir+'?speed=5&hold=1', {method:'POST'});
     if(!r || !r.ok){
@@ -671,6 +679,11 @@ function bindHold(btn, dir){
     if(!armed) return;
     armed = false;
     btn.style.background = '';
+    const held = Date.now() - pressAt;
+    if(held < MIN_HOLD_MS){
+      // let the move actually happen before cancelling it
+      await new Promise(r=>setTimeout(r, MIN_HOLD_MS - held));
+    }
     await api('/api/ptz/stop', {method:'POST'});
     msg('PTZ berhenti');
   };
@@ -746,7 +759,8 @@ function startMse(){
   const MS = window.ManagedMediaSource || window.MediaSource;
   if(!MS) return false;
 
-  holder.innerHTML = '<video id="v" autoplay muted playsinline style="width:100%;height:100%;object-fit:contain;background:#000"></video>';
+  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline style="width:100%;height:100%;object-fit:contain;background:#000"></video></div>';
+  applyCrop();
   const v = $('#v');
 
   // go2rtc encodes H.264 High profile level 4.1 = avc1.640029. Announcing a
@@ -1006,7 +1020,8 @@ function startHls(){
   const v = $('#v');
   const holder = document.getElementById('vwrap');
   if(holder && !holder.querySelector('video')){
-    holder.innerHTML = '<video id="v" autoplay muted playsinline style="width:100%;height:100%;object-fit:contain;background:#000"></video>';
+    holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline style="width:100%;height:100%;object-fit:contain;background:#000"></video></div>';
+  applyCrop();
   }
   const vid = $('#v');
   const url = '/hls/stream.m3u8';
@@ -1082,14 +1097,15 @@ function applyCrop(){
   if(cropPct <= 0){
     clip.style.clipPath = '';
     clip.style.transform = '';
-    clip.style.height = '100%';
+    clip.style.transformOrigin = '';
   }else{
-    // Keep the bottom (the scene), drop the ceiling. Scaling the element up by
-    // 1/(1-p) keeps the remaining picture stretched to fill the box.
+    // Anchor the BOTTOM (where the room is) and zoom in, so the ceiling leaves
+    // the frame. A uniform scale keeps the picture undistorted; overflow on
+    // #vwrap hides whatever spills out.
     const keep = 1 - cropPct / 100;
-    clip.style.clipPath = `inset(${cropPct}% 0 0 0)`;
-    clip.style.height = (100 / keep).toFixed(3) + '%';
-    clip.style.transform = 'translateY(0)';
+    clip.style.transformOrigin = 'bottom center';
+    clip.style.transform = `scale(${(1 / keep).toFixed(4)})`;
+    clip.style.clipPath = '';
   }
   if(btn){
     btn.classList.toggle('on', cropPct > 0);
