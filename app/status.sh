@@ -11,7 +11,7 @@ USER=${USER:-admin}
 HDD=${HDD_MOUNT:-/mnt/hdd}
 
 echo "===== SERVICES ====="
-for s in go2rtc cctv-recorder cctv-web cctv-motion nginx cloudflared; do
+for s in go2rtc cctv-recorder cctv-web cctv-motion cctv-ptzd nginx cloudflared; do
     printf "%-16s %s\n" "$s" "$(systemctl is-active $s 2>/dev/null) / $(systemctl is-enabled $s 2>/dev/null)"
 done
 
@@ -24,7 +24,6 @@ echo "===== API ====="
 curl -s -u "$USER:$PASS" --max-time 10 http://127.0.0.1:8090/api/status
 echo
 
-echo
 echo "===== STORAGE ====="
 df -h "$HDD" | tail -1
 echo "segments today: $(find "$HDD"/cctv/rec/"$(date +%F)" -name '*.mp4' 2>/dev/null | wc -l)"
@@ -38,3 +37,7 @@ journalctl -u cctv-recorder -n 3 --no-pager 2>/dev/null | tail -3
 echo
 echo "===== MOTION ====="
 tail -3 "$HDD"/cctv/motion/events.jsonl 2>/dev/null || echo "no events"
+
+echo
+echo "===== PTZ ====="
+python3 /opt/cctv/ptz.py status 2>&1 | head -3
