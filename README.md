@@ -558,6 +558,23 @@ Dikumpulkan di sini supaya tidak terulang.
     reaksi pertama ±2 detik setelah orang muncul. Pembaca baru butuh ±4 detik
     untuk frame pertamanya (menunggu keyframe, GOP 4 detik).
 
+38. **Kamera tanpa `sprop-parameter-sets` di SDP memberi browser gambar
+    gepeng.** go2rtc lalu memakai SPS cadangan (128×96 Baseline,
+    `avc1.420029`) di init segment; Chrome tetap mendekode SPS asli di dalam
+    stream tetapi mempertahankan rasio 4:3 dari init → 2304×1728, gambar
+    tergencet dengan bar hitam. Relay `ffmpeg:...#video=copy` (tanpa decode)
+    memperbaikinya: init 2304×1296 / 768×432, `avc1.4D0029`. Biaya ±1–3% CPU
+    selama ada penonton, tambahan jeda ±0,05 detik.
+
+39. **PTZ terasa lambat karena pemutar boleh tertinggal 3 detik.** Diukur di
+    box: perintah panel → kamera 70 ms, gambar di relay berubah 0,52–0,69
+    detik setelah klik (termasuk dead time motor). Tetapi pemutar MSE baru
+    mempercepat diri bila tertinggal > 3 detik, jadi tampilan bisa diam 2–3
+    detik di belakang siaran. Sekarang target buffer 0,5 detik dengan
+    kecepatan bertingkat 1,05/1,12/1,25× (diperiksa tiap 0,5 detik) — tetap
+    lewat `playbackRate`, bukan seek (#7). Terukur stabil 0,64 detik di
+    belakang ujung buffer.
+
 ## Tombol "Depan" (reset PTZ)
 
 Panel punya dua tombol di kartu PTZ:

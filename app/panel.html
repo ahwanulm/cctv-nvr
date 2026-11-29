@@ -1442,12 +1442,18 @@ function startMse(){
   v.addEventListener('stalled', ()=>{ playTries = 0; ensurePlaying(); });
 
   // ---- latency control -----------------------------------------------------
-  // Only correct real lag. Small drift is absorbed by the buffer on purpose:
-  // chasing it constantly is what makes a stream look like it stutters.
-  const NUDGE_AT = 3.0;      // seconds of lag before playing faster
-  const JUMP_AT = 12.0;      // seconds of lag before jumping to the edge
+  // Correct lag with playbackRate, never with a seek (a seek is visible). The
+  // old rule only sped up past 3 s of lag, so the picture could sit 2-3 s
+  // behind live for good -- and a PTZ click then looked 2-3 s late, while the
+  // box itself shows the move 0.5-0.7 s after the click (measured on every
+  // relay). Now a small buffer is the target and the rate rises in steps
+  // with the lag; 1.05-1.25x is not visible on a CCTV picture. TARGET keeps
+  // a cushion for tunnel jitter, so the clock never runs into the edge.
+  const TARGET = 0.5;        // seconds of buffer to keep ahead of the clock
+  const JUMP_AT = 10.0;      // seconds of lag before jumping to the edge
   const MAX_BUFFER = 30.0;   // trim only past this much backlog (backgrounded tab)
   const TRIM_BEHIND = 12.0;  // and cut well behind the playhead, never 2 s
+  const rateFor = left => left > 3.0 ? 1.25 : left > 1.5 ? 1.12 : left > TARGET + 0.3 ? 1.05 : 1.0;
 
   const chase = setInterval(()=>{
     if(closed || !sb) return;
@@ -1461,13 +1467,11 @@ function startMse(){
       try{ v.currentTime = Math.max(e - 1.0, 0); }catch(_){}
       return;
     }
-    if(left > NUDGE_AT){
-      if(v.playbackRate !== 1.05) v.playbackRate = 1.05;
-    }else if(left < NUDGE_AT - 1.0){
-      if(v.playbackRate !== 1.0) v.playbackRate = 1.0;
-    }
+    // hysteresis: once caught up (left <= TARGET) play at 1.0 again
+    const r = left <= TARGET ? 1.0 : Math.max(rateFor(left), v.playbackRate > 1 && left > TARGET ? 1.05 : 1.0);
+    if(v.playbackRate !== r) v.playbackRate = r;
     if(bufferedSize() > MAX_BUFFER) trimOld();
-  }, 2000);
+  }, 500);
 
   // ---- stall watchdog ------------------------------------------------------
   // The camera drops its RTSP session a few times an hour; the socket can stay
