@@ -42,6 +42,7 @@ import datetime
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -288,6 +289,7 @@ class Detector:
         the movement by 2-5 s.
         """
         self.ring_stop()
+        self._ring_kill_orphans()
         os.makedirs(OUTDIR, exist_ok=True)
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                "-rtsp_transport", "tcp", "-fflags", "nobuffer",
@@ -317,6 +319,39 @@ class Detector:
             return time.time() - os.path.getmtime(EVIDENCE_JPEG) <= EVIDENCE_MAX_AGE
         except OSError:
             return False
+
+    def _ring_kill_orphans(self):
+        """Kill ring muxers left behind by an earlier process.
+
+        A previous version handled SIGTERM by simply being killed, so its ring
+        ffmpeg survived and kept writing the very same .latest.jpg. Two muxers
+        then ran side by side, each costing ~20% of a core, and nothing reported
+        an error because they produced a valid file. This sweeps any leftover
+        before starting a new one, so a restart can never double the cost.
+        """
+        needle = f"-update 1 {EVIDENCE_JPEG}"
+        try:
+            out = subprocess.run(["ps", "-eo", "pid=,args="],
+                                 capture_output=True, text=True,
+                                 timeout=10).stdout
+        except Exception:
+            return
+        mine = os.getpid()
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or needle not in line:
+                continue
+            try:
+                pid = int(line.split(None, 1)[0])
+            except (ValueError, IndexError):
+                continue
+            if pid == mine:
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+                log(f"ring yatim dibunuh (pid {pid})")
+            except OSError:
+                pass
 
     # -------------------------------------------------------------- scoring
     def ratio(self, a, b):
@@ -555,6 +590,18 @@ class Detector:
 
 def main():
     d = Detector()
+
+    # systemd stops us with SIGTERM, which does NOT raise KeyboardInterrupt and
+    # does NOT run the finally block if we let the default handler kill us. The
+    # ring ffmpeg is a child process, so every restart used to leave an orphan
+    # writing the same .latest.jpg -- two muxers, ~20% of a core each, doubling
+    # the ring cost for nothing. Measured: two ring processes alive at once.
+    def terminate(signum, frame):
+        d.ring_stop()
+        d.stop()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, terminate)
     try:
         d.loop()
     except KeyboardInterrupt:
