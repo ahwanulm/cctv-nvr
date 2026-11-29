@@ -543,8 +543,10 @@ def _read_events():
             e = json.loads(line)
         except Exception:
             continue
-        if "person" not in e and e.get("img") in labels:
-            r = labels[e["img"]]
+        r = labels.get(e.get("img"))
+        # backfill labels fill gaps; "override" records (person.py
+        # --relabel-ir: night photos re-checked with the IR threshold) win
+        if r and ("person" not in e or r.get("override")):
             e["person"], e["boxes"] = r.get("person"), r.get("boxes", [])
         out.append(e)
     return out

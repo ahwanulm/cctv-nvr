@@ -436,48 +436,117 @@ class Ptz:
                     return
             time.sleep(0.1)
 
+    # ---- day / night references ---------------------------------------
+    # The picture-difference ratio only means something between pictures of
+    # the same kind. At night the camera switches to IR (black and white), and
+    # a daytime colour reference compared with it is noise: on 29 Nov 22:31
+    # the polish "improved" a meaningless ratio and walked the camera off to
+    # 0.62. So a reference is kept per mode, and a mode without one never
+    # polishes -- it relies on the ledger replay, then learns the reference.
+    @staticmethod
+    def picture_mode():
+        """'night' for the camera's IR picture, 'day' otherwise."""
+        import subprocess
+        try:
+            shutil.copyfile(HOME_CURRENT, HOME_TMP)
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-i", HOME_TMP, "-vf", "scale=32:18",
+                                  "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+                                 capture_output=True, timeout=10).stdout[:32 * 18 * 3]
+            if len(raw) < 32 * 18 * 3:
+                return "day"
+            if np is not None:
+                a = np.frombuffer(raw, np.uint8).reshape(-1, 3).astype(np.int16)
+                c = float((np.abs(a[:, 0] - a[:, 1]) + np.abs(a[:, 1] - a[:, 2])).mean())
+            else:
+                c = sum(abs(raw[i] - raw[i + 1]) + abs(raw[i + 1] - raw[i + 2])
+                        for i in range(0, len(raw), 3)) / (len(raw) / 3)
+            return "night" if c < 6.0 else "day"
+        except Exception:
+            return "day"
+
+    @staticmethod
+    def _home_data():
+        try:
+            with open(HOME_FILE, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            return {}
+
+    def _home_write(self, d):
+        tmp = HOME_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(d, fh)
+        os.replace(tmp, HOME_FILE)
+
     def home_save(self):
-        """Store the current view as the 'depan' reference."""
+        """Store the current view as the 'depan' reference (for this mode)."""
         img = self._grab_gray()
         if img is None:
             return {"ok": False, "error": "tidak bisa membaca gambar kamera"}
-        keep = {}
-        if os.path.exists(HOME_FILE):
-            try:
-                with open(HOME_FILE, "r", encoding="utf-8") as fh:
-                    keep = json.load(fh)
-            except Exception:
-                keep = {}
-        keep["image"] = base64.b64encode(img).decode("ascii")
+        mode = self.picture_mode()
+        keep = self._home_data()
+        b64 = base64.b64encode(img).decode("ascii")
+        # a new 'front' invalidates the other mode's reference: it may have
+        # been taken at a different position
+        keep["refs"] = {mode: b64}
+        keep["image"] = b64                      # older readers
         keep["saved_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
         keep["w"], keep["h"] = HOME_W, HOME_H
-        with open(HOME_FILE, "w", encoding="utf-8") as fh:
-            json.dump(keep, fh)
+        keep["ledger"] = []
+        self._home_write(keep)
         # 'front' is wherever the camera is right now, so the move history
         # before this moment is irrelevant to getting back here.
-        self._ledger_reset()
-        return {"ok": True, "saved_at": keep["saved_at"],
-                "note": "posisi sekarang disimpan sebagai 'depan'"}
+        self.ledger = []
+        other = "malam" if mode == "day" else "siang"
+        return {"ok": True, "saved_at": keep["saved_at"], "mode": mode,
+                "note": f"posisi sekarang disimpan sebagai 'depan' ({'siang' if mode == 'day' else 'malam'}); "
+                        f"acuan {other} dipelajari otomatis saat Depan dipakai"}
 
-    def _home_ref(self):
-        try:
-            with open(HOME_FILE, "r", encoding="utf-8") as fh:
-                d = json.load(fh)
-            img = base64.b64decode(d["image"])
-            if len(img) >= HOME_W * HOME_H:
-                return img[:HOME_W * HOME_H], d.get("saved_at")
-        except Exception:
-            pass
-        return None, None
+    def _home_ref(self, mode=None):
+        """(ref bytes or None, saved_at, mode, any_ref_saved)."""
+        d = self._home_data()
+        if mode is None:
+            mode = self.picture_mode()
+        refs = d.get("refs")
+        if refs is None and d.get("image"):
+            refs = {"day": d["image"]}           # saved before day/night refs
+        refs = refs or {}
+        b = refs.get(mode)
+        img = None
+        if b:
+            try:
+                raw = base64.b64decode(b)
+                if len(raw) >= HOME_W * HOME_H:
+                    img = raw[:HOME_W * HOME_H]
+            except Exception:
+                img = None
+        return img, d.get("saved_at"), mode, bool(refs)
+
+    def _learn_ref(self, mode):
+        """After a replay landed on 'front', keep this picture for `mode`."""
+        img = self._settled_gray(min_s=HOME_SETTLE)
+        if img is None:
+            return False
+        d = self._home_data()
+        refs = d.get("refs") or ({"day": d["image"]} if d.get("image") else {})
+        refs[mode] = base64.b64encode(img).decode("ascii")
+        d["refs"] = refs
+        self._home_write(d)
+        log(f"home: acuan {mode} dipelajari dari posisi depan")
+        return True
 
     def home_status(self):
-        img, saved = self._home_ref()
-        if img is None:
+        img, saved, mode, any_ref = self._home_ref()
+        if not any_ref:
             return {"ok": True, "saved": False,
                     "hint": "belum ada posisi 'depan'; tekan Simpan depan"}
+        if img is None:
+            return {"ok": True, "saved": True, "saved_at": saved, "mode": mode,
+                    "ratio": None, "at_home": None,
+                    "note": f"acuan {'malam' if mode == 'night' else 'siang'} belum ada"}
         cur = self._grab_gray()
         r = self._ratio(img, cur)
-        return {"ok": True, "saved": True, "saved_at": saved,
+        return {"ok": True, "saved": True, "saved_at": saved, "mode": mode,
                 "ratio": round(r, 4), "at_home": r < HOME_TOL}
 
     @staticmethod
@@ -639,11 +708,29 @@ class Ptz:
         while ago) step 1 cannot help, and the polish alone will stall on the
         saturated plateau. The reply says so instead of pretending.
         """
-        ref, saved_at = self._home_ref()
-        if ref is None:
+        ref, saved_at, mode, any_ref = self._home_ref()
+        if not any_ref:
             self.measuring = False
             return {"ok": False, "error": "belum ada posisi 'depan' tersimpan",
                     "hint": "POST /api/ptz/home/save saat kamera menghadap depan"}
+        if ref is None:
+            # No reference for this kind of picture (day vs IR night): the
+            # ratio would be meaningless, so replay the ledger only and learn
+            # the reference where it lands.
+            self.measuring = False
+            if not self.ledger:
+                return {"ok": False, "mode": mode,
+                        "error": f"acuan {'malam' if mode == 'night' else 'siang'} belum ada dan catatan gerakan kosong",
+                        "hint": "arahkan kamera ke depan lalu tekan Simpan"}
+            self._keepalive_stop()
+            self.direction = "home"
+            n = self._replay_inverse()
+            self.direction = None
+            learned = self._learn_ref(mode) if not self.ledger else False
+            return {"ok": True, "saved_at": saved_at, "mode": mode, "used": [f"undo {n} langkah"],
+                    "reached": None, "tolerance": HOME_TOL,
+                    "note": "hanya memutar balik catatan (acuan mode ini belum ada)"
+                            + ("; acuan dipelajari" if learned else "")}
 
         self._keepalive_stop()
         self.measuring = True

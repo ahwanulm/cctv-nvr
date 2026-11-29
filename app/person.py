@@ -35,6 +35,17 @@ SIZE = 416
 # edge, someone backlit in the doorway), while the empty frames -- a swivelling
 # chair, a motorbike outside -- scored 0. 0.40 missed a third of the people.
 CONF = float(os.environ.get("PERSON_CONF", "0.18"))
+# At night the camera switches to IR (a black-and-white picture), and there
+# 0.18 is not safe: of the first 8 IR event photos (29 Nov), the two that
+# scored were both false -- a lens-filling blur at 0.195 (box = whole frame)
+# and window grilles read as three small "people" at 0.238. No real person
+# was in any of them, so CONF_IR is a cautious guess to revisit with real
+# night detections.
+CONF_IR = float(os.environ.get("PERSON_CONF_IR", "0.35"))
+IR_CHROMA = 6.0          # mean |R-G|+|G-B| below this = IR picture (IR: 0.0)
+# A box over most of the frame is never a person to report here (seen: the
+# 22:28 IR blur, box 0.01-0.98 x 0.00-1.00).
+MAX_AREA = 0.7
 NMS_IOU = 0.45
 THREADS = int(os.environ.get("PERSON_THREADS", "2"))
 
@@ -136,13 +147,25 @@ def _nms(boxes, scores):
     return keep
 
 
-def detect(path, conf=CONF):
-    """Persons in a JPEG: [{"score", "box": [x0, y0, x1, y1] in 0..1}], best first."""
+def is_ir(content):
+    """True for the camera's black-and-white night (IR) picture."""
+    a = content[::8, ::8].reshape(-1, 3).astype(np.int16)
+    return float((np.abs(a[:, 0] - a[:, 1]) + np.abs(a[:, 1] - a[:, 2])).mean()) < IR_CHROMA
+
+
+def detect_ex(path, conf=None):
+    """(persons, ir) for a JPEG. conf None = CONF by day, CONF_IR at night."""
     img, r, w, h = _load(path)
-    return _infer(img, r, w, h, conf)
+    ir = is_ir(img[:h, :w])
+    return _infer(img, r, w, h, conf if conf is not None else (CONF_IR if ir else CONF)), ir
 
 
-def detect_bgr(frame, conf=CONF):
+def detect(path, conf=None):
+    """Persons in a JPEG: [{"score", "box": [x0, y0, x1, y1] in 0..1}], best first."""
+    return detect_ex(path, conf)[0]
+
+
+def detect_bgr(frame, conf=None):
     """Same for a raw BGR frame (h x w x 3, already scaled to fit SIZE).
 
     For the PTZ tracker, which reads decoded frames straight from the relay:
@@ -151,6 +174,8 @@ def detect_bgr(frame, conf=CONF):
     nh, nw = frame.shape[:2]
     img = np.full((SIZE, SIZE, 3), 114, np.uint8)
     img[:nh, :nw] = frame
+    if conf is None:
+        conf = CONF_IR if is_ir(frame) else CONF
     return _infer(img, 1.0, nw, nh, conf)
 
 
@@ -169,10 +194,53 @@ def _infer(img, r, w, h, conf):
     res = []
     for i in _nms(boxes, sc):
         x0, y0, x1, y1 = (float(v) for v in boxes[i])
-        res.append({"score": round(float(sc[i]), 3),
-                    "box": [round(max(0.0, x0 / w), 4), round(max(0.0, y0 / h), 4),
-                            round(min(1.0, x1 / w), 4), round(min(1.0, y1 / h), 4)]})
+        box = [round(max(0.0, x0 / w), 4), round(max(0.0, y0 / h), 4),
+               round(min(1.0, x1 / w), 4), round(min(1.0, y1 / h), 4)]
+        if (box[2] - box[0]) * (box[3] - box[1]) > MAX_AREA:
+            continue
+        res.append({"score": round(float(sc[i]), 3), "box": box})
     return res
+
+
+def relabel_ir(motion_dir):
+    """Re-check IR event photos labelled with the day threshold.
+
+    Writes OVERRIDE records to the sidecar; web.py applies them over the
+    label stored in events.jsonl.
+    """
+    side = os.path.join(motion_dir, "persons.jsonl")
+    labels = {}
+    try:
+        with open(side, "r", encoding="utf-8") as fh:
+            for l in fh:
+                try:
+                    r = json.loads(l)
+                    labels[r["img"]] = r
+                except (ValueError, KeyError):
+                    pass
+    except OSError:
+        pass
+    n = 0
+    with open(os.path.join(motion_dir, "events.jsonl"), "r", encoding="utf-8") as fh:
+        events = [json.loads(l) for l in fh if l.strip()]
+    for e in events:
+        img = e.get("img")
+        score = labels.get(img, e).get("person")
+        if not img or not score:
+            continue                              # nothing labelled as a person
+        p = os.path.join(motion_dir, img)
+        if not os.path.isfile(p):
+            continue
+        found, ir = detect_ex(p)
+        if not ir:
+            continue
+        rec = {"img": img, "person": found[0]["score"] if found else 0.0,
+               "boxes": [f["box"] for f in found[:5]], "override": True, "ir": True}
+        with open(side, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        n += 1
+        print(f"  {img}: {score} -> {rec['person']}", flush=True)
+    print(f"relabel IR: {n} foto", flush=True)
 
 
 def backfill(motion_dir):
@@ -219,6 +287,10 @@ def backfill(motion_dir):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--relabel-ir"]:
+        relabel_ir(sys.argv[2] if len(sys.argv) > 2 else
+                   os.path.join(os.environ.get("HDD_MOUNT", "/mnt/hdd"), "cctv/motion"))
+        sys.exit(0)
     if sys.argv[1:2] == ["--backfill"]:
         backfill(sys.argv[2] if len(sys.argv) > 2 else
                  os.path.join(os.environ.get("HDD_MOUNT", "/mnt/hdd"), "cctv/motion"))

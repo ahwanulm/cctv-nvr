@@ -1044,7 +1044,7 @@ async function ptzHome(){
   try{
     const r = await api('/api/ptz/home', {method:'POST'});
     if(r.ok){
-      msg('PTZ: sudah menghadap depan');
+      msg('PTZ: sudah menghadap depan' + (r.note ? ' — ' + r.note : ''));
       setHome('di posisi depan ✓');
     }else if(r.aborted){
       msg('PTZ: menuju depan dibatalkan');
@@ -1052,10 +1052,13 @@ async function ptzHome(){
     }else if((r.error || '').indexOf('belum ada posisi') === 0){
       msg('Belum ada posisi depan — arahkan kamera lalu tekan Simpan');
       setHome('belum disimpan');
+    }else if(typeof r.reached !== 'number'){
+      // e.g. no reference for the IR night picture and no move history
+      msg('PTZ: ' + (r.error || 'tidak bisa menuju depan') + (r.hint ? ' — ' + r.hint : ''));
+      setHome(r.error || 'gagal');
     }else{
-      const pct = (typeof r.reached === 'number') ? Math.round((1 - r.reached) * 100) : null;
-      msg('PTZ: mendekati depan' + (pct !== null ? ' ('+pct+'%)' : '')
-          + (r.iterations ? ' setelah '+r.iterations+' langkah' : ''));
+      const pct = Math.round((1 - r.reached) * 100);
+      msg('PTZ: mendekati depan (' + pct + '%)' + (r.iterations ? ' setelah '+r.iterations+' langkah' : ''));
       setHome('selisih ' + r.reached + ' (tol ' + r.tolerance + ')');
     }
   }catch(e){
@@ -1084,7 +1087,8 @@ async function homeRefresh(){
     const r = await api('/api/ptz/home/status');
     if(!r || !r.ok) return;
     if(!r.saved){ setHome('posisi depan belum disimpan'); return; }
-    setHome('selisih dari depan ' + r.ratio + (r.at_home ? ' ✓' : ''));
+    if(r.ratio === null || r.ratio === undefined){ setHome(r.note || 'acuan mode ini belum ada'); return; }
+    setHome('selisih dari depan ' + r.ratio + (r.at_home ? ' ✓' : '') + (r.mode === 'night' ? ' (malam)' : ''));
   }catch(e){}
 }
 // "Ikuti orang": ptzd turns the camera towards a detected person. It is slow
