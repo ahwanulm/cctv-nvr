@@ -147,6 +147,10 @@ EVIDENCE_FPS = 2
 EVIDENCE_QUALITY = 6          # ffmpeg -q:v, lower is better
 EVIDENCE_JPEG = os.path.join(OUTDIR, ".latest.jpg")
 EVIDENCE_MAX_AGE = 3.0        # older than this -> fall back to a live snapshot
+# The "EZVIZ" logo the camera burns into its picture: x, y, w, h as
+# fractions of the frame (measured x 1.6-15 %, y 4-9.6 %, with a margin).
+HIDE_LOGO = os.environ.get("HIDE_LOGO", "1") == "1"
+LOGO = (0.008, 0.025, 0.155, 0.095)
 
 STALL_SECS = 10       # no frame for this long -> restart the decoder
 # Every fresh RTSP connection delivers one frame that is wildly different from
@@ -459,7 +463,12 @@ class Detector:
                "-threads", "1", "-i", RTSP, "-an",
                "-filter_complex",
                f"[0:v]split=2[d][e];[d]scale={W}:{H},format=gray,fps={FPS}[g];"
-               f"[e]fps={EVIDENCE_FPS}[j]",
+               + (f"[e]fps={EVIDENCE_FPS},split[e0][e1];"
+                  # blur the camera's burned-in EZVIZ logo in evidence photos
+                  # (no ONVIF switch for it; cheap at 2 fps)
+                  f"[e1]crop=w=iw*{LOGO[2]}:h=ih*{LOGO[3]}:x=iw*{LOGO[0]}:y=ih*{LOGO[1]},"
+                  f"boxblur=8:1[lb];[e0][lb]overlay=x=W*{LOGO[0]}:y=H*{LOGO[1]}[j]"
+                  if HIDE_LOGO else f"[e]fps={EVIDENCE_FPS}[j]"),
                "-map", "[g]", "-f", "rawvideo", "pipe:1",
                "-map", "[j]", "-q:v", str(EVIDENCE_QUALITY),
                "-f", "image2", "-update", "1", EVIDENCE_JPEG]
@@ -715,7 +724,7 @@ class Detector:
                 if score >= person.CONF and best < person.CONF:
                     # wake the PTZ tracker now, not after the remaining
                     # photos (~2 s later); it re-detects on fresh frames
-                    signal_person([f["box"] for f in found[:5]])
+                    signal_person([{"box": f["box"], "score": f["score"]} for f in found[:5]])
                 if score > best:
                     best, best_boxes, best_path = score, found, path
                 if best >= PERSON_SURE:

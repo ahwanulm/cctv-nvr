@@ -152,6 +152,9 @@ TRACK_DEAD_X = 0.15        # |offset| from centre that needs no move (of width)
 TRACK_DEAD_Y = 0.25
 TRACK_MIN_MS, TRACK_MAX_MS = 200, 1500   # <~130 ms is dead time (README #20/#23)
 TRACK_LOST_S = 6.0         # s without a person end a session
+TRACK_CONF = float(os.environ.get("PTZ_TRACK_CONF", "0.40"))   # to MOVE the camera
+TRACK_MAX_AREA = 0.5       # a "person" covering half the frame is not one to follow
+TRACK_NO_EFFECT = 0.03     # target moved less than this after a move: no effect
 MANUAL_PAUSE = 45          # s: any button press from a person wins over tracking
 try:
     import person as person_det
@@ -208,6 +211,8 @@ class Ptz:
         self.track_moved = False   # tracking turned the camera since "front"
         self.track_last_person = 0.0
         self.track_target = None
+        self.track_last_move = None
+        self.track_blocked = set()
 
     # ------------------------------------------------------------- session
     def ensure(self):
@@ -534,6 +539,27 @@ class Ptz:
         return self._mirror(entries, speed)
 
     def _mirror(self, entries, speed=HOME_SPEED):
+        """Mirror `entries` newest first; on failure put back what is left.
+
+        The ledger used to be cleared BEFORE the replay, so an ONVIF timeout
+        halfway (seen: "home: replay gagal (URLError ... timed out)") threw
+        away the rest of the history and the next "Depan" could not get back.
+        Entries not yet mirrored are now returned to the ledger.
+        """
+        todo = [e for e in entries if e[1]]
+        done = 0
+        try:
+            done = self._mirror_run(todo, speed)
+        finally:
+            left = todo[:len(todo) - done]
+            if left:
+                self.ledger[:0] = left
+                self._ledger_save()
+                log(f"home: {len(left)} langkah belum diputar balik, disimpan lagi")
+        return done
+
+    def _mirror_run(self, entries, speed):
+        """Returns how many entries (from the end) were fully mirrored."""
         opposite = {"left": "right", "right": "left", "up": "down", "down": "up"}
         done = 0
         for axis, signed_ms in reversed(entries):
@@ -846,7 +872,8 @@ def _track_step(p, boxes=None):
     already found, instead of waiting for the reader's first frame.
     """
     if boxes:
-        persons = [{"box": b, "score": 1.0} for b in boxes]
+        # [box] (older motion.py) or [{"box", "score"}]
+        persons = [b if isinstance(b, dict) else {"box": b, "score": 0.0} for b in boxes]
     else:
         reader.start()
         frame = None
@@ -864,31 +891,60 @@ def _track_step(p, boxes=None):
         except Exception as e:
             log(f"ikuti: deteksi gagal ({str(e)[:80]})")
             return False
-    if not persons:
-        return False
-    # the largest box is the nearest person; on ties the most certain one
+    # Only confident, plausible people move the camera. Measured failure on
+    # 29 Nov 22:28: an IR-night false positive (score 0.195) whose box covered
+    # the WHOLE frame (y centre 0.87) made the tracker tilt "down" 30 times.
+    # Labels in the feed keep the low 0.18 threshold; turning the camera
+    # needs TRACK_CONF.
     def area(q):
         b = q["box"]
         return (b[2] - b[0]) * (b[3] - b[1])
+    persons = [q for q in persons if q.get("score", 0) >= TRACK_CONF
+               and area(q) <= TRACK_MAX_AREA and (q["box"][2] - q["box"][0]) <= 0.9]
+    if not persons:
+        return False
+    # the largest box is the nearest person; on ties the most certain one
     tgt = max(persons, key=lambda q: (round(area(q), 2), q["score"]))
     b = tgt["box"]
     cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
     p.track_last_person = time.time()
     p.track_target = {"box": b, "score": tgt["score"], "at": time.strftime("%H:%M:%S")}
+
+    # Did the previous move do anything? At a motor limit the command is
+    # accepted but nothing turns, so the person stays put in the picture:
+    # that direction is blocked for this session, and the move is taken OUT
+    # of the "Depan" ledger -- replaying 30 tilts that never happened is what
+    # pointed the camera at the ceiling on 22:31.
+    lm = p.track_last_move
+    p.track_last_move = None
+    if lm:
+        i = 0 if lm["dir"] in ("left", "right") else 1
+        delta = (cx, cy)[i] - lm["before"][i]
+        if abs(delta) < TRACK_NO_EFFECT:
+            p.track_blocked.add(lm["dir"])
+            if len(p.ledger) == lm["ledger_len"] and p.ledger:
+                p.ledger.pop()
+                p._ledger_save()
+            log(f"ikuti: {lm['dir']} tidak mengubah gambar (batas motor?), arah ini dihentikan")
+
     ex, ey = cx - 0.5, cy - 0.5
-    if abs(ex) > TRACK_DEAD_X:
+    direction = None
+    pan = "right" if ex > 0 else "left"
+    tilt = "down" if ey > 0 else "up"
+    if abs(ex) > TRACK_DEAD_X and pan not in p.track_blocked:
         ms = int(min(TRACK_MAX_MS, max(TRACK_MIN_MS, abs(ex) * TRACK_FULL_PAN_MS * TRACK_GAIN)))
-        direction = "right" if ex > 0 else "left"
-    elif abs(ey) > TRACK_DEAD_Y:
+        direction = pan
+    elif abs(ey) > TRACK_DEAD_Y and tilt not in p.track_blocked:
         ms = int(min(TRACK_MAX_MS, max(TRACK_MIN_MS, abs(ey) * TRACK_FULL_TILT_MS * TRACK_GAIN)))
-        direction = "down" if ey > 0 else "up"
-    else:
-        return True                                   # already centred
+        direction = tilt
+    if direction is None:
+        return True                     # centred, or every useful way is blocked
     r = p.move(direction, 5, ms, auto=True)
     if r.get("ok"):
         p.track_moved = True
-        log(f"ikuti: orang di x={cx:.2f} y={cy:.2f} -> {direction} {ms} ms")
-        time.sleep(ms / 1000.0 + TRACK_LAG)           # until the photo shows it
+        p.track_last_move = {"dir": direction, "before": (cx, cy), "ledger_len": len(p.ledger)}
+        log(f"ikuti: orang di x={cx:.2f} y={cy:.2f} (skor {tgt['score']:.2f}) -> {direction} {ms} ms")
+        time.sleep(ms / 1000.0 + TRACK_LAG)           # until the picture shows it
     return True
 
 
@@ -929,6 +985,8 @@ def track_loop(p):
         last_hint = hint
         p.tracking = True
         log("ikuti: sesi mulai (ada orang)")
+        p.track_blocked = set()
+        p.track_last_move = None
         # act on motion.py's boxes right away; the reader opens meanwhile
         boxes = None
         try:

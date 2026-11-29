@@ -54,7 +54,15 @@ main.main{flex:999 1 640px;min-width:0;margin:14px 0;padding:18px 22px 14px;bord
 #vwrap{overflow:hidden}
 /* Crop for a camera mounted too high: only the LIVE picture is scaled, the
  * recording keeps the full frame. Remembered per browser. */
-#vclip{width:100%;height:100%;overflow:hidden}
+#vclip{width:100%;height:100%;overflow:hidden;position:relative}
+/* The camera burns an "EZVIZ" logo into its picture and offers no ONVIF
+ * switch for it (GetOSDs lists only the date/time). Blur that corner in the
+ * panel; it sits inside #vclip so it follows the crop zoom. Measured position
+ * on both streams: x 1.6-15 %, y 4-9.6 % of the frame. */
+.logo-mask{display:none;position:absolute;left:0.8%;top:2.5%;width:15.5%;height:9.5%;border-radius:6px;
+  backdrop-filter:blur(9px);-webkit-backdrop-filter:blur(9px);background:rgba(0,0,0,.25);pointer-events:none}
+body.hide-logo .logo-mask{display:block}
+body.hide-logo .logo-mask[hidden]{display:none}
 #vclip video,#pv,#pv2{width:100%;height:100%;object-fit:contain;background:#000;display:block}
 .scrim{position:absolute;inset:0;pointer-events:none;
   background:linear-gradient(180deg,rgba(0,0,0,.35) 0%,rgba(0,0,0,0) 20%,rgba(0,0,0,0) 62%,rgba(0,0,0,.62) 100%)}
@@ -244,9 +252,10 @@ dialog.wide{width:min(900px,96vw)}
     </div>
 
     <div class="stage" id="stage">
-      <div id="vwrap"><div id="vclip"><video id="v" autoplay muted playsinline></video></div></div>
+      <div id="vwrap"><div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div></div></div>
       <video id="pv" playsinline hidden></video>
       <video id="pv2" playsinline hidden preload="auto"></video>
+      <div class="logo-mask" id="pmask" hidden></div>
       <div class="scrim"></div>
 
       <div class="ov tl-ov">
@@ -351,6 +360,7 @@ dialog.wide{width:min(900px,96vw)}
 
 <dialog id="sys">
   <h2>Sistem</h2>
+  <label class="st" style="cursor:pointer"><span>Sembunyikan logo EZVIZ di panel<br><span class="muted" style="font-weight:400">kamera tidak bisa mematikannya; rekaman MP4 tetap berlogo</span></span><input type="checkbox" id="logoChk" onchange="toggleLogo(this.checked)" style="width:20px;height:20px"></label>
   <div id="stats"><div class="empty">memuat…</div></div>
   <div class="meter"><div id="diskMeter" style="width:0"></div></div>
   <div class="muted" id="diskTxt" style="margin-top:6px"></div>
@@ -465,7 +475,7 @@ function renderSys(){
   $('#diskTxt').textContent = d.mounted === false ? 'HDD belum ter-mount'
     : `HDD ${d.free_gb ?? '-'} GB bebas dari ${d.total_gb ?? '-'} GB · rekaman disimpan 14 hari`;
 }
-function openSys(){ renderSys(); $('#sys').showModal(); status(); }
+function openSys(){ renderSys(); $('#logoChk').checked = hideLogo; $('#sys').showModal(); status(); }
 
 // ---------------------------------------------------------------------------
 // Motion zones: rectangles (fractions of the frame) the detector ignores.
@@ -872,6 +882,7 @@ function setMode(m){
   $('#pctl').hidden = !play;
   $('#ptz').hidden = play || !ptzShown;
   $('#followChip').hidden = play || !(track.enabled && track.active);
+  $('#pmask').hidden = !play;
   $('#ptzBtn').hidden = play;
   $('#cropBtn').hidden = play;
   $('#recBtn').hidden = play;
@@ -1211,7 +1222,7 @@ function startMse(){
   const MS = window.ManagedMediaSource || window.MediaSource;
   if(!MS) return false;
 
-  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video></div>';
+  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div></div>';
   applyCrop();
   const v = $('#v');
 
@@ -1519,7 +1530,7 @@ function closeMse(){
 function startHls(){
   closeMse();
   const holder = document.getElementById('vwrap');
-  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video></div>';
+  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div></div>';
   applyCrop();
   const vid = $('#v');
   const url = '/hls/stream.m3u8';
@@ -1579,7 +1590,9 @@ function setKind(k){ $('#kindChip').textContent = k; $('#qChip').hidden = k !== 
 // transcode, so HD costs bandwidth, not CPU on the box. Phones default to SD.
 let liveQ = 'hd';
 try{ liveQ = localStorage.getItem('cctv.q') || (matchMedia('(min-width: 901px)').matches ? 'hd' : 'sd'); }catch(e){}
-function liveSrc(){ return liveQ === 'hd' ? 'h6c_main' : 'h6c_mse'; }
+// h6c_hd / h6c_mse go through ffmpeg copy in go2rtc so the init segment carries
+// the real SPS (the camera's SDP has none; see go2rtc.yaml).
+function liveSrc(){ return liveQ === 'hd' ? 'h6c_hd' : 'h6c_mse'; }
 function toggleQuality(){
   liveQ = liveQ === 'hd' ? 'sd' : 'hd';
   try{ localStorage.setItem('cctv.q', liveQ); }catch(e){}
@@ -1641,6 +1654,15 @@ $('#ptz').hidden = !ptzShown;
 $('#ptzBtn').classList.toggle('on', ptzShown);
 applyCrop();
 $('#qChip').textContent = liveQ.toUpperCase();
+// blur the camera's EZVIZ logo (on unless switched off in Sistem)
+let hideLogo = true;
+try{ hideLogo = localStorage.getItem('cctv.logo') !== 'show'; }catch(e){}
+document.body.classList.toggle('hide-logo', hideLogo);
+function toggleLogo(on){
+  hideLogo = on;
+  try{ localStorage.setItem('cctv.logo', on ? 'hide' : 'show'); }catch(e){}
+  document.body.classList.toggle('hide-logo', on);
+}
 document.querySelectorAll('#ptz button[data-dir]').forEach(b => bindHold(b, b.dataset.dir));
 
 setInterval(()=>{

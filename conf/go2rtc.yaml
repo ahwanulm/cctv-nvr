@@ -23,15 +23,22 @@ streams:
   # Substream for live view + motion detection. Holds camera RTSP session #2.
   h6c_sub: rtsp://CAM_USER:CAM_PASS@CAM_IP:554/Streaming/Channels/102
 
-  # SD stream for browsers (the panel's "SD"; "HD" plays h6c_main directly).
-  # A plain relay: the camera sends H.264 itself (set over ONVIF, README
-  # "Codec kamera"), so no ffmpeg and no transcode. If the camera is ever put
-  # back on H.265, this must become
-  #   - ffmpeg:rtsp://127.0.0.1:8554/h6c_sub#video=h264
-  # Source is go2rtc's OWN rtsp server, NOT the camera: the camera accepts
+  # Browser streams: "SD" (h6c_mse) and "HD" (h6c_hd) in the panel.
+  #
+  # The camera sends H.264 itself (README "Codec kamera"), but its SDP has no
+  # sprop-parameter-sets, so a plain relay gave the browser go2rtc's fallback
+  # SPS: a 128x96 Baseline init segment. Chrome still decoded the in-band SPS
+  # but kept the init's 4:3 aspect -> 2304x1728, a squeezed picture with
+  # black bars. Going through ffmpeg with video=copy fixes the SDP (ffmpeg
+  # reads the SPS from the stream) at no decode cost: measured init 2304x1296
+  # and 768x432, codec avc1.4D0029. If the camera is ever put back on H.265,
+  # change copy to h264 (a transcode).
+  # Sources are go2rtc's OWN rtsp server, NOT the camera: the camera accepts
   # only 2 concurrent RTSP sessions and both are used by h6c_main and h6c_sub.
   h6c_mse:
-    - rtsp://127.0.0.1:8554/h6c_sub
+    - ffmpeg:rtsp://127.0.0.1:8554/h6c_sub#video=copy
+  h6c_hd:
+    - ffmpeg:rtsp://127.0.0.1:8554/h6c_main#video=copy
 
   # NEVER add a stream that dials the camera directly. A third session is
   # rejected, or worse, silently corrupts the other two (broken video and a
