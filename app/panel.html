@@ -43,18 +43,19 @@ main.main{flex:999 1 640px;min-width:0;margin:14px 0;padding:18px 22px 14px;bord
   font-size:13px;cursor:pointer;min-height:40px}
 .pill.on{background:var(--inv-bg);color:var(--inv-ink);font-weight:700}
 .pill.light{background:var(--card);font-weight:700;display:inline-flex;align-items:center;gap:8px}
+.pill.warn{background:var(--rec);color:#fff;font-weight:700}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--muted);display:inline-block;flex:none}
 .dot.red{background:var(--rec)} .dot.ok{background:var(--ok)}
 .ml{margin-left:auto}
 
 /* ---- stage --------------------------------------------------------------- */
 .stage{position:relative;aspect-ratio:16/9;border-radius:16px;overflow:hidden;background:#000;color:#fff}
-#vwrap,#pv{position:absolute;inset:0;width:100%;height:100%}
+#vwrap,#pv,#pv2{position:absolute;inset:0;width:100%;height:100%}
 #vwrap{overflow:hidden}
 /* Crop for a camera mounted too high: only the LIVE picture is scaled, the
  * recording keeps the full frame. Remembered per browser. */
 #vclip{width:100%;height:100%;overflow:hidden}
-#vclip video,#pv{width:100%;height:100%;object-fit:contain;background:#000;display:block}
+#vclip video,#pv,#pv2{width:100%;height:100%;object-fit:contain;background:#000;display:block}
 .scrim{position:absolute;inset:0;pointer-events:none;
   background:linear-gradient(180deg,rgba(0,0,0,.35) 0%,rgba(0,0,0,0) 20%,rgba(0,0,0,0) 62%,rgba(0,0,0,.62) 100%)}
 .ov{position:absolute;display:flex;gap:6px;align-items:center}
@@ -218,6 +219,7 @@ dialog h2{margin:0 0 12px;font-size:18px}
       <button type="button" class="pill on" id="tabAll" onclick="setFilter('all')">Semua</button>
       <button type="button" class="pill" id="tabMot" onclick="setFilter('motion')">Hanya gerakan</button>
       <span class="ml"></span>
+      <button type="button" class="pill warn" id="warnChip" hidden onclick="openSys()"></button>
       <span class="pill light" id="camChip"><span class="dot" id="camDot"></span><span id="camTxt">memuat…</span></span>
       <button type="button" class="pill light" id="liveBtn" onclick="goLive()" hidden><span class="dot red"></span>Kembali ke Live</button>
     </div>
@@ -225,10 +227,12 @@ dialog h2{margin:0 0 12px;font-size:18px}
     <div class="stage" id="stage">
       <div id="vwrap"><div id="vclip"><video id="v" autoplay muted playsinline></video></div></div>
       <video id="pv" playsinline hidden></video>
+      <video id="pv2" playsinline hidden preload="auto"></video>
       <div class="scrim"></div>
 
       <div class="ov tl-ov">
         <span class="chip live" id="modeChip">LIVE</span>
+        <button type="button" class="chip" id="qChip" onclick="toggleQuality()" title="HD = 2304×1296 (±1,5 Mbit/s), SD = 768×432 (hemat kuota)">HD</button>
         <button type="button" class="chip" id="kindChip" onclick="toggleKind()" title="ganti mode stream (HLS kalau video tidak muncul)">MSE</button>
       </div>
       <div class="ov tr-ov">
@@ -389,6 +393,19 @@ async function status(){
   }
   $('#camDot').className = 'dot ' + (s.camera ? 'ok' : 'red');
   $('#camTxt').textContent = s.camera ? 'Kamera online' : 'Kamera offline';
+  // Problems worth interrupting the viewer for, most serious first. A CCTV
+  // that silently stopped recording is the failure that matters most.
+  const d = s.disk || {}, w = [];
+  if(d.mounted === false) w.push('HDD tidak ter-mount — tidak merekam');
+  else if(!s.recorder) w.push('Perekam mati');
+  else if(s.last_write_age !== null && s.last_write_age > 300) w.push('Rekaman berhenti ' + Math.round(s.last_write_age / 60) + ' menit lalu');
+  if(!s.camera) w.push('Kamera offline');
+  if(d.mounted !== false && d.free_gb !== undefined && d.free_gb < 20) w.push('HDD hampir penuh (' + d.free_gb + ' GB)');
+  if(s.motion && !s.motion.active) w.push('Deteksi gerak mati');
+  const wc = $('#warnChip');
+  wc.hidden = !w.length;
+  wc.textContent = w.length ? '⚠ ' + w[0] + (w.length > 1 ? ' (+' + (w.length - 1) + ')' : '') : '';
+  wc.title = w.join('\n');
   const rb = $('#recBtn');
   rb.classList.toggle('recon', !!s.manual_record);
   rb.title = s.manual_record ? 'rekam manual AKTIF — klik untuk kembali ke jadwal' : 'rekam manual';
@@ -404,6 +421,7 @@ function renderSys(){
     ['Total gerakan', m.events ?? 0],
     ['Gerakan terakhir', m.last ?? '-'],
     ['File hari ini', s.files_today ?? '-'],
+    ['Tulisan rekaman terakhir', s.last_write_age == null ? '-' : s.last_write_age + ' detik lalu'],
   ];
   $('#stats').innerHTML = rows.map(r => `<div class="st"><span>${esc(r[0])}</span><span>${esc(r[1])}</span></div>`).join('');
   const used = d.total_gb ? Math.round((1 - d.free_gb / d.total_gb) * 100) : 0;
@@ -528,7 +546,7 @@ function renderTimeline(){
   renderHead();
 }
 function headSod(){
-  if(S.mode === 'play' && S.clips[S.cur]) return S.clips[S.cur].s + ($('#pv').currentTime || 0);
+  if(S.mode === 'play' && S.clips[S.cur]) return S.clips[S.cur].s + (PV().currentTime || 0);
   return isToday() ? nowSod() : null;
 }
 function renderHead(){
@@ -656,14 +674,79 @@ function playEvent(i){
 // ---------------------------------------------------------------------------
 // Playback in the main stage
 //
-// The first view of a clip needs a one-time HEVC->H.264 conversion (the camera
-// only records HEVC). Say so honestly instead of showing a broken video.
+// Since the camera records H.264 the recording itself plays in the browser:
+// /play/ answers 200 at once and the file is served with Range. Two <video>
+// elements take turns -- while one plays, the next clip of the day loads in
+// the other, and at the end they swap, so a day plays on without a gap like
+// an NVR. Older HEVC clips still need a one-time conversion, whose progress
+// /play/ reports.
 // ---------------------------------------------------------------------------
 let playTimer = null;
+let pvIdx = 0;
+function PV(){ return pvIdx ? $('#pv2') : $('#pv'); }
+function PVnext(){ return pvIdx ? $('#pv') : $('#pv2'); }
+const NEXT = {i: null, ready: false, timer: null};
+function resetVideo(v){ try{ v.pause(); v.removeAttribute('src'); v.load(); }catch(e){} }
+function clearNext(){
+  if(NEXT.timer){ clearTimeout(NEXT.timer); NEXT.timer = null; }
+  NEXT.i = null; NEXT.ready = false;
+  resetVideo(PVnext());
+}
+function playable(c){ return c && !c.active && !c.broken && (S.filter === 'all' || c.motion); }
+function nextIndex(from){ let i = from + 1; while(S.clips[i] && !playable(S.clips[i])) i++; return S.clips[i] ? i : null; }
+function preloadNext(){
+  clearNext();
+  const j = nextIndex(S.cur);
+  if(j === null) return;
+  NEXT.i = j;
+  const cur = S.cur, url = '/play/' + S.clips[j].file;
+  const tryIt = async ()=>{
+    if(S.mode !== 'play' || S.cur !== cur || NEXT.i !== j) return;
+    try{
+      const r = await fetch(url, {method:'HEAD'});
+      if(r.status === 503){ NEXT.timer = setTimeout(tryIt, 3000); return; }   // old HEVC clip converting
+      if(!r.ok || NEXT.i !== j) return;
+      const n = PVnext();
+      n.addEventListener('canplay', ()=>{ if(NEXT.i === j) NEXT.ready = true; }, {once:true});
+      n.preload = 'auto';
+      n.src = url;
+      n.load();
+    }catch(e){}
+  };
+  tryIt();
+}
+// Hand over to the preloaded clip. The new element starts playing BEFORE the
+// old one is hidden, so the last frame stays on screen until the first new
+// one is there: no black flash between clips.
+function swapToNext(){
+  const j = NEXT.i;
+  if(j === null || !NEXT.ready) return false;
+  const n = PVnext(), old = PV();
+  if(NEXT.timer){ clearTimeout(NEXT.timer); NEXT.timer = null; }
+  NEXT.i = null; NEXT.ready = false;
+  pvIdx = 1 - pvIdx;
+  n.playbackRate = RATES[rateI];
+  try{ n.currentTime = 0; }catch(e){}
+  n.play().catch(()=>{});
+  let shown = false;
+  const show = ()=>{
+    if(shown) return;
+    shown = true;
+    n.hidden = false; old.hidden = true; resetVideo(old);
+    preloadNext();
+  };
+  n.addEventListener('playing', show, {once:true});
+  setTimeout(show, 600);
+  S.cur = j;
+  S.hour = Math.floor(S.clips[j].s / 3600);
+  renderStrip(); renderClips();
+  return true;
+}
 function setMode(m){
   S.mode = m;
   const play = m === 'play';
-  $('#pv').hidden = !play;
+  PV().hidden = !play;
+  PVnext().hidden = true;
   $('#vwrap').style.visibility = play ? 'hidden' : '';
   $('#pctl').hidden = !play;
   $('#ptz').hidden = play || !ptzShown;
@@ -671,6 +754,7 @@ function setMode(m){
   $('#cropBtn').hidden = play;
   $('#recBtn').hidden = play;
   $('#kindChip').hidden = play;
+  $('#qChip').hidden = play || (livePlayer && livePlayer.kind === 'hls');
   $('#dlBtn').hidden = !play;
   $('#liveBtn').hidden = !play;
   const mc = $('#modeChip');
@@ -685,11 +769,12 @@ function playClip(i, offset){
   if(c.broken){ msg('segmen ini tidak lengkap dan tidak bisa diputar'); return; }
   if(playTimer){ clearTimeout(playTimer); playTimer = null; }
   if(S.mode !== 'play') closeMse();
+  clearNext();
   setMode('play');
   S.cur = i;
   S.hour = Math.floor(c.s / 3600);
   renderStrip(); renderClips(); renderHead();
-  const v = $('#pv'), m = $('#smsg');
+  const v = PV(), m = $('#smsg');
   v.pause(); v.removeAttribute('src'); v.load();
   // nothing is playing until the conversion is done: show "play", not "pause"
   ppIcon(false);
@@ -723,13 +808,16 @@ function playClip(i, offset){
         v.playbackRate = RATES[rateI];
         v.play().catch(()=>{});
       }, {once:true});
+      // once this one runs, start loading the next clip for a gapless hand-over
+      v.addEventListener('playing', ()=>{ if(S.cur === i && PV() === v) preloadNext(); }, {once:true});
     }catch(e){ m.textContent = 'gagal memuat video: jaringan'; }
   };
   attempt(1);
 }
 function goLive(){
   if(playTimer){ clearTimeout(playTimer); playTimer = null; }
-  const v = $('#pv'); v.pause(); v.removeAttribute('src'); v.load();
+  clearNext();
+  resetVideo(PV());
   $('#smsg').textContent = '';
   S.cur = -1;
   if(S.day !== ymd(boxNow())){ S.day = ymd(boxNow()); S.hour = null; S.center = null; renderDays(); loadDay(); }
@@ -738,16 +826,19 @@ function goLive(){
   renderClips(); renderHead();
   if(!livePlayer) startLive();
 }
-function playPause(){ const v = $('#pv'); if(v.paused) v.play().catch(()=>{}); else v.pause(); }
-function skip(d){ const v = $('#pv'); if(v.duration) v.currentTime = Math.max(0, Math.min(v.duration - 0.2, v.currentTime + d)); }
+function playPause(){ const v = PV(); if(v.paused) v.play().catch(()=>{}); else v.pause(); }
+function skip(d){ const v = PV(); if(v.duration) v.currentTime = Math.max(0, Math.min(v.duration - 0.2, v.currentTime + d)); }
 function stepClip(d){
   let i = S.cur + d;
-  while(S.clips[i] && (S.clips[i].active || S.clips[i].broken || (S.filter === 'motion' && !S.clips[i].motion))) i += d;
-  if(S.clips[i]) playClip(i, 0); else msg(d > 0 ? 'ini klip terakhir hari ini' : 'ini klip pertama hari ini');
+  while(S.clips[i] && !playable(S.clips[i])) i += d;
+  if(!S.clips[i]){ msg(d > 0 ? 'ini klip terakhir hari ini' : 'ini klip pertama hari ini'); return; }
+  // the next clip is usually already loaded in the other element
+  if(d > 0 && NEXT.i === i && swapToNext()) return;
+  playClip(i, 0);
 }
 const RATES = [1, 2, 4];
 let rateI = 0;
-function cycleRate(){ rateI = (rateI + 1) % RATES.length; $('#pv').playbackRate = RATES[rateI]; $('#rateBtn').textContent = RATES[rateI] + '×'; }
+function cycleRate(){ rateI = (rateI + 1) % RATES.length; PV().playbackRate = RATES[rateI]; $('#rateBtn').textContent = RATES[rateI] + '×'; }
 function fullscreen(){ const st = $('#stage'); (document.fullscreenElement ? document.exitFullscreen() : (st.requestFullscreen || st.webkitRequestFullscreen).call(st)); }
 function downloadClip(){ const c = S.clips[S.cur]; if(c) window.open('/rec/' + c.file, '_blank'); }
 function ppIcon(on){
@@ -756,25 +847,31 @@ function ppIcon(on){
     : '<path d="M7 5v14l12-7z" fill="currentColor"/>';
 }
 (function wirePlayer(){
-  const v = $('#pv'), sk = $('#seek');
+  const sk = $('#seek');
   const ico = ppIcon;
-  // 'playing', not 'play': 'play' fires as soon as play() is asked for, even
-  // when nothing can play yet, which showed "pause" over a black picture.
-  v.addEventListener('playing', ()=>ico(true));
-  v.addEventListener('pause', ()=>ico(false));
-  v.addEventListener('emptied', ()=>ico(false));
-  v.addEventListener('waiting', ()=>ico(!v.paused));
-  v.addEventListener('timeupdate', ()=>{
-    if(S.mode !== 'play') return;
-    if(v.duration){ sk.max = v.duration; if(!sk.matches(':active')) sk.value = v.currentTime; }
-    $('#ptime').textContent = mmss(v.currentTime) + ' / ' + mmss(v.duration);
-    const c = S.clips[S.cur];
-    if(c) $('#clock').textContent = hms(c.s + v.currentTime);
-    renderHead();
-  });
-  sk.addEventListener('input', ()=>{ if(v.duration) v.currentTime = Number(sk.value); });
-  // an NVR plays on: continue with the next clip of the day
-  v.addEventListener('ended', ()=> stepClip(1));
+  // Both elements get the listeners; only the one on screen (PV()) counts.
+  for(const v of [$('#pv'), $('#pv2')]){
+    const mine = ()=> v === PV();
+    // 'playing', not 'play': 'play' fires as soon as play() is asked for, even
+    // when nothing can play yet, which showed "pause" over a black picture.
+    v.addEventListener('playing', ()=>{ if(mine()) ico(true); });
+    v.addEventListener('pause', ()=>{ if(mine()) ico(false); });
+    v.addEventListener('emptied', ()=>{ if(mine()) ico(false); });
+    v.addEventListener('waiting', ()=>{ if(mine()) ico(!v.paused); });
+    v.addEventListener('timeupdate', ()=>{
+      if(S.mode !== 'play' || !mine()) return;
+      if(v.duration){ sk.max = v.duration; if(!sk.matches(':active')) sk.value = v.currentTime; }
+      $('#ptime').textContent = mmss(v.currentTime) + ' / ' + mmss(v.duration);
+      const c = S.clips[S.cur];
+      if(c) $('#clock').textContent = hms(c.s + v.currentTime);
+      renderHead();
+      // hand over a moment before the end, so there is no 'ended' pause
+      if(NEXT.ready && !v.paused && v.duration && v.duration - v.currentTime < 0.3 * (RATES[rateI] || 1)) swapToNext();
+    });
+    // an NVR plays on: continue with the next clip of the day
+    v.addEventListener('ended', ()=>{ if(mine() && !swapToNext()) stepClip(1); });
+  }
+  sk.addEventListener('input', ()=>{ const v = PV(); if(v.duration) v.currentTime = Number(sk.value); });
 })();
 
 // ---------------------------------------------------------------------------
@@ -797,16 +894,28 @@ async function ptzStop(){
 // absolute position, rejects AbsoluteMove and its own home/preset do not land.
 // The daemon therefore steers on the picture and may need several seconds, so
 // the button reports progress instead of hanging silently.
+// While it runs the arrows are locked (the daemon refuses them) and the same
+// button becomes "cancel".
+let homing = false;
+const HOME_ICON = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11 12 4l9 7"/><path d="M6 10v10h12V10"/></svg>';
+const STOP_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>';
 async function ptzHome(){
   const btn = $('#homeBtn');
-  btn.disabled = true;
+  if(homing){ msg('PTZ: membatalkan…'); await ptzStop(); return; }
+  homing = true;
+  btn.innerHTML = STOP_ICON;
+  btn.setAttribute('aria-label', 'Batalkan menuju depan');
+  btn.title = 'batalkan';
   setHome('menuju depan…');
-  msg('PTZ: menuju posisi depan…');
+  msg('PTZ: menuju posisi depan… (tekan ■ untuk batal)');
   try{
     const r = await api('/api/ptz/home', {method:'POST'});
     if(r.ok){
       msg('PTZ: sudah menghadap depan');
       setHome('di posisi depan ✓');
+    }else if(r.aborted){
+      msg('PTZ: menuju depan dibatalkan');
+      setHome('dibatalkan');
     }else if((r.error || '').indexOf('belum ada posisi') === 0){
       msg('Belum ada posisi depan — arahkan kamera lalu tekan Simpan');
       setHome('belum disimpan');
@@ -819,7 +928,10 @@ async function ptzHome(){
   }catch(e){
     msg('PTZ: gagal menuju depan (jaringan)');
   }finally{
-    btn.disabled = false;
+    homing = false;
+    btn.innerHTML = HOME_ICON;
+    btn.setAttribute('aria-label', 'Hadap depan');
+    btn.title = 'kembali menghadap depan';
   }
 }
 async function homeSave(){
@@ -897,7 +1009,7 @@ async function snap(){
   msg('mengambil snapshot…');
   if(S.mode === 'play'){
     // a still of the clip being played, made in the browser
-    const v = $('#pv'), c = document.createElement('canvas');
+    const v = PV(), c = document.createElement('canvas');
     c.width = v.videoWidth; c.height = v.videoHeight;
     if(!c.width){ msg('video belum siap'); return; }
     c.getContext('2d').drawImage(v, 0, 0);
@@ -955,18 +1067,18 @@ function startMse(){
   applyCrop();
   const v = $('#v');
 
-  // go2rtc encodes H.264 High profile level 4.1 = avc1.640029. Announcing a
-  // Baseline string here makes the decoder reject slices exactly when the
-  // bitrate rises (movement), which froze the picture.
-  const MIMES = [
-    'video/mp4; codecs="avc1.640029"',
-    'video/mp4; codecs="avc1.64002A"',
-    'video/mp4; codecs="avc1.640032"',
-    'video/mp4; codecs="avc1.64001F"',
-    'video/mp4; codecs="avc1.640028"',
-    'video/mp4; codecs="avc1.42E01E"',
-  ];
-  const mime = MIMES.find(m => MS.isTypeSupported(m)) || MIMES[0];
+  // The codec string must match the real stream, or the decoder rejects slices
+  // exactly when the bitrate rises (movement) and the picture freezes. It used
+  // to be hardcoded for go2rtc's own transcode (avc1.640029). Since the camera
+  // sends H.264 itself, the stream is whatever the camera encodes (measured:
+  // Main 5.0 on the main stream), so the SourceBuffer is created from the codec
+  // go2rtc reports in its first "mse" message instead. We only tell go2rtc
+  // which codecs this browser can take, as its own player does.
+  const CANDIDATES = ['avc1.640029', 'avc1.64002A', 'avc1.640033', 'avc1.4D4032',
+                      'avc1.4D401F', 'avc1.42E01E', 'hvc1.1.6.L153.B0'];
+  const offer = CANDIDATES.filter(c => MS.isTypeSupported('video/mp4; codecs="' + c + '"')).join(',')
+                || 'avc1.640029';
+  let mime = null;
 
   const ms = new MS();
   let sb = null;
@@ -1070,9 +1182,14 @@ function startMse(){
   }
 
   // ---- MediaSource ---------------------------------------------------------
-  ms.addEventListener('sourceopen', ()=>{
+  ms.addEventListener('sourceopen', ()=>{ connect(); });
+
+  // Fragments that arrive before the SourceBuffer exists wait in `queue`
+  // (pump() does nothing while sb is null), so none is ever dropped.
+  function makeBuffer(m){
     try{
-      sb = ms.addSourceBuffer(mime);
+      mime = m;
+      sb = ms.addSourceBuffer(m);
       sb.mode = 'segments';
       sb.addEventListener('updateend', ()=>{ pump(); });
       sb.addEventListener('error', ()=>{
@@ -1081,24 +1198,28 @@ function startMse(){
         closeMse();
         setTimeout(()=>{ if(!livePlayer && S.mode === 'live') startMse(); }, 800);
       });
-    }catch(e){ msg('codec tidak didukung browser'); return; }
-
-    connect();
-  });
+      pump();
+    }catch(e){ msg('codec tidak didukung browser: ' + m); }
+  }
 
   function connect(){
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    ws = new WebSocket(proto + '://' + location.host + '/go2rtc/api/ws?src=h6c_mse');
+    ws = new WebSocket(proto + '://' + location.host + '/go2rtc/api/ws?src=' + liveSrc());
     ws.binaryType = 'arraybuffer';
 
     ws.onopen = ()=>{
-      ws.send(JSON.stringify({type:'mse', value: mime}));
+      ws.send(JSON.stringify({type:'mse', value: offer}));
       msg('');
     };
 
     ws.onmessage = (ev)=>{
       if(typeof ev.data === 'string'){
-        // go2rtc's codec confirmation; nothing to do
+        // go2rtc answers {"type":"mse","value":"video/mp4; codecs=\"avc1...\""}
+        try{
+          const j = JSON.parse(ev.data);
+          if(j.type === 'mse' && j.value && !sb) makeBuffer(j.value);
+          else if(j.type === 'error') msg('stream: ' + j.value);
+        }catch(e){}
         return;
       }
       lastData = Date.now();
@@ -1305,7 +1426,19 @@ function startLive(){
   startHls();
   msg('live: HLS (mode kompatibel)');
 }
-function setKind(k){ $('#kindChip').textContent = k; }
+function setKind(k){ $('#kindChip').textContent = k; $('#qChip').hidden = k !== 'MSE' || S.mode === 'play'; }
+// Live quality. Both are the camera's own H.264 relayed by go2rtc with no
+// transcode, so HD costs bandwidth, not CPU on the box. Phones default to SD.
+let liveQ = 'hd';
+try{ liveQ = localStorage.getItem('cctv.q') || (matchMedia('(min-width: 901px)').matches ? 'hd' : 'sd'); }catch(e){}
+function liveSrc(){ return liveQ === 'hd' ? 'h6c_main' : 'h6c_mse'; }
+function toggleQuality(){
+  liveQ = liveQ === 'hd' ? 'sd' : 'hd';
+  try{ localStorage.setItem('cctv.q', liveQ); }catch(e){}
+  $('#qChip').textContent = liveQ.toUpperCase();
+  msg('live: ' + (liveQ === 'hd' ? 'HD 2304×1296' : 'SD 768×432'));
+  if(S.mode === 'live'){ closeMse(); startLive(); }
+}
 function toggleKind(){
   if(livePlayer && livePlayer.kind === 'hls'){ closeMse(); startLive(); }
   else { startHls(); msg('live: beralih ke HLS'); }
@@ -1359,6 +1492,7 @@ try{
 $('#ptz').hidden = !ptzShown;
 $('#ptzBtn').classList.toggle('on', ptzShown);
 applyCrop();
+$('#qChip').textContent = liveQ.toUpperCase();
 document.querySelectorAll('#ptz button[data-dir]').forEach(b => bindHold(b, b.dataset.dir));
 
 setInterval(()=>{

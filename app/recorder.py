@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """CCTV recorder for Ezviz CS-H6C via go2rtc -> $HDD_MOUNT/cctv
 
-Writes segmented MP4 (2 min) continuously, twice:
+Writes segmented MP4 (2 min) continuously:
 
 * ``rec/``     the main stream (2304x1296 HEVC), the evidence copy, downloads.
-* ``rec-sub/`` the substream (768x432 HEVC, ~90 kbit/s), used for playback.
+* ``rec-sub/`` optionally (REC_SUB=1) the substream, ~90 kbit/s.
 
 Why the second copy: browsers cannot decode HEVC, so every clip has to be
 transcoded on this S905X before it plays. From the main stream that runs at
@@ -35,7 +35,9 @@ STREAMS = [
     ("sub", os.environ.get("REC_SUB_RTSP", "rtsp://127.0.0.1:8554/h6c_sub"),
      os.path.join(_HDD, "cctv/rec-sub")),
 ]
-if os.environ.get("REC_SUB", "1") == "0":
+# Off by default since the camera records H.264 (playable as is); set
+# REC_SUB=1 to keep a small copy for slow links or HEVC cameras.
+if os.environ.get("REC_SUB", "0") != "1":
     STREAMS = STREAMS[:1]
 OUTROOT = STREAMS[0][2]
 SEG_SECONDS = 120

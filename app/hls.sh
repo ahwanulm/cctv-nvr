@@ -1,6 +1,11 @@
 #!/bin/sh
-# Persistent HLS muxer: HEVC (camera) -> H.264 baseline (browser-safe).
+# On-demand HLS muxer (fallback for browsers without MediaSource).
 # Writes a rolling playlist to $HLS_DIR.
+#
+# The camera sends H.264 itself since it was switched from H.265 over ONVIF,
+# so this only repackages (-c:v copy): no decode, no encode. It used to be a
+# libx264 transcode that cost ~50% of a core while running. Segments can only
+# be cut on keyframes; the substream has one every 4 s (GOP 40 at 10 fps).
 HLS_DIR="${HLS_DIR:-/run/cctv-hls}"
 SRC="${SRC:-rtsp://127.0.0.1:8554/h6c_sub}"
 
@@ -10,15 +15,10 @@ rm -f "$HLS_DIR"/seg*.ts "$HLS_DIR"/index.m3u8
 exec /usr/bin/ffmpeg -hide_banner -loglevel warning \
     -rtsp_transport tcp -fflags nobuffer -flags low_delay \
     -i "$SRC" \
-    -an \
-    -c:v libx264 -preset ultrafast -tune zerolatency \
-    -profile:v baseline -level 3.1 \
-    -vf "scale=854:-2,fps=10" \
-    -b:v 600k -maxrate 700k -bufsize 1200k \
-    -g 10 -keyint_min 10 -sc_threshold 0 \
+    -an -c:v copy \
     -f hls \
-    -hls_time 1 \
-    -hls_list_size 6 \
+    -hls_time 4 \
+    -hls_list_size 5 \
     -hls_flags delete_segments+omit_endlist+independent_segments+temp_file \
     -hls_delete_threshold 2 \
     -hls_segment_type mpegts \

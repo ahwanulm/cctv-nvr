@@ -97,6 +97,32 @@ HOME_SPEED = float(os.environ.get("PTZ_HOME_SPEED", "5"))
 HOME_SETTLE = float(os.environ.get("PTZ_HOME_SETTLE", "2.7"))
 HOME_MAX_ITER = int(os.environ.get("PTZ_HOME_MAX_ITER", "24"))
 
+# The motion detector reads this to ignore frames while the camera itself
+# turns (a pan moves the whole picture and used to be saved as "motion"). The
+# value is the time until which the picture is still moving: motor time plus
+# the ~2.4 s the ring image lags the motor (measured).
+BUSY_FILE = os.environ.get("PTZ_BUSY_FILE", os.path.join(os.path.dirname(SOCK), "busy_until"))
+IMAGE_LAG = 3.0
+
+try:
+    import numpy as np
+except ImportError:      # pragma: no cover
+    np = None
+
+
+def mark_busy(seconds=0.0):
+    try:
+        tmp = BUSY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(f"{time.time() + seconds + IMAGE_LAG:.2f}")
+        os.replace(tmp, BUSY_FILE)
+    except OSError:
+        pass
+
+
+class Aborted(Exception):
+    """home() was cancelled by a stop."""
+
 
 def log(msg):
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
@@ -111,10 +137,15 @@ class Ptz:
         self.started_at = 0.0
         self.direction = None
         # Every move since 'front' was saved, so home can mirror it exactly.
-        self.ledger = []
+        # Persisted next to the saved view, so a daemon restart no longer
+        # forgets how to get back (README: "kalau cctv-ptzd di-restart,
+        # catatan gerakan hilang").
+        self.ledger = self._ledger_load()
         self.held = None
         self.keepalive = None
         self.measuring = False     # pauses the hold keep-alive during home()
+        self.homing = False        # home() running: arrows are refused
+        self.abort = False         # a stop during home() cancels it
 
     # ------------------------------------------------------------- session
     def ensure(self):
@@ -184,6 +215,7 @@ class Ptz:
         def run():
             while not stop.wait(HOLD_KEEPALIVE_S):
                 if not self.measuring:
+                    mark_busy(HOLD_KEEPALIVE_S * 2)
                     try:
                         self.call(lambda c: c.move_dir(direction, speed))
                     except Exception:
@@ -198,8 +230,12 @@ class Ptz:
             self.keepalive = None
 
     def stop(self):
+        if self.homing:
+            # cancel "menuju depan"; home() notices between steps
+            self.abort = True
         self._cancel_timer()
         self._keepalive_stop()
+        mark_busy(0)
         # A hold's duration is only known now: log what it actually travelled.
         held = getattr(self, "held", None)
         if held:
@@ -278,6 +314,10 @@ class Ptz:
         """Fraction of pixels that differ by more than HOME_DELTA."""
         if not a or not b:
             return 1.0
+        if np is not None and len(a) == len(b):
+            d = np.abs(np.frombuffer(a, np.uint8).astype(np.int16)
+                       - np.frombuffer(b, np.uint8).astype(np.int16))
+            return float((d > HOME_DELTA).sum()) / float(len(a))
         n = 0
         for x, y in zip(a, b):
             if abs(x - y) > HOME_DELTA:
@@ -294,10 +334,16 @@ class Ptz:
         """
         if max_s is None:
             max_s = min_s + 6.0
-        time.sleep(min_s)
+        t_wait = time.time() + min_s
+        while time.time() < t_wait:
+            if self.abort:
+                raise Aborted()
+            time.sleep(0.1)
         prev = self._grab_gray()
         t0 = time.time()
         while time.time() - t0 < max_s:
+            if self.abort:
+                raise Aborted()
             time.sleep(0.35)
             cur = self._grab_gray()
             if prev is not None and cur is not None \
@@ -367,8 +413,33 @@ class Ptz:
         return {"ok": True, "saved": True, "saved_at": saved,
                 "ratio": round(r, 4), "at_home": r < HOME_TOL}
 
+    @staticmethod
+    def _ledger_load():
+        try:
+            with open(HOME_FILE, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            return [(str(a), int(ms)) for a, ms in d.get("ledger", [])]
+        except Exception:
+            return []
+
+    def _ledger_save(self):
+        """Write the ledger into HOME_FILE (atomically), keeping the image."""
+        try:
+            d = {}
+            if os.path.exists(HOME_FILE):
+                with open(HOME_FILE, "r", encoding="utf-8") as fh:
+                    d = json.load(fh)
+            d["ledger"] = self.ledger
+            tmp = HOME_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(d, fh)
+            os.replace(tmp, HOME_FILE)
+        except Exception as e:
+            log(f"ledger tidak tersimpan: {str(e)[:100]}")
+
     def _ledger_reset(self):
         self.ledger = []
+        self._ledger_save()
 
     def _ledger_add(self, direction, ms):
         """Record one move so it can be undone exactly later."""
@@ -377,6 +448,7 @@ class Ptz:
             return
         axis = "pan" if direction in ("left", "right") else "tilt"
         self.ledger.append((axis, sign * int(ms)))
+        self._ledger_save()
 
     def _replay_inverse(self, speed=HOME_SPEED):
         """Undo the recorded moves by mirroring them in reverse order.
@@ -396,6 +468,7 @@ class Ptz:
         """Mirror only the ledger entries added at or after `mark`."""
         entries = self.ledger[mark:]
         del self.ledger[mark:]
+        self._ledger_save()
         return self._mirror(entries, speed)
 
     def _mirror(self, entries, speed=HOME_SPEED):
@@ -411,7 +484,10 @@ class Ptz:
             ms = abs(signed_ms)
             # cap a single move; the daemon would clamp it anyway
             while ms > 0:
+                if self.abort:
+                    raise Aborted()
                 chunk = min(ms, MAX_MOVE_MS)
+                mark_busy(chunk / 1000.0)
                 try:
                     self.call(lambda c: c.move_dir(opposite[direction], speed))
                 except Exception as e:
@@ -428,6 +504,31 @@ class Ptz:
         return done
 
     def home(self, max_iter=HOME_MAX_ITER):
+        """Run _home_inner() with the arrows locked out and stop = cancel.
+
+        home() takes tens of seconds. Arrow presses used to be accepted in the
+        middle of it: they moved the camera under the measurement and were
+        logged into the very ledger being replayed, so the result was wrong
+        and the next "Depan" started from a corrupted history. A stop did halt
+        the motor, but the loop then simply carried on.
+        """
+        if self.homing:
+            return {"ok": False, "error": "sudah sedang menuju depan"}
+        self.homing, self.abort = True, False
+        try:
+            return self._home_inner(max_iter)
+        except Aborted:
+            try:
+                self.call(lambda c: c.stop())
+            except Exception:
+                pass
+            return {"ok": False, "aborted": True, "error": "dibatalkan"}
+        finally:
+            self.homing = self.abort = self.measuring = False
+            self.direction = None
+            mark_busy(0)
+
+    def _home_inner(self, max_iter=HOME_MAX_ITER):
         """Drive back to the saved 'front' view.
 
         This camera has no absolute position of any kind: net::ONVIF advertises
@@ -558,6 +659,9 @@ class Ptz:
         Logged to the ledger so a rejected probe can be undone by mirroring it,
         which is the only cancellation that measured clean.
         """
+        if self.abort:
+            raise Aborted()
+        mark_busy(ms / 1000.0)
         try:
             self.call(lambda c: c.move_dir(direction, HOME_SPEED))
         except Exception:
@@ -572,7 +676,11 @@ class Ptz:
         return True
 
     def move(self, direction, speed=5.0, ms=None, hold=False):
+        if self.homing:
+            return {"ok": False, "busy": True,
+                    "error": "kamera sedang menuju depan — tekan ■ untuk membatalkan"}
         speed = max(0.5, min(float(speed), SPEED_MAX))
+        mark_busy(HOLD_KEEPALIVE_S * 2 if hold else min(int(ms or 400), MAX_MOVE_MS) / 1000.0)
         t0 = time.time()
         try:
             self.call(lambda c: c.move_dir(direction, speed))

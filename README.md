@@ -32,12 +32,32 @@ open source, semua rekaman tetap di HDD lokal.
 
 | Fitur | Cara kerja |
 |---|---|
-| **Live view** | go2rtc **MSE over WebSocket**, transcode H.264 sekali di server. Latensi ~0.1 s, bukan 3–10 s seperti HLS. |
-| **Rekam ke HDD** | Segmentasi 2 menit, `-c:v copy` (nol transcode, HEVC asli). Retensi 14 hari, berhenti kalau sisa disk < 15 GB. |
-| **PTZ** | **ONVIF langsung di LAN** lewat daemon socket (`/api/ptz/{dir}`), ~60 ms per perintah. Tekan-tahan untuk bergerak. |
-| **Deteksi gerak** | Selisih piksel lokal (160×90 grey, 10 fps) dengan gerbang *fill* + konfirmasi jendela. Foto bukti dari ring muxer, bukan snapshot on-demand. |
+| **Live view** | go2rtc **MSE over WebSocket**, H.264 kamera di-relay tanpa transcode. **HD** 2304×1296 / **SD** 768×432. Latensi ~0.1 s. |
+| **Rekam ke HDD** | Segmentasi 2 menit, `-c:v copy` (nol transcode, H.264 asli kamera). Retensi 14 hari, hapus darurat kalau sisa disk < 15 GB. |
+| **Putar ulang** | Rekaman diputar **langsung** di browser (tanpa konversi, bisa di-seek), dan klip berikutnya dimuat di elemen video kedua sehingga satu hari berjalan **tanpa jeda** seperti NVR. Klip HEVC lama masih dikonversi sekali (cache 8 GB). |
+| **PTZ** | **ONVIF langsung di LAN** lewat daemon socket (`/api/ptz/{dir}`), ~60 ms per perintah. Tekan-tahan untuk bergerak. "Depan" bisa dibatalkan, catatan gerakannya tersimpan di disk. |
+| **Deteksi gerak** | Selisih piksel lokal (160×90 grey, 10 fps, numpy) dengan gerbang *fill* + konfirmasi jendela. Satu decoder untuk deteksi + foto bukti. Diabaikan selama kamera diputar. Notifikasi Telegram opsional. |
 | **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Panel di balik HTTP Basic auth. |
-| **Playback** | Transcode on-demand HEVC → H.264 dengan cache 8 GB, dari rekaman **substream** (768×432, ±16 detik per klip). Main stream tetap direkam utuh untuk unduhan. |
+| **Kesehatan** | Panel memperingatkan kalau rekaman berhenti ditulis > 5 menit, HDD tidak ter-mount / hampir penuh, kamera offline, atau deteksi mati. |
+
+## Codec kamera: H.264, bukan H.265
+
+Kamera ini default mengirim H.265 (HEVC). Browser tidak bisa memutarnya, jadi
+dulu setiap live view dan setiap putar ulang harus dikonversi di STB — live
+memakan ±1 core, dan satu klip 2 menit butuh ±2,5 menit untuk siap. ONVIF
+Media2 kamera ternyata menawarkan H.264 juga (Baseline/Main/High, bitrate
+256–1536 kbit/s sama dengan H.265), jadi kedua encoder dipindah ke H.264
+dengan bitrate, resolusi, fps dan GOP yang sama persis:
+
+    set -a; . /opt/cctv/camera.env; set +a
+    python3 tools/onvif_codec.py show
+    python3 tools/onvif_codec.py set H264     # backup ke /opt/cctv/backup/encoder-config.xml
+    python3 tools/onvif_codec.py restore      # kembali ke H.265
+
+Terukur setelahnya: load box 0,67 (sebelumnya 4,5–9), `/play/` menjawab dalam
+10 ms, live HD/SD tanpa ffmpeg sama sekali. Harganya: pada bitrate yang sama
+H.264 sedikit lebih kasar saat banyak gerakan. Kalau kamera dikembalikan ke
+H.265, `h6c_mse` di `go2rtc.yaml` harus kembali ke `ffmpeg:...#video=h264`.
 
 ## Kenapa arsitekturnya begini
 
@@ -441,6 +461,23 @@ Dikumpulkan di sini supaya tidak terulang.
     dibunuh. Nama segmen kedua stream bisa beda beberapa detik (keyframe
     masing-masing), jadi pasangannya dicari yang terdekat dalam ±10 detik.
     Klip lama tanpa pasangan substream tetap dari main stream (lambat).
+    **Sejak kamera diganti ke H.264 (lihat "Codec kamera") semua ini tidak
+    diperlukan untuk rekaman baru**; rekaman substream kini mati secara
+    default (`REC_SUB=1` untuk menyalakan).
+
+31. **Watchdog detektor gerak tidak pernah bisa terpicu.** `read()` memblokir
+    selama ffmpeg hidup tapi diam, dan pemeriksaan di dalam loop membandingkan
+    `last_frame` dengan waktu yang baru saja diset ke nilai itu. Sekarang
+    thread terpisah membunuh decoder setelah 10 detik tanpa frame, sehingga
+    `read()` mendapat EOF dan detektor menyambung ulang.
+
+32. **Setiap tekanan PTZ tersimpan sebagai "gerakan".** ptzd kini menulis
+    `/run/cctv-ptz/busy_until` (waktu motor + ±3 detik lag gambar) dan
+    detektor mengabaikan frame sampai saat itu.
+
+33. **Pengecekan Origin WebSocket harus memakai `$http_host`, bukan `$host`.**
+    `$host` tanpa port, jadi panel yang dibuka di port selain 80/443 ditolak
+    403 dan live view hitam tanpa pesan.
 
 ## Tombol "Depan" (reset PTZ)
 
@@ -460,8 +497,10 @@ posisi absolut sama sekali. `ptzd.py` menyimpan catatan setiap gerakan sejak
 **Simpan** ditekan, lalu membalik urutannya. Karena itu:
 
 * reset paling akurat kalau **Simpan** ditekan saat kamera memang sudah di depan
-* kalau layanan `cctv-ptzd` di-restart, catatan gerakan hilang dan tombol hanya
-  bisa mendekat, bukan tepat — tekan **Simpan** lagi setelah posisinya pas
+* catatan gerakan disimpan di `/opt/cctv/ptz_home.json`, jadi restart
+  `cctv-ptzd` tidak lagi menghapusnya
+* selama menuju depan, tombol panah ditolak dan tombol tengah berubah jadi
+  **■** untuk membatalkan
 * sisa selisih sekitar satu langkah motor (≈0,1–0,15) itu normal; itu batas
   mekanis, bukan kegagalan
 

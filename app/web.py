@@ -294,8 +294,48 @@ def reap_play_jobs():
                 _kill_job(cached, job)
 
 
+_codec_cache = {}
+
+
+def clip_codec(path):
+    """'h264' | 'hevc' | None, from the sample description in the moov.
+
+    The recorder writes moov at the END of each segment (measured layout: ftyp,
+    free, mdat, moov ~9 kB), so the last 64 kB always hold the stsd entry. A
+    closed segment never changes, hence the cache.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (path, st.st_size, int(st.st_mtime))
+    if key in _codec_cache:
+        return _codec_cache[key]
+    codec = None
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, st.st_size - 65536))
+            tail = fh.read()
+        if b"avc1" in tail or b"avc3" in tail:
+            codec = "h264"
+        elif b"hvc1" in tail or b"hev1" in tail:
+            codec = "hevc"
+    except OSError:
+        pass
+    if len(_codec_cache) > 20000:
+        _codec_cache.clear()
+    _codec_cache[key] = codec
+    return codec
+
+
 def playback_state(full):
     """("ready", path) | ("working", pct) | ("queued", 0) for one clip."""
+    # The camera records H.264 since 29 Nov (switched over ONVIF from H.265):
+    # every browser decodes that, so the recording itself is the playback file
+    # -- no conversion, instant, seekable, and the next clip can be preloaded
+    # for gapless play. Only older HEVC clips still go through the converter.
+    if clip_codec(full) == "h264":
+        return "ready", full
     src, is_sub = playback_source(full)
     cached = os.path.join(PLAY_CACHE, playback_key(src) + ".mp4")
     if os.path.isfile(cached) and os.path.getsize(cached) > 10000:
@@ -867,8 +907,20 @@ class Handler(BaseHTTPRequestHandler):
                 rec_active = out.stdout.strip() == "active"
             except Exception:
                 pass
-            files_today = len(_day_files(datetime.date.today().isoformat()))
+            today_files = _day_files(datetime.date.today().isoformat())
+            files_today = len(today_files)
+            # "recorder: active" only says the python process runs. What the
+            # viewer needs to know is whether segments are still being
+            # written: the age of the newest file says that.
+            newest = 0.0
+            for p in today_files or _day_files(
+                    (datetime.date.today() - datetime.timedelta(days=1)).isoformat()):
+                try:
+                    newest = max(newest, os.path.getmtime(p))
+                except OSError:
+                    pass
             return self._send(200, json.dumps({
+                "last_write_age": round(time.time() - newest) if newest else None,
                 # The box's own clock and date: the panel draws "now" and picks
                 # "today" from this, not from the viewer's device, which may be
                 # in another time zone or simply wrong.

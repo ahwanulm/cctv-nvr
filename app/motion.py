@@ -158,6 +158,65 @@ WARMUP_FRAMES = 6
 # calibrate against real events instead of guessing thresholds.
 DEBUG = os.environ.get("MOTION_DEBUG") == "1"
 
+# --- PTZ ----------------------------------------------------------------------
+# Panning changes the whole picture, so every press of an arrow used to be saved
+# as "motion" (README trap 14). ptzd writes the moment until which the picture
+# is still moving into this file -- motor time plus the ~2.4 s the image lags
+# behind the motor -- and the detector ignores frames until then.
+PTZ_BUSY = os.environ.get("PTZ_BUSY_FILE", "/run/cctv-ptz/busy_until")
+
+# --- notification (optional) -------------------------------------------------
+# Off unless both are set, e.g. in /opt/cctv/notify.env. Sends the evidence
+# photo to a Telegram chat, at most once per NOTIFY_GAP seconds.
+TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
+NOTIFY_GAP = float(os.environ.get("NOTIFY_GAP", "120"))
+NOTIFY_PAUSE_FILE = os.environ.get("NOTIFY_PAUSE_FILE", "/opt/cctv/notify-paused")
+
+try:
+    import numpy as np   # ~100x faster frame scoring; present on the box
+except ImportError:      # pragma: no cover - plain-python fallback
+    np = None
+
+
+def ptz_busy():
+    try:
+        with open(PTZ_BUSY, "r", encoding="utf-8") as fh:
+            return time.time() < float(fh.read().strip() or 0)
+    except (OSError, ValueError):
+        return False
+
+
+_last_notify = 0.0
+
+
+def notify(photo, caption):
+    """Send the evidence photo to Telegram. Never raises, never blocks detection."""
+    global _last_notify
+    if not (TG_TOKEN and TG_CHAT) or os.path.exists(NOTIFY_PAUSE_FILE):
+        return
+    now = time.time()
+    if now - _last_notify < NOTIFY_GAP:
+        return
+    _last_notify = now
+    try:
+        with open(photo, "rb") as fh:
+            img = fh.read()
+        boundary = "----cctv" + str(int(now * 1000))
+        parts = []
+        for k, v in (("chat_id", TG_CHAT), ("caption", caption)):
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
+                     f'filename="motion.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode() + img + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto", data=b"".join(parts),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            r.read()
+    except Exception as e:
+        log(f"notifikasi gagal: {type(e).__name__}")
+
 
 def log(msg):
     print(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
@@ -287,11 +346,19 @@ class Detector:
 
     # ---------------------------------------------------------------- ffmpeg
     def start(self):
-        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error",
+        # ONE decoder feeds both the detector frames and the evidence photo.
+        # They used to be two ffmpeg processes on the same relay, each decoding
+        # the substream on its own (~15 % of a core apiece, measured).
+        os.makedirs(OUTDIR, exist_ok=True)
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                "-rtsp_transport", "tcp", "-fflags", "nobuffer",
                "-flags", "low_delay", "-i", RTSP, "-an",
-               "-vf", f"scale={W}:{H},format=gray,fps={FPS}",
-               "-f", "rawvideo", "-"]
+               "-filter_complex",
+               f"[0:v]split=2[d][e];[d]scale={W}:{H},format=gray,fps={FPS}[g];"
+               f"[e]fps={EVIDENCE_FPS}[j]",
+               "-map", "[g]", "-f", "rawvideo", "pipe:1",
+               "-map", "[j]", "-q:v", str(EVIDENCE_QUALITY),
+               "-f", "image2", "-update", "1", EVIDENCE_JPEG]
         # stderr MUST NOT be a pipe nobody reads. This camera emits a steady
         # stream of "PPS id out of range" warnings; an unread pipe fills (64 kB)
         # and ffmpeg blocks writing to it, stops producing video, and the
@@ -302,7 +369,25 @@ class Detector:
         self.prev = None
         self.last_frame = time.time()
         self.warmup_left = WARMUP_FRAMES
-        log(f"decoder started (pid {self.proc.pid}) {W}x{H}@{FPS}fps")
+        log(f"decoder started (pid {self.proc.pid}) {W}x{H}@{FPS}fps + bukti {EVIDENCE_FPS} fps")
+        # Stall watchdog. read() blocks while ffmpeg is alive but silent (the
+        # camera relay can hang without closing), so the old in-loop check
+        # could never run -- and it compared last_frame with the time it had
+        # just been set to. A separate thread kills the decoder instead, which
+        # turns the blocked read() into EOF and a clean reconnect.
+        proc = self.proc
+
+        def watch():
+            while proc.poll() is None:
+                time.sleep(2)
+                if time.time() - self.last_frame > STALL_SECS:
+                    log(f"decoder diam {STALL_SECS}s, dihentikan untuk menyambung ulang")
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    return
+        threading.Thread(target=watch, daemon=True).start()
 
     def stop(self):
         if not self.proc:
@@ -315,39 +400,16 @@ class Detector:
         self.proc = None
 
     # ----------------------------------------------------------- evidence ring
+    # The evidence photo ("ring") is now the second output of the detector's
+    # own decoder (see start()), so it lives and dies with it. These remain so
+    # the shutdown path and the orphan sweep keep working.
     def ring_start(self):
-        """Keep the newest full-resolution JPEG on disk for instant evidence.
-
-        See the EVIDENCE_* comment block: without this every saved photo lagged
-        the movement by 2-5 s.
-        """
-        self.ring_stop()
         self._ring_kill_orphans()
-        os.makedirs(OUTDIR, exist_ok=True)
-        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-               "-rtsp_transport", "tcp", "-fflags", "nobuffer",
-               "-flags", "low_delay", "-i", RTSP, "-an",
-               "-vf", f"fps={EVIDENCE_FPS}", "-q:v", str(EVIDENCE_QUALITY),
-               "-f", "image2", "-update", "1", EVIDENCE_JPEG]
-        self.ring = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
-        log(f"evidence ring started (pid {self.ring.pid}) {EVIDENCE_FPS} fps")
 
     def ring_stop(self):
-        p = getattr(self, "ring", None)
-        if not p:
-            return
-        try:
-            p.kill()
-            p.wait(timeout=5)
-        except Exception:
-            pass
-        self.ring = None
+        pass
 
     def ring_ok(self):
-        p = getattr(self, "ring", None)
-        if not p or p.poll() is not None:
-            return False
         try:
             return time.time() - os.path.getmtime(EVIDENCE_JPEG) <= EVIDENCE_MAX_AGE
         except OSError:
@@ -405,6 +467,19 @@ class Detector:
         Returns (fraction, fill) where fill = changed / bounding_box_area.
         """
         W, H = self.W, self.H
+        if np is not None:
+            # Same arithmetic as the loop below, vectorised: the pure-Python loop
+            # cost ~19 % of a core at 10 fps (measured), this costs well under 1 %.
+            d = np.abs(np.frombuffer(a, np.uint8).astype(np.int16)
+                       - np.frombuffer(b, np.uint8).astype(np.int16)) > DELTA
+            n = int(d.sum())
+            if n == 0:
+                return 0.0, 0.0
+            m = d.reshape(H, W)
+            rows = np.flatnonzero(m.any(axis=1))
+            cols = np.flatnonzero(m.any(axis=0))
+            area = (cols[-1] - cols[0] + 1) * (rows[-1] - rows[0] + 1)
+            return n / self.frame_bytes, (n / area if area else 0.0)
         n = 0
         xmin, xmax = W, -1
         ymin, ymax = H, -1
@@ -545,6 +620,7 @@ class Detector:
                 f"piksel berubah {changed})")
             trim_events()
             self.last_good = path
+        notify(path, f"Gerakan terdeteksi {ev['time']}")
 
     # ------------------------------------------------------------------ run
     def run_once(self):
@@ -569,6 +645,18 @@ class Detector:
                     self.warmup_left -= 1
                     self.prev = buf
                     continue
+                if ptz_busy():
+                    # The camera itself is turning: the whole picture moves.
+                    # Forget the evidence gathered so far and do not let the
+                    # pan into the baseline either.
+                    self.hits.clear()
+                    self.strong_hits.clear()
+                    self.ptz_quiet = True
+                    self.prev = buf
+                    continue
+                if getattr(self, "ptz_quiet", False):
+                    self.ptz_quiet = False
+                    self.warmup_left = 2     # first frames after the stop
                 self.recent.append(r)
                 if DEBUG:
                     if r > dbg_max:

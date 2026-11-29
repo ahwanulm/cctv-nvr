@@ -84,6 +84,13 @@ CAM_USER=$CAM_USER
 CAM_PASS=$CAM_PASS
 ENV
 
+# Optional motion notifications (motion.py does nothing without both values).
+cat > "$DEST/notify.env" <<ENV
+TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+NOTIFY_GAP=${NOTIFY_GAP:-120}
+ENV
+
 # Non-secret settings every service needs. Without this, HDD_MOUNT from .env
 # never reached recorder/motion/web/ptzd and they all silently used /mnt/hdd.
 umask 022
