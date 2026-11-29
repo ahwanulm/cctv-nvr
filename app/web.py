@@ -738,7 +738,16 @@ def motion_events(limit=20, day=None):
 
 # The panel lives in its own file next to this one so it can be edited as HTML.
 # Re-read when its mtime changes, so a deploy needs no restart for UI tweaks.
-PANEL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel.html")
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+PANEL_FILE = os.path.join(APP_DIR, "panel.html")
+# installable panel (see app/manifest.webmanifest, app/sw.js)
+PWA_FILES = {
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+    "/sw.js": ("sw.js", "text/javascript; charset=utf-8"),
+    "/icon-192.png": ("icon-192.png", "image/png"),
+    "/icon-512.png": ("icon-512.png", "image/png"),
+    "/icon-maskable-512.png": ("icon-maskable-512.png", "image/png"),
+}
 _panel_cache = {"mtime": None, "html": ""}
 
 
@@ -961,6 +970,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         path = u.path
+
+        # PWA files are served WITHOUT the login: browsers fetch the manifest's
+        # icons (and check installability) without sending Basic credentials,
+        # so behind auth the panel could not be installed. They hold nothing
+        # private -- a name, colours, three icons and a service worker that
+        # caches nothing.
+        if path in PWA_FILES:
+            name, ctype = PWA_FILES[path]
+            try:
+                with open(os.path.join(APP_DIR, name), "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                return self._send(404, json.dumps({"error": "not found"}))
+            extra = {"Cache-Control": "no-cache"} if name == "sw.js" else {"Cache-Control": "max-age=86400"}
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            for k, v in extra.items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+            return
 
         if not self._gate():
             return

@@ -1,7 +1,17 @@
 <!doctype html>
 <html lang="id"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>BRAND</title>
+<!-- installable as an app (PWA): manifest + icons are served without login -->
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0E1013" media="(prefers-color-scheme: dark)">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="CCTV">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
@@ -24,7 +34,9 @@ html,body{margin:0;background:var(--bg);color:var(--ink)}
 body{font:14px/1.45 'Plus Jakarta Sans',system-ui,sans-serif}
 button{font:inherit;color:inherit}
 a{color:inherit}
-.app{display:flex;min-height:100vh}
+.app{display:flex;min-height:100vh;
+  /* installed app on a phone with a notch (viewport-fit=cover) */
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
 
 /* ---- rail ---------------------------------------------------------------- */
 .rail{flex:0 0 76px;display:flex;flex-direction:column;align-items:center;gap:10px;padding:22px 0}
@@ -365,6 +377,7 @@ dialog.wide{width:min(900px,96vw)}
 
 <dialog id="sys">
   <h2>Sistem</h2>
+  <button type="button" class="pill on" id="installBtn" hidden style="width:100%;margin-bottom:10px" onclick="installApp()">Pasang sebagai aplikasi di perangkat ini</button>
   <label class="st" style="cursor:pointer"><span>Tampilkan kotak orang di live<br><span class="muted" style="font-weight:400">deteksi berjalan hanya selama live ditonton</span></span><input type="checkbox" id="boxChk" onchange="toggleBoxes(this.checked)" style="width:20px;height:20px"></label>
   <label class="st" style="cursor:pointer"><span>Sembunyikan logo EZVIZ di panel<br><span class="muted" style="font-weight:400">kamera tidak bisa mematikannya; rekaman MP4 tetap berlogo</span></span><input type="checkbox" id="logoChk" onchange="toggleLogo(this.checked)" style="width:20px;height:20px"></label>
   <div id="stats"><div class="empty">memuat…</div></div>
@@ -1727,6 +1740,29 @@ setInterval(()=>{
   }
 }, 1000);
 setInterval(()=>{ if(S.mode === 'live') renderHead(); }, 15000);
+
+// ---- installable app (PWA) -------------------------------------------------
+// The service worker caches nothing (a CCTV view must never be stale); it
+// only makes the panel installable and shows "tidak terhubung" offline.
+// Chrome/Edge offer an install prompt, shown as a button in Sistem; on iPhone
+// it is Share -> Add to Home Screen.
+let installEvt = null;
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.register('/sw.js').catch(()=>{});
+}
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault();
+  installEvt = e;
+  $('#installBtn').hidden = false;
+});
+window.addEventListener('appinstalled', () => { installEvt = null; $('#installBtn').hidden = true; msg('aplikasi terpasang'); });
+async function installApp(){
+  if(!installEvt){ msg('di iPhone: Bagikan → Tambahkan ke Layar Utama'); return; }
+  installEvt.prompt();
+  try{ await installEvt.userChoice; }catch(e){}
+  installEvt = null;
+  $('#installBtn').hidden = true;
+}
 
 // "today" comes from the box clock, so learn it before loading the day
 (async ()=>{
