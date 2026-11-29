@@ -279,6 +279,36 @@ Dikumpulkan di sini supaya tidak terulang.
     kembali memberi dua event dengan foto hampir identik. Cek
     `grep "api/ptz" /var/log/nginx/*.log` sebelum menyalahkan detektor.
 
+## Tombol "Depan" (reset PTZ)
+
+Panel punya dua tombol di kartu PTZ:
+
+| tombol | arti |
+|---|---|
+| **⟲ Depan** | kembalikan kamera ke posisi yang disimpan |
+| **Simpan** | simpan posisi sekarang sebagai "depan" |
+
+Pakai: arahkan kamera sampai menghadap depan, tekan **Simpan**, lalu kapan pun
+tekan **⟲ Depan**. Status kecil di bawah tombol menampilkan selisih dari posisi
+depan (0 = sama).
+
+Kenapa bukan satu perintah kamera: lihat jebakan #17 — kamera ini tidak punya
+posisi absolut sama sekali. `ptzd.py` menyimpan catatan setiap gerakan sejak
+**Simpan** ditekan, lalu membalik urutannya. Karena itu:
+
+* reset paling akurat kalau **Simpan** ditekan saat kamera memang sudah di depan
+* kalau layanan `cctv-ptzd` di-restart, catatan gerakan hilang dan tombol hanya
+  bisa mendekat, bukan tepat — tekan **Simpan** lagi setelah posisinya pas
+* sisa selisih sekitar satu langkah motor (≈0,1–0,15) itu normal; itu batas
+  mekanis, bukan kegagalan
+
+Perintah CLI yang setara:
+
+    ptz.py home            # kembali ke depan
+    ptz.py home save       # simpan posisi sekarang
+    ptz.py home status     # berapa selisihnya
+    ptz.py home clear      # lupakan posisi depan
+
 ## Spesifikasi yang dipakai
 
 | | |
@@ -305,3 +335,50 @@ MIT.
     processes.** After any restart involving ffmpeg, check
     `ps -eo pid,args | grep ffmpeg` rather than trusting `systemctl is-active`:
     the unit can be `active` while an old worker is still doing the job.
+
+17. **This camera has no absolute position, and every "home" it advertises is a
+    no-op or a drift.** Measured, not assumed:
+
+    | attempt | result |
+    |---|---|
+    | `GetNodes` spaces | only `VelocityGenericSpace`, `VelocitySpaceFOV` |
+    | `AbsoluteMove` | HTTP 500 `env:Sender` "the xml format error"; with a position space, `ter:SpaceNotSupported` |
+    | `GetStatus` | `PanTilt=IDLE\|MOVING` only, **no** `<tt:Position>` |
+    | `HomeSupported` | `false` |
+    | `GotoHomePosition` | HTTP 200, `GetStatus` never `MOVING`, picture unchanged |
+    | `GotoPreset` | moves, but never lands: 0.41, 0.43, 0.49, 0.50, 0.38, 0.44 over six calls |
+    | `SetPreset` with a token | 500 "the requested preset token does not exist"; without a token it assigns one, but the preset often does not survive a session drop (`GetPresets` came back empty) |
+    | ISAPI (Hikvision, since Ezviz is their brand) | every `/ISAPI/...` path 404 |
+
+    So a "look forward" button cannot be one command. `ptzd.py` keeps a ledger
+    of every move since the view was saved and mirrors it in reverse; that lands
+    within about one minimum move (measured 0.09–0.27 on a 0–1 scale where
+    identical is 0.00 and a full pan is 0.84).
+
+18. **The frame-difference ratio is a cliff, not a ramp -- it saturates.**
+    Calibrated on this camera: identical 0.00, one 125 ms move 0.28, one 250 ms
+    move 0.57, anything past ~750 ms **0.80**. Beyond roughly fifteen degrees
+    every direction measures the same, so a greedy hill climb has no gradient
+    and simply stalls (observed: 0.7995 → 0.7986 having accepted no move at
+    all). The metric only works near home, which is exactly where the ledger
+    replay leaves you.
+
+19. **A rejected probe must be undone by mirroring, never by an opposite move.**
+    Each ONVIF move has ~130 ms of dead time before the motor starts, so
+    `+step, -2step, +step` does not return to where it started. A polish loop
+    that "put it back" by hand walked the view from 0.26 to 0.47 while accepting
+    zero improvements. Logging the probe in the ledger and mirroring it is the
+    only cancellation that measured clean.
+
+20. **Short equal-and-opposite moves do NOT cancel; long ones do.** Because the
+    dead time is a fixed ~130 ms per command, it is ~6% of a 2000 ms move (which
+    therefore cancels to 0.005) and well over 100% of a 125 ms move (which
+    drifts monotonically, 0.40 → 0.55 over five rounds). Consequence: the polish
+    step must start *large* (~700 ms) and halve, and the finest step is limited
+    by that dead time -- a residual of about one step is the floor, not a bug.
+
+21. **The ring image lags the motor by ~2.4 s.** After a 1500 ms pan the frame
+    kept changing until t = 4.2 s while `GetStatus` already said `IDLE`. Any
+    capture made sooner is mid-travel, which silently corrupted most
+    measurements in this investigation. `_settled_gray()` therefore waits for
+    two consecutive frames to agree instead of using a fixed timer.

@@ -311,6 +311,25 @@ PTZ_DIRS = ("up", "down", "left", "right")
 PTZ_SOCK = os.environ.get("PTZ_SOCK", "/run/cctv-ptz/ptzd.sock")
 
 
+def ptz_raw(req, timeout=6.0):
+    """Send one request to the PTZ daemon. None if it is unreachable."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(PTZ_SOCK)
+            s.sendall((json.dumps(req) + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+        return json.loads(buf.decode("utf-8", "replace") or "{}")
+    except Exception:
+        return {"ok": False,
+                "error": f"daemon PTZ tidak berjalan ({PTZ_SOCK})"}
+
+
 def ptz(dirname, action="start", speed=5, ms=900):
     """PTZ through the always-on ONVIF daemon.
 
@@ -324,33 +343,21 @@ def ptz(dirname, action="start", speed=5, ms=900):
     * ONVIF over the LAN does move it, in one round trip. ``action="hold"``
       starts the motor and leaves it running until a stop arrives, so the panel
       can move while the button is held instead of only on release.
-    """
-    def ask(req, timeout=6.0):
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(timeout)
-                s.connect(PTZ_SOCK)
-                s.sendall((json.dumps(req) + "\n").encode())
-                buf = b""
-                while not buf.endswith(b"\n"):
-                    chunk = s.recv(4096)
-                    if not chunk:
-                        break
-                    buf += chunk
-            return json.loads(buf.decode("utf-8", "replace") or "{}")
-        except Exception:
-            return None
 
+    ``home`` (and its legacy name ``center``) is not a single command: the
+    camera has no absolute position, so the daemon steers on the picture.
+    """
     if dirname == "stop":
         req = {"cmd": "stop"}
-    elif dirname == "center":
-        req = {"cmd": "center"}
+    elif dirname in ("center", "home"):
+        req = {"cmd": "home"}
     elif action == "hold":
         req = {"cmd": "move", "dir": dirname, "speed": speed, "hold": True}
     else:
         req = {"cmd": "move", "dir": dirname, "speed": speed, "ms": ms}
 
-    res = ask(req)
+    timeout = 300.0 if req["cmd"] == "home" else 6.0
+    res = ptz_raw(req, timeout=timeout)
     if res is not None:
         return res
     return {"ok": False,
@@ -461,6 +468,13 @@ li a:hover{text-decoration:underline}
       <div class="row" style="margin-top:10px">
         <button onclick="ptzStop()" style="flex:1">Berhenti</button>
       </div>
+      <div class="row" style="margin-top:8px">
+        <button id="homeBtn" onclick="ptzHome()" style="flex:2"
+                title="kembali menghadap depan">⟲ Depan</button>
+        <button onclick="homeSave()" style="flex:1"
+                title="simpan posisi sekarang sebagai 'depan'">Simpan</button>
+      </div>
+      <div id="homeState" class="small" style="margin-top:6px"></div>
       <div class="small" style="margin-top:8px">Tahan tombol arah untuk gerak lebih jauh.</div>
     </div>
     <div class="card" style="margin-top:16px">
@@ -566,6 +580,65 @@ async function ptz(d, ms){
 async function ptzStop(){
   const r = await api('/api/ptz/stop', {method:'POST'});
   msg(r.ok ? 'PTZ berhenti' : 'gagal berhenti');
+}
+// "Look forward" cannot be one camera command on this model: it reports no
+// absolute position, rejects AbsoluteMove and its own home/preset do not land.
+// The daemon therefore steers on the picture and may need several seconds, so
+// the button reports progress instead of hanging silently.
+async function ptzHome(){
+  const btn = document.getElementById('homeBtn');
+  const state = document.getElementById('homeState');
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '⏳ menuju depan…';
+  if(state) state.textContent = 'menggerakkan kamera, mengukur, mengulang…';
+  msg('PTZ: menuju posisi depan…');
+  try{
+    const r = await api('/api/ptz/home', {method:'POST'});
+    if(r.ok){
+      msg('PTZ: sudah menghadap depan');
+      if(state) state.textContent = 'di posisi depan ✓';
+    }else if((r.error || '').indexOf('belum ada posisi') === 0){
+      msg('Belum ada posisi depan — arahkan kamera lalu tekan Simpan');
+      if(state) state.textContent = 'belum disimpan';
+    }else{
+      const pct = (typeof r.reached === 'number')
+        ? Math.round((1 - r.reached) * 100) : null;
+      msg('PTZ: mendekati depan' + (pct !== null ? ' ('+pct+'%)' : '')
+          + (r.iterations ? ' setelah '+r.iterations+' langkah' : ''));
+      if(state) state.textContent = 'selisih ' + r.reached +
+        ' (toleransi ' + r.tolerance + ')';
+    }
+  }catch(e){
+    msg('PTZ: gagal menuju depan (jaringan)');
+  }finally{
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+async function homeSave(){
+  const state = document.getElementById('homeState');
+  msg('Menyimpan posisi depan…');
+  try{
+    const r = await api('/api/ptz/home/save', {method:'POST'});
+    if(r.ok){
+      msg('Posisi depan disimpan ' + (r.saved_at || ''));
+      if(state) state.textContent = 'tersimpan ' + (r.saved_at || '');
+    }else{
+      msg('Gagal menyimpan: ' + (r.error || 'tidak diketahui'));
+    }
+  }catch(e){ msg('Gagal menyimpan (jaringan)'); }
+}
+async function homeRefresh(){
+  const state = document.getElementById('homeState');
+  if(!state) return;
+  try{
+    const r = await api('/api/ptz/home/status');
+    if(!r || !r.ok) return;
+    if(!r.saved){ state.textContent = 'posisi depan belum disimpan'; return; }
+    state.textContent = 'selisih dari depan ' + r.ratio +
+        (r.at_home ? ' ✓' : '');
+  }catch(e){}
 }
 // Press and hold to pan: the camera starts moving the moment the button goes
 // down and stops when it comes up. The old version sent one command on release,
@@ -981,6 +1054,8 @@ function switchToHls(){
 status(); loadRec(); events();
 startLive();
 setInterval(status, 15000); setInterval(loadRec, 30000); setInterval(events, 20000);
+setInterval(homeRefresh, 30000);
+homeRefresh();
 document.querySelectorAll('.ptz button[title="atas"], .ptz button[title="bawah"], .ptz button[title="kiri"], .ptz button[title="kanan"]').forEach(b=>{
   const map = {atas:'up', bawah:'down', kiri:'left', kanan:'right'};
   b.removeAttribute('onclick');
@@ -1136,6 +1211,10 @@ class Handler(BaseHTTPRequestHandler):
                 "motion": motion_info(),
             }))
 
+        if path == "/api/ptz/home/status":
+            return self._send(200, json.dumps(
+                ptz_raw({"cmd": "home/status"}, timeout=30.0)))
+
         if path == "/api/recordings":
             limit = int(urllib.parse.parse_qs(u.query).get("limit", ["200"])[0])
             return self._send(200, json.dumps({"items": rec_list(limit)}))
@@ -1231,15 +1310,33 @@ class Handler(BaseHTTPRequestHandler):
             speed = max(0.5, min(float(speed), 7))   # 0..7 scale -> ONVIF 0..1
             hold = qs.get("hold", ["0"])[0] in ("1", "true", "yes")
 
+            # Drive back to the saved "front" view. This camera cannot report
+            # or accept an absolute position, so the daemon closes the loop on
+            # the picture; it takes several seconds, hence the long timeout.
+            if d == "home":
+                return self._send(200, json.dumps(ptz_raw({"cmd": "home"},
+                                                          timeout=300.0)))
+            if d == "home/save":
+                return self._send(200, json.dumps(
+                    ptz_raw({"cmd": "home/save"}, timeout=30.0)))
+            if d == "home/status":
+                return self._send(200, json.dumps(
+                    ptz_raw({"cmd": "home/status"}, timeout=30.0)))
+            if d == "home/clear":
+                return self._send(200, json.dumps(
+                    ptz_raw({"cmd": "home/clear"}, timeout=15.0)))
+
             if d == "stop":
                 return self._send(200, json.dumps(ptz("stop")))
             if d == "center":
-                # No presets on this camera, but GotoHomePosition is accepted.
+                # Legacy alias. GotoHomePosition is a no-op on this camera,
+                # so this now runs the picture-feedback version.
                 return self._send(200, json.dumps(ptz("center")))
             if d not in PTZ_DIRS:
                 return self._send(400, json.dumps({
                     "ok": False, "error": f"arah tidak didukung: {d}",
-                    "valid": list(PTZ_DIRS) + ["stop", "center"]}))
+                    "valid": list(PTZ_DIRS) + ["stop", "center", "home",
+                                               "home/save", "home/status"]}))
             return self._send(200, json.dumps(
                 ptz(d, action="hold" if hold else "start", speed=speed, ms=ms)))
 

@@ -223,11 +223,75 @@ class Onvif:
         self.soap(self.ptz_url, body)
 
     def goto_home(self):
+        """GotoHomePosition. The camera ACCEPTS this and does not move.
+
+        HomeSupported=false in GetNodes. Measured: GetStatus never reports MOVING
+        and the picture never changes, so this is a no-op that answers 200 --
+        the same trap as the cloud API. Kept only so callers can detect it.
+        """
         self.ensure()
         body = (f'<tptz:GotoHomePosition>'
                 f'<tptz:ProfileToken>{self.profile}</tptz:ProfileToken>'
                 f'</tptz:GotoHomePosition>')
         self.soap(self.ptz_url, body)
+
+    # -------------------------------------------------------------- presets
+    def get_presets(self):
+        """[(token, name)] - measured on this camera: a real, useful list."""
+        self.ensure()
+        xml = self.soap(self.ptz_url,
+                        f'<tptz:GetPresets>'
+                        f'<tptz:ProfileToken>{self.profile}</tptz:ProfileToken>'
+                        f'</tptz:GetPresets>')
+        out = []
+        for m in re.finditer(r"<tt:PTZPreset>(.*?)</tt:PTZPreset>", xml, re.S):
+            blk = m.group(1)
+            tok = re.search(r'token="([^"]+)"', blk)
+            nam = re.search(r"<tt:Name>([^<]*)</tt:Name>", blk)
+            out.append((tok.group(1) if tok else "?",
+                        nam.group(1) if nam else ""))
+        return out
+
+    def set_preset(self, name, token=None):
+        """Save the current position. Omit the token and the camera assigns one.
+
+        Do NOT reuse an existing token: the camera answers 500 "the parameter
+        value is illegal" instead of overwriting.
+        """
+        self.ensure()
+        body = (f'<tptz:SetPreset>'
+                f'<tptz:ProfileToken>{self.profile}</tptz:ProfileToken>'
+                f'<tptz:PresetName>{name}</tptz:PresetName>')
+        if token:
+            body += f'<tptz:PresetToken>{token}</tptz:PresetToken>'
+        body += "</tptz:SetPreset>"
+        xml = self.soap(self.ptz_url, body)
+        m = re.search(r"<tptz:PresetToken>([^<]+)</tptz:PresetToken>", xml)
+        return m.group(1) if m else None
+
+    def remove_preset(self, token):
+        self.ensure()
+        self.soap(self.ptz_url,
+                  f'<tptz:RemovePreset>'
+                  f'<tptz:ProfileToken>{self.profile}</tptz:ProfileToken>'
+                  f'<tptz:PresetToken>{token}</tptz:PresetToken>'
+                  f'</tptz:RemovePreset>')
+
+    def goto_preset(self, token):
+        """Move toward a saved preset.
+
+        It DOES move the motor, but it stops short and oscillates instead of
+        landing: measured after a 2.8 s pan away, the frame difference against
+        home was 0.41, 0.43, 0.49, 0.50, 0.38, 0.44 over six consecutive calls.
+        So this is a coarse "get roughly back" step, not an absolute position --
+        ptzd.py refines it against the live picture.
+        """
+        self.ensure()
+        self.soap(self.ptz_url,
+                  f'<tptz:GotoPreset>'
+                  f'<tptz:ProfileToken>{self.profile}</tptz:ProfileToken>'
+                  f'<tptz:PresetToken>{token}</tptz:PresetToken>'
+                  f'</tptz:GotoPreset>')
 
     def status(self):
         self.ensure()

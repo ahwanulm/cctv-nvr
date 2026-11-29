@@ -7,7 +7,9 @@ ONVIF session warm, so a move is one LAN round trip instead of a cloud login.
 Usage:
   ptz.py <direction> [speed] [duration_ms]
   ptz.py <direction> --hold      (start moving, stays until stop)
-  ptz.py stop | center | status | ping
+  ptz.py stop | status | ping
+  ptz.py home                    (drive back to the saved front view)
+  ptz.py home save | status | clear
 """
 import json
 import os
@@ -15,6 +17,9 @@ import socket
 import sys
 
 SOCK = os.environ.get("PTZ_SOCK", "/run/cctv-ptz/ptzd.sock")
+
+# home can take a while: it moves, waits for the motor, measures, repeats
+SLOW = ("home",)
 
 
 def ask(req, timeout=6.0):
@@ -39,12 +44,25 @@ def main():
     args = sys.argv[1:]
     if not args:
         print(json.dumps({"ok": False,
-                          "error": "usage: ptz.py <dir|stop|center|status> [speed] [ms]"}))
+                          "error": "usage: ptz.py <dir|stop|home|status> [speed] [ms]"}))
         return 1
 
     key = args[0].lower()
+
+    # home family: home / home save / home status / home clear
+    if key == "home":
+        sub = (args[1].lower() if len(args) > 1 else "")
+        cmd = "home" if not sub else f"home/{sub}"
+        res = ask({"cmd": cmd}, timeout=90.0)
+        if res is None:
+            print(json.dumps({"ok": False,
+                              "error": f"daemon PTZ tidak berjalan ({SOCK})"}))
+            return 1
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+
     if key in ("stop", "center", "status", "ping"):
-        res = ask({"cmd": key})
+        res = ask({"cmd": key}, timeout=60.0 if key == "center" else 6.0)
         if res is None:
             print(json.dumps({"ok": False,
                               "error": f"daemon PTZ tidak berjalan ({SOCK})"}))

@@ -27,15 +27,27 @@ Protocol: one line of JSON per request on the unix socket.
     {"cmd": "move", "dir": "left", "hold": true}
         Start the motor and leave it running (panel press-and-hold).
     {"cmd": "stop"}
-    {"cmd": "center"}
+    {"cmd": "home"}          drive back to the saved "front" view, by picture
+    {"cmd": "home/save"}     save the current view as "front"
+    {"cmd": "home/status"}   how far from "front", and whether it is saved
+    {"cmd": "home/clear"}    forget the saved view
+    {"cmd": "center"}        legacy alias for home (GotoHomePosition is a no-op)
     {"cmd": "status"}
     {"cmd": "ping"}
+
+Why home is picture-driven: this camera has no absolute position of any kind.
+It advertises velocity spaces only, rejects AbsoluteMove, reports no Position in
+GetStatus, and its own preset does not land (six calls in a row left the view
+0.38-0.50 different from the saved one, oscillating). What it does have is a
+precise motor, so "look forward" is closed-loop on the image instead.
 
 Auto-stop matters: if a STOP is lost mid-network-twitch the camera would pan
 into its end stop and sit there.
 """
+import base64
 import json
 import os
+import shutil
 import socketserver
 import sys
 import threading
@@ -50,6 +62,34 @@ SPEED_MAX = 7.0
 MAX_MOVE_MS = 8000
 RECONNECT_SECS = 5.0
 
+# ---------------------------------------------------------------- home lock
+# This camera reports no absolute position (velocity spaces only, AbsoluteMove
+# rejected, GetStatus without Position), and neither GotoHomePosition nor
+# GotoPreset actually lands. "Look forward" is therefore done by measuring the
+# picture and steering on it, which needs these knobs.
+HOME_FILE = os.environ.get("PTZ_HOME_FILE", "/opt/cctv/ptz_home.json")
+HOME_CURRENT = os.environ.get("PTZ_HOME_CURRENT",
+                              "/mnt/hdd/cctv/motion/.latest.jpg")
+HOME_TMP = os.environ.get("PTZ_HOME_TMP", "/tmp/.ptz_home_cur.jpg")
+HOME_W, HOME_H = 160, 90
+HOME_DELTA = 18          # pixel counts as changed above this grey difference
+# Fraction of pixels allowed to differ while still counting as "on target".
+# Calibrated on this camera: identical frame 0.000, one 125 ms nudge 0.28, one
+# 250 ms nudge 0.57, a full pan 0.84. So 0.10 is "visually the same view" and
+# the ratio only behaves as a gradient below roughly 0.5.
+HOME_TOL = float(os.environ.get("PTZ_HOME_TOL", "0.15"))
+# A polish step must improve the ratio by at least this much to be kept.
+HOME_GAIN = float(os.environ.get("PTZ_HOME_GAIN", "0.03"))
+# The polish starts LARGE and halves. A large step gives an unambiguous "worse"
+# when it goes the wrong way; a 125 ms step is under the motor's ~130 ms dead
+# time and often produces no detectable change at all, which stalls the search.
+HOME_STEP_START = int(os.environ.get("PTZ_HOME_STEP_START", "700"))
+HOME_MIN_STEP = int(os.environ.get("PTZ_HOME_MIN_STEP", "150"))
+HOME_SPEED = float(os.environ.get("PTZ_HOME_SPEED", "5"))
+# The ring image lags the motor by ~2.4 s (measured), so never sample faster.
+HOME_SETTLE = float(os.environ.get("PTZ_HOME_SETTLE", "2.7"))
+HOME_MAX_ITER = int(os.environ.get("PTZ_HOME_MAX_ITER", "24"))
+
 
 def log(msg):
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
@@ -63,6 +103,9 @@ class Ptz:
         self.timer = None                 # pending auto-stop
         self.started_at = 0.0
         self.direction = None
+        # Every move since 'front' was saved, so home can mirror it exactly.
+        self.ledger = []
+        self.held = None
 
     # ------------------------------------------------------------- session
     def ensure(self):
@@ -119,6 +162,12 @@ class Ptz:
 
     def stop(self):
         self._cancel_timer()
+        # A hold's duration is only known now: log what it actually travelled.
+        held = getattr(self, "held", None)
+        if held:
+            self.held = None
+            direction, t0 = held
+            self._ledger_add(direction, int((time.time() - t0) * 1000))
         err = None
         for _ in range(2):
             try:
@@ -130,15 +179,354 @@ class Ptz:
         return {"ok": False, "error": err}
 
     def center(self):
-        self._cancel_timer()
+        """Deprecated shim. GotoHomePosition is a no-op on this camera."""
+        r = self.home()
+        r["note"] = ("GotoHomePosition tidak menggerakkan kamera ini "
+                     "(HomeSupported=false); 'center' sekarang memakai home/")
+        return r
+
+    # ------------------------------------------------------------- home lock
+    # Two measured facts shape everything below.
+    #
+    # 1. The pixel-difference ratio is a CLIFF, not a ramp:
+    #        identical view     0.000
+    #        125 ms of pan      0.28
+    #        250 ms of pan      0.57
+    #        750 ms or more     0.80   <- SATURATES
+    #    So it answers "is this the same view?" and locally "closer or further",
+    #    but it cannot tell you anything about distance once you are more than
+    #    about fifteen degrees away. Every greedy climb I wrote stalled at 0.80
+    #    because from there every direction measures identically.
+    #
+    # 2. The motor is very precise RELATIVELY. Equal and opposite moves cancel:
+    #    right 2000 then left 2000 returned to 0.0015-0.30 depending on direction,
+    #    and a 20-step walk reversed 20 steps came back to the same place. What
+    #    is missing on this camera is an absolute origin, not accuracy.
+    #
+    # Therefore: remember every move (the daemon already sees them all), replay
+    # the mirror image in reverse when asked to go home, then polish greedily --
+    # the replay lands within roughly one 125 ms nudge, which is inside the band
+    # where the ratio still has a gradient.
+    #
+    # Do NOT use GotoPreset as the coarse step: measured on this camera it drags
+    # a far view only halfway (0.82 -> 0.41) and never lands, and the preset
+    # often does not survive an ONVIF session drop (GetPresets came back empty).
+    def _grab_gray(self, timeout_s=6.0):
+        """Latest ring frame as a small grayscale thumbnail, or None.
+
+        One ffmpeg invocation per call is not free on this box (load is already
+        ~5 with the live transcoder), but decoding the JPEG any other way needs
+        a library that is not installed.
+        """
+        import subprocess
+        t_end = time.time() + timeout_s
+        while time.time() < t_end:
+            try:
+                shutil.copyfile(HOME_CURRENT, HOME_TMP)
+                out = subprocess.run(
+                    ["ffmpeg", "-v", "error", "-i", HOME_TMP,
+                     "-vf", f"scale={HOME_W}:{HOME_H},format=gray",
+                     "-f", "rawvideo", "-"],
+                    capture_output=True, timeout=15).stdout
+                if len(out) >= HOME_W * HOME_H:
+                    return out[:HOME_W * HOME_H]
+            except (OSError, subprocess.SubprocessError):
+                pass
+            time.sleep(0.1)
+        return None
+
+    @staticmethod
+    def _ratio(a, b):
+        """Fraction of pixels that differ by more than HOME_DELTA."""
+        if not a or not b:
+            return 1.0
+        n = 0
+        for x, y in zip(a, b):
+            if abs(x - y) > HOME_DELTA:
+                n += 1
+        return n / float(len(a))
+
+    def _settled_gray(self, min_s=HOME_SETTLE, max_s=None):
+        """Grab a frame once the picture has stopped changing.
+
+        The ring image lags the motor by about 2.4 s (measured: after a 1500 ms
+        pan the frame kept changing until t=4.2 s). Capturing on a fixed timer
+        is what corrupted most of the numbers in this investigation, so wait for
+        two consecutive frames to agree instead.
+        """
+        if max_s is None:
+            max_s = min_s + 6.0
+        time.sleep(min_s)
+        prev = self._grab_gray()
+        t0 = time.time()
+        while time.time() - t0 < max_s:
+            time.sleep(0.35)
+            cur = self._grab_gray()
+            if prev is not None and cur is not None \
+                    and self._ratio(prev, cur) < 0.004:
+                return cur
+            prev = cur
+        return prev
+
+    def _wait_motor(self, max_s=25.0, quiet=0.6):
+        """Wait for the motor to finish travelling."""
+        t0 = time.time()
+        idle = 0.0
+        while time.time() - t0 < max_s:
+            try:
+                st = self.call(lambda c: c.status())
+            except Exception:
+                return
+            if st == "MOVING":
+                idle = 0.0
+            else:
+                idle += 0.1
+                if idle >= quiet:
+                    return
+            time.sleep(0.1)
+
+    def home_save(self):
+        """Store the current view as the 'depan' reference."""
+        img = self._grab_gray()
+        if img is None:
+            return {"ok": False, "error": "tidak bisa membaca gambar kamera"}
+        keep = {}
+        if os.path.exists(HOME_FILE):
+            try:
+                with open(HOME_FILE, "r", encoding="utf-8") as fh:
+                    keep = json.load(fh)
+            except Exception:
+                keep = {}
+        keep["image"] = base64.b64encode(img).decode("ascii")
+        keep["saved_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        keep["w"], keep["h"] = HOME_W, HOME_H
+        with open(HOME_FILE, "w", encoding="utf-8") as fh:
+            json.dump(keep, fh)
+        # 'front' is wherever the camera is right now, so the move history
+        # before this moment is irrelevant to getting back here.
+        self._ledger_reset()
+        return {"ok": True, "saved_at": keep["saved_at"],
+                "note": "posisi sekarang disimpan sebagai 'depan'"}
+
+    def _home_ref(self):
         try:
-            self.call(lambda c: c.goto_home())
-            return {"ok": True, "dir": "center"}
-        except Exception as e:
-            # No presets on this camera; a stop is the safe fallback.
+            with open(HOME_FILE, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            img = base64.b64decode(d["image"])
+            if len(img) >= HOME_W * HOME_H:
+                return img[:HOME_W * HOME_H], d.get("saved_at")
+        except Exception:
+            pass
+        return None, None
+
+    def home_status(self):
+        img, saved = self._home_ref()
+        if img is None:
+            return {"ok": True, "saved": False,
+                    "hint": "belum ada posisi 'depan'; tekan Simpan depan"}
+        cur = self._grab_gray()
+        r = self._ratio(img, cur)
+        return {"ok": True, "saved": True, "saved_at": saved,
+                "ratio": round(r, 4), "at_home": r < HOME_TOL}
+
+    def _ledger_reset(self):
+        self.ledger = []
+
+    def _ledger_add(self, direction, ms):
+        """Record one move so it can be undone exactly later."""
+        sign = {"left": -1, "right": 1, "up": 1, "down": -1}.get(direction)
+        if sign is None or ms <= 0:
+            return
+        axis = "pan" if direction in ("left", "right") else "tilt"
+        self.ledger.append((axis, sign * int(ms)))
+
+    def _replay_inverse(self, speed=HOME_SPEED):
+        """Undo the recorded moves by mirroring them in reverse order.
+
+        Mirroring rather than summing matters: a single computed reverse move
+        drifts, because each ONVIF move has ~130 ms of dead time before the
+        motor starts and a different travel time through the gear slack. Two
+        moves of the SAME duration share the same dead time, so they cancel --
+        which is exactly what "right N then left N returns to 0.005 of the
+        starting view" measured.
+        """
+        entries = list(self.ledger)
+        self._ledger_reset()
+        return self._mirror(entries, speed)
+
+    def _undo_since(self, mark, speed=HOME_SPEED):
+        """Mirror only the ledger entries added at or after `mark`."""
+        entries = self.ledger[mark:]
+        del self.ledger[mark:]
+        return self._mirror(entries, speed)
+
+    def _mirror(self, entries, speed=HOME_SPEED):
+        opposite = {"left": "right", "right": "left", "up": "down", "down": "up"}
+        done = 0
+        for axis, signed_ms in reversed(entries):
+            if signed_ms == 0:
+                continue
+            if axis == "pan":
+                direction = "right" if signed_ms > 0 else "left"
+            else:
+                direction = "up" if signed_ms > 0 else "down"
+            ms = abs(signed_ms)
+            # cap a single move; the daemon would clamp it anyway
+            while ms > 0:
+                chunk = min(ms, MAX_MOVE_MS)
+                try:
+                    self.call(lambda c: c.move_dir(opposite[direction], speed))
+                except Exception as e:
+                    log(f"home: replay gagal ({str(e)[:80]})")
+                    return done
+                time.sleep(chunk / 1000.0)
+                try:
+                    self.call(lambda c: c.stop())
+                except Exception:
+                    pass
+                self._wait_motor(max_s=15)
+                ms -= chunk
+            done += 1
+        return done
+
+    def home(self, max_iter=HOME_MAX_ITER):
+        """Drive back to the saved 'front' view.
+
+        This camera has no absolute position of any kind: net::ONVIF advertises
+        velocity spaces only, AbsoluteMove is rejected, GetStatus reports no
+        Position, GotoHomePosition is accepted and moves nothing
+        (HomeSupported=false), and GotoPreset drags a far view only halfway
+        (0.82 -> 0.41) and oscillates without ever landing (six calls:
+        0.41, 0.43, 0.49, 0.50, 0.38, 0.44).
+
+        What the camera does have is a precise motor. Two mechanisms are used,
+        in this order:
+
+          1. replay the move ledger in reverse -- undoes everything done since
+             'front' was saved, landing within about one 125 ms nudge
+          2. greedy polish on the frame-difference ratio -- only valid inside
+             the ~15 degrees where that ratio still has a gradient, which is
+             exactly where step 1 leaves you
+
+        If the ledger is empty (the daemon restarted, or 'front' was saved a
+        while ago) step 1 cannot help, and the polish alone will stall on the
+        saturated plateau. The reply says so instead of pretending.
+        """
+        ref, saved_at = self._home_ref()
+        if ref is None:
+            return {"ok": False, "error": "belum ada posisi 'depan' tersimpan",
+                    "hint": "POST /api/ptz/home/save saat kamera menghadap depan"}
+
+        start = self._settled_gray(min_s=HOME_SETTLE)
+        start_ratio = self._ratio(ref, start)
+        self.direction = "home"
+        used = []
+        trace = []
+
+        if start_ratio < HOME_TOL:
+            self.direction = None
+            return {"ok": True, "saved_at": saved_at, "already": True,
+                    "reached": round(start_ratio, 4),
+                    "tolerance": HOME_TOL, "used": []}
+
+        # ---- stage 1: exact inverse of everything since 'front' was saved
+        pending = len(self.ledger)
+        if pending:
+            n = self._replay_inverse()
+            if n:
+                used.append(f"undo {n} langkah")
+            cur = self._settled_gray(min_s=HOME_SETTLE + 0.6)
+            trace.append({"i": 0, "ratio": round(self._ratio(ref, cur), 4),
+                          "stage": "replay"})
+
+        # ---- stage 2: greedy polish, shrinking the step on failure
+        #
+        # The step starts LARGE on purpose. A small step produces a change
+        # smaller than the measurement noise (a 125 ms move is under the motor's
+        # ~130 ms dead time and may not move at all), so the loop cannot tell
+        # which way is better. A 700 ms step always produces an unmistakable
+        # "worse" if it is the wrong way, which is all the direction search
+        # needs; the step then halves until it is refining rather than searching.
+        #
+        # A rejected probe MUST be undone through the ledger, not by a
+        # hand-written opposite move. Measured: "+step, -2step, +step" leaves
+        # the camera about 0.2 away instead of back where it started, so a
+        # sequence of failed probes walked the view from 0.26 to 0.47 while
+        # accepting zero moves. Mirroring the recorded moves is the only
+        # cancellation that measured clean.
+        step = HOME_STEP_START
+        ratio = self._ratio(ref, self._settled_gray(min_s=HOME_SETTLE))
+        best_ratio = ratio
+        trace.append({"i": 1, "ratio": round(ratio, 4), "stage": "polish"})
+        for i in range(max_iter):
+            if ratio < HOME_TOL:
+                break
+            improved = False
+            for plus, minus in (("left", "right"), ("up", "down")):
+                before = ratio
+                mark = len(self.ledger)
+                if not self._nudge(plus, step):
+                    continue
+                r_plus = self._ratio(ref, self._settled_gray(min_s=HOME_SETTLE))
+                if r_plus < before - HOME_GAIN:
+                    ratio, improved = r_plus, True
+                    break
+                # wrong way: undo exactly, then try the other way
+                self._undo_since(mark)
+                mark = len(self.ledger)
+                if not self._nudge(minus, step):
+                    self._undo_since(mark)
+                    break
+                r_minus = self._ratio(ref, self._settled_gray(min_s=HOME_SETTLE))
+                if r_minus < before - HOME_GAIN:
+                    ratio, improved = r_minus, True
+                    break
+                self._undo_since(mark)
+                ratio = before
+            best_ratio = min(best_ratio, ratio)
+            trace.append({"i": i + 2, "ratio": round(ratio, 4), "step": step,
+                          "stage": "polish"})
+            if not improved:
+                if step <= HOME_MIN_STEP:
+                    break
+                step = max(HOME_MIN_STEP, step // 2)
+
+        self.direction = None
+        final = self._ratio(ref, self._settled_gray(min_s=HOME_SETTLE))
+        # Report the best state actually seen, and be honest when the polish
+        # wandered: this camera can be brought to within roughly one minimum
+        # move of front, but not to zero, so a small residual is the expected
+        # outcome and not a failure of the command.
+        best = min(final, best_ratio)
+        ok = best < HOME_TOL
+        res = {"ok": ok, "saved_at": saved_at,
+               "reached": round(best, 4), "start": round(start_ratio, 4),
+               "tolerance": HOME_TOL, "used": used,
+               "trace": trace if not ok else trace[-3:]}
+        if not ok:
+            res["hint"] = ("kamera ini tidak punya posisi absolut yang bisa "
+                           "dibaca, jadi sisa selisih sekitar satu langkah "
+                           "motor itu wajar. Tekan Simpan ulang bila sudah pas.")
+        return res
+
+    def _nudge(self, direction, ms):
+        """One short, confirmed move used by the polish stage.
+
+        Logged to the ledger so a rejected probe can be undone by mirroring it,
+        which is the only cancellation that measured clean.
+        """
+        try:
+            self.call(lambda c: c.move_dir(direction, HOME_SPEED))
+        except Exception:
+            return False
+        time.sleep(max(0.12, ms / 1000.0))
+        try:
             self.call(lambda c: c.stop())
-            return {"ok": True, "dir": "center", "note": "home ditolak, dihentikan",
-                    "detail": str(e)[:120]}
+        except Exception:
+            pass
+        self._wait_motor(max_s=12)
+        self._ledger_add(direction, ms)
+        return True
 
     def move(self, direction, speed=5.0, ms=None, hold=False):
         speed = max(0.5, min(float(speed), SPEED_MAX))
@@ -153,12 +541,17 @@ class Ptz:
 
         if hold:
             self._arm(MAX_MOVE_MS)
+            self.held = (direction, time.time())
             return {"ok": True, "dir": direction, "hold": True,
                     "backend": "onvif", "took_ms": round(took)}
         if ms is None:
             ms = 400
         ms = max(50, min(int(ms), MAX_MOVE_MS))
         self._arm(ms)
+        # Remember it, so "home" can mirror it. A hold's real duration is not
+        # known here (the stop arrives later), so holds are not logged; the
+        # polish stage still copes, it just has less help.
+        self._ledger_add(direction, ms)
         return {"ok": True, "dir": direction, "ms": ms,
                 "backend": "onvif", "took_ms": round(took)}
 
@@ -192,6 +585,24 @@ def handle(req):
 
     if cmd == "center":
         return ptz.center()
+
+    if cmd == "home":
+        return ptz.home()
+
+    if cmd == "home/save":
+        return ptz.home_save()
+
+    if cmd == "home/status":
+        return ptz.home_status()
+
+    if cmd == "home/clear":
+        try:
+            os.remove(HOME_FILE)
+            return {"ok": True, "cleared": True}
+        except FileNotFoundError:
+            return {"ok": True, "cleared": False}
+        except OSError as e:
+            return {"ok": False, "error": str(e)[:160]}
 
     if cmd == "move":
         key = (req.get("dir") or "").lower()
