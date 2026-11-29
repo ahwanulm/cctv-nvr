@@ -136,14 +136,22 @@ class Aborted(Exception):
 TRACK_FILE = os.environ.get("PTZ_TRACK_FILE", "/opt/cctv/ptz_track.json")
 SEEN_FILE = os.environ.get("PTZ_SEEN_FILE", os.path.join(os.path.dirname(SOCK), "person_seen"))
 TRACK_TMP = "/tmp/.ptz_track.jpg"
-TRACK_LAG = 3.7            # s until the photo shows a finished move
+# The evidence JPEG trails the motor by 1.2-3.6 s, but a dedicated
+# low-latency reader on the same relay sees a move after ~0.6 s (measured),
+# so the tracker reads its own frames (FrameReader) and waits only this long
+# after a move: dead time + reader lag + a margin for the motor to stop.
+TRACK_LAG = 1.3
+TRACK_SRC = os.environ.get("PTZ_TRACK_SRC", "rtsp://127.0.0.1:8554/h6c_mse")
+TRACK_W, TRACK_H = 416, 234      # the 768x432 substream scaled to the model
+TRACK_FPS = 5
+READER_LINGER = 90               # s to keep the reader open after a session
 TRACK_FULL_PAN_MS = 3400   # ms of pan for one frame width
 TRACK_FULL_TILT_MS = 1900  # assumed: same angular rate, 16:9 frame
 TRACK_GAIN = 0.7
 TRACK_DEAD_X = 0.15        # |offset| from centre that needs no move (of width)
 TRACK_DEAD_Y = 0.25
 TRACK_MIN_MS, TRACK_MAX_MS = 200, 1500   # <~130 ms is dead time (README #20/#23)
-TRACK_LOST = 3             # checks in a row without a person end a session
+TRACK_LOST_S = 6.0         # s without a person end a session
 MANUAL_PAUSE = 45          # s: any button press from a person wins over tracking
 try:
     import person as person_det
@@ -768,14 +776,94 @@ class Ptz:
                 "backend": "onvif", "took_ms": round(took)}
 
 
-def _track_step(p):
-    """One check-and-turn. Returns True if a person was seen."""
-    try:
-        shutil.copyfile(HOME_CURRENT, TRACK_TMP)
-        persons = person_det.detect(TRACK_TMP)
-    except Exception as e:
-        log(f"ikuti: deteksi gagal ({str(e)[:80]})")
-        return False
+class FrameReader:
+    """Newest decoded frame of the relay, read with low-latency flags.
+
+    Open only while following someone (plus READER_LINGER), so an idle box
+    does not pay for a second decoder. Same flags that measured 0.6 s behind
+    the motor: -probesize 32 -analyzeduration 0 -threads 1.
+    """
+
+    def __init__(self):
+        self.proc = None
+        self.frame = None
+        self.at = 0.0
+        self.lock = threading.Lock()
+        self.used = 0.0
+
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self):
+        self.used = time.time()
+        if self.running():
+            return
+        import subprocess
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
+               "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32",
+               "-analyzeduration", "0", "-threads", "1", "-i", TRACK_SRC, "-an",
+               "-vf", f"fps={TRACK_FPS},scale={TRACK_W}:{TRACK_H}",
+               "-pix_fmt", "bgr24", "-f", "rawvideo", "-"]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.frame, self.at = None, 0.0
+        proc = self.proc
+
+        def pump():
+            n = TRACK_W * TRACK_H * 3
+            while True:
+                b = proc.stdout.read(n)
+                if len(b) < n:
+                    return
+                with self.lock:
+                    self.frame, self.at = b, time.time()
+        threading.Thread(target=pump, daemon=True).start()
+        log("ikuti: pembaca frame dibuka")
+
+    def latest(self, max_age=1.0):
+        with self.lock:
+            if self.frame is None or time.time() - self.at > max_age:
+                return None
+            import numpy
+            return numpy.frombuffer(self.frame, numpy.uint8).reshape(TRACK_H, TRACK_W, 3)
+
+    def stop_if_idle(self):
+        if self.running() and time.time() - self.used > READER_LINGER:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+            self.proc = None
+            log("ikuti: pembaca frame ditutup")
+
+
+reader = FrameReader()
+
+
+def _track_step(p, boxes=None):
+    """One check-and-turn. Returns True if a person was seen.
+
+    `boxes` lets the first step of a session act at once on what motion.py
+    already found, instead of waiting for the reader's first frame.
+    """
+    if boxes:
+        persons = [{"box": b, "score": 1.0} for b in boxes]
+    else:
+        reader.start()
+        frame = None
+        t_end = time.time() + 6            # the first frame needs a keyframe
+        while frame is None and time.time() < t_end:
+            frame = reader.latest()
+            if frame is None:
+                time.sleep(0.1)
+        try:
+            if frame is not None:
+                persons = person_det.detect_bgr(frame)
+            else:                           # reader not delivering: old path
+                shutil.copyfile(HOME_CURRENT, TRACK_TMP)
+                persons = person_det.detect(TRACK_TMP)
+        except Exception as e:
+            log(f"ikuti: deteksi gagal ({str(e)[:80]})")
+            return False
     if not persons:
         return False
     # the largest box is the nearest person; on ties the most certain one
@@ -815,7 +903,8 @@ def track_loop(p):
     except OSError:
         pass
     while True:
-        time.sleep(1.0)
+        time.sleep(0.5)
+        reader.stop_if_idle()
         cfg = track_cfg()
         idle = (not cfg.get("enabled") or p.homing
                 or time.time() - p.manual_at < MANUAL_PAUSE)
@@ -839,19 +928,29 @@ def track_loop(p):
             continue
         last_hint = hint
         p.tracking = True
-        misses = 0
         log("ikuti: sesi mulai (ada orang)")
+        # act on motion.py's boxes right away; the reader opens meanwhile
+        boxes = None
         try:
-            while misses < TRACK_LOST:
+            with open(SEEN_FILE, "r", encoding="utf-8") as fh:
+                boxes = json.load(fh).get("boxes") or None
+        except (OSError, ValueError, AttributeError):
+            boxes = None
+        reader.start()
+        seen_at = time.time()
+        try:
+            # checks are cheap now (~0.3 s), so "gone" is a time, not a count:
+            # a person briefly hidden behind the chair is not lost
+            while time.time() - seen_at < TRACK_LOST_S:
                 cfg = track_cfg()
                 if (not cfg.get("enabled") or p.homing
                         or time.time() - p.manual_at < MANUAL_PAUSE):
                     break
-                if _track_step(p):
-                    misses = 0
+                if _track_step(p, boxes):
+                    seen_at = time.time()
                 else:
-                    misses += 1
-                    time.sleep(1.0)
+                    time.sleep(0.4)
+                boxes = None
         finally:
             p.tracking = False
             log("ikuti: sesi selesai (orang tidak terlihat lagi)")

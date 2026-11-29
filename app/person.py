@@ -71,18 +71,30 @@ def _probe_size(path):
 
 
 def _load(path):
-    """Letterboxed BGR uint8 (SIZE x SIZE x 3) the way YOLOX's preproc makes it:
-    keep aspect, top-left aligned, pad with 114."""
-    w, h = _probe_size(path)
-    r = min(SIZE / w, SIZE / h)
-    nw, nh = max(1, int(w * r)), max(1, int(h * r))
-    vf = f"scale={nw}:{nh}:flags=bilinear,pad={SIZE}:{SIZE}:0:0:color=0x727272"
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-vf", vf,
-                          "-pix_fmt", "bgr24", "-f", "rawvideo", "-"],
+    """Letterboxed BGR uint8 (SIZE x SIZE x 3) the way YOLOX's preproc makes it
+    (keep aspect, top-left aligned, pad with 114), plus the content size.
+
+    ONE ffmpeg call: it scales to fit and writes a PPM, whose header carries
+    the scaled size, so no ffprobe is needed. The old ffprobe + ffmpeg pair
+    cost 1.07 s per photo against 0.32 s for the model itself (measured).
+    Boxes are normalised by the content size, so the original size is not
+    needed either.
+    """
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-frames:v", "1",
+                          "-vf", f"scale={SIZE}:{SIZE}:force_original_aspect_ratio=decrease:flags=bilinear",
+                          "-pix_fmt", "rgb24", "-f", "image2pipe", "-c:v", "ppm", "-"],
                          capture_output=True, timeout=15).stdout
-    if len(raw) < SIZE * SIZE * 3:
+    # P6\n<w> <h>\n<max>\n<data>
+    parts = raw.split(b"\n", 3)
+    if len(parts) < 4 or parts[0] != b"P6":
         raise ValueError("decode failed")
-    return np.frombuffer(raw[:SIZE * SIZE * 3], np.uint8).reshape(SIZE, SIZE, 3), r, w, h
+    nw, nh = (int(v) for v in parts[1].split())
+    data = parts[3][:nw * nh * 3]
+    if len(data) < nw * nh * 3:
+        raise ValueError("decode failed")
+    img = np.full((SIZE, SIZE, 3), 114, np.uint8)
+    img[:nh, :nw] = np.frombuffer(data, np.uint8).reshape(nh, nw, 3)[:, :, ::-1]   # RGB -> BGR
+    return img, 1.0, nw, nh
 
 
 _grid = None
@@ -127,6 +139,22 @@ def _nms(boxes, scores):
 def detect(path, conf=CONF):
     """Persons in a JPEG: [{"score", "box": [x0, y0, x1, y1] in 0..1}], best first."""
     img, r, w, h = _load(path)
+    return _infer(img, r, w, h, conf)
+
+
+def detect_bgr(frame, conf=CONF):
+    """Same for a raw BGR frame (h x w x 3, already scaled to fit SIZE).
+
+    For the PTZ tracker, which reads decoded frames straight from the relay:
+    no JPEG, no ffmpeg process per check -- the model alone, ~0.3 s.
+    """
+    nh, nw = frame.shape[:2]
+    img = np.full((SIZE, SIZE, 3), 114, np.uint8)
+    img[:nh, :nw] = frame
+    return _infer(img, 1.0, nw, nh, conf)
+
+
+def _infer(img, r, w, h, conf):
     x = img.transpose(2, 0, 1)[None].astype(np.float32)
     sess = _session()
     out = sess.run(None, {sess.get_inputs()[0].name: x})[0][0]

@@ -235,6 +235,17 @@ def zone_mask(zones, w=W, h=H):
     return m
 
 
+def signal_person(boxes):
+    """Wake ptzd's "Ikuti orang" with where the person was seen."""
+    try:
+        tmp = PTZ_SEEN + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": time.time(), "boxes": boxes}))
+        os.replace(tmp, PTZ_SEEN)
+    except OSError:
+        pass
+
+
 def ptz_busy():
     try:
         with open(PTZ_BUSY, "r", encoding="utf-8") as fh:
@@ -436,9 +447,16 @@ class Detector:
         # They used to be two ffmpeg processes on the same relay, each decoding
         # the substream on its own (~15 % of a core apiece, measured).
         os.makedirs(OUTDIR, exist_ok=True)
+        # Latency flags, measured against a PTZ move: with only nobuffer +
+        # low_delay the evidence photo changed 3.6 s after the motor did; a
+        # reader with -probesize 32 -analyzeduration 0 -threads 1 on the same
+        # relay saw it after 0.6-1.0 s. Frame-threaded decoding (the default,
+        # one frame per thread) and input probing were the difference, and a
+        # single thread is plenty for 768x432 at 10 fps.
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                "-rtsp_transport", "tcp", "-fflags", "nobuffer",
-               "-flags", "low_delay", "-i", RTSP, "-an",
+               "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0",
+               "-threads", "1", "-i", RTSP, "-an",
                "-filter_complex",
                f"[0:v]split=2[d][e];[d]scale={W}:{H},format=gray,fps={FPS}[g];"
                f"[e]fps={EVIDENCE_FPS}[j]",
@@ -694,6 +712,10 @@ class Detector:
                 with _person_lock:
                     found = person.detect(path)
                 score = found[0]["score"] if found else 0.0
+                if score >= person.CONF and best < person.CONF:
+                    # wake the PTZ tracker now, not after the remaining
+                    # photos (~2 s later); it re-detects on fresh frames
+                    signal_person([f["box"] for f in found[:5]])
                 if score > best:
                     best, best_boxes, best_path = score, found, path
                 if best >= PERSON_SURE:
@@ -758,12 +780,6 @@ class Detector:
             self.last_good = path
         is_person = pscore is not None and pscore >= person.CONF
         if is_person:
-            # wake ptzd's "Ikuti orang" (it re-detects on fresh photos itself)
-            try:
-                with open(PTZ_SEEN, "w", encoding="utf-8") as fh:
-                    fh.write(json.dumps({"ts": now, "boxes": ev.get("boxes", [])}))
-            except OSError:
-                pass
             notify(path, f"Orang terdeteksi {ev['time']} ({round(pscore * 100)}%)")
         elif NOTIFY_ON == "all" or pscore is None:
             notify(path, f"Gerakan terdeteksi {ev['time']}")

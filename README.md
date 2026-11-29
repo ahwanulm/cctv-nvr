@@ -56,7 +56,7 @@ open source, semua rekaman tetap di HDD lokal.
 | **PTZ** | **ONVIF langsung di LAN** lewat daemon socket (`/api/ptz/{dir}`), ~60 ms per perintah. Tekan-tahan untuk bergerak. "Depan" bisa dibatalkan, catatan gerakannya tersimpan di disk. |
 | **Deteksi gerak** | Selisih piksel lokal (160×90 grey, 10 fps, numpy) dengan gerbang *fill* + konfirmasi jendela. Satu decoder untuk deteksi + foto bukti. Diabaikan selama kamera diputar. **Zona abaikan** digambar di panel (ikon zona di rail). Notifikasi Telegram opsional, default hanya untuk orang. |
 | **Deteksi orang** | YOLOX-nano (onnxruntime) pada foto setiap kejadian gerak — sampai 3 foto berjarak 1 detik, yang terbaik disimpan dengan kotaknya. Tab **Ada orang** di panel, warna oranye di timeline. ±1,3 detik CPU per foto; bukan deteksi atau pengenalan wajah. |
-| **Ikuti orang** | Tombol di pad PTZ. Saat ada kejadian berisi orang, ptzd memutar kamera ke arah orang itu, satu koreksi tiap ±4–5 detik, sampai orangnya tidak terlihat lagi; 120 detik tanpa orang → kembali ke "Depan". Tombol apa pun yang ditekan orang menjeda pelacakan 45 detik. |
+| **Ikuti orang** | Tombol di pad PTZ. Saat ada kejadian berisi orang, ptzd memutar kamera ke arah orang itu, reaksi pertama ±2 detik, lalu satu koreksi tiap ±2–3 detik, sampai orangnya tidak terlihat 6 detik; 120 detik tanpa orang → kembali ke "Depan". Tombol apa pun yang ditekan orang menjeda pelacakan 45 detik. |
 | **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Panel di balik HTTP Basic auth. |
 | **Kesehatan** | Panel memperingatkan kalau rekaman berhenti ditulis > 5 menit, HDD tidak ter-mount / hampir penuh, kamera offline, atau deteksi mati. |
 
@@ -541,6 +541,22 @@ Dikumpulkan di sini supaya tidak terulang.
     "sama" segera setelah perintah belum berarti diam — gambarnya memang belum
     berubah. Setiap gerakan pelacakan masuk catatan "Depan", jadi tombol
     Depan tetap mengembalikan kamera.
+
+37. **Jeda 3,5 detik itu dari ffmpeg, bukan dari kamera.** Diukur terhadap
+    gerakan PTZ yang sama: foto bukti JPEG berubah setelah 3,0–3,6 detik,
+    pembaca frame mentah dengan `-probesize 32 -analyzeduration 0 -threads 1`
+    pada relay yang sama setelah **0,6 detik**. Decode ber-thread (satu frame
+    per thread) dan probing input adalah selisihnya; output JPEG 2 fps
+    menambah jeda sendiri (masih 1,2–3,0 detik setelah flag diperbaiki).
+    Selain itu `person.detect()` menghabiskan 1,07 detik untuk ffprobe +
+    decode dan hanya 0,32 detik untuk model. Jadi pelacak membuka pembaca
+    frame sendiri selama sesi (dan 90 detik sesudahnya), memberi frame
+    mentah langsung ke model (**0,33 detik per pemeriksaan**), menunggu hanya
+    1,3 detik setelah bergerak, dan langkah pertamanya langsung memakai kotak
+    dari foto kejadian — motion.py memberi tanda begitu foto pertama berisi
+    orang. Hasilnya satu koreksi tiap ±2–3 detik (sebelumnya ±5–6), dan
+    reaksi pertama ±2 detik setelah orang muncul. Pembaca baru butuh ±4 detik
+    untuk frame pertamanya (menunggu keyframe, GOP 4 detik).
 
 ## Tombol "Depan" (reset PTZ)
 
