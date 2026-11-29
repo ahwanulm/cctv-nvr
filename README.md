@@ -309,6 +309,30 @@ Perintah CLI yang setara:
     ptz.py home status     # berapa selisihnya
     ptz.py home clear      # lupakan posisi depan
 
+## Tombol arah PTZ: tap dan tahan
+
+Tombol panah di panel bekerja dengan cara **tekan = bergerak, lepas = berhenti**.
+
+* **tap singkat** — tetap menggerakkan kamera. Tekanan diperpanjang otomatis ke
+  450 ms, karena perintah ONVIF punya *dead time* ~130 ms sebelum motor mulai;
+  lebih pendek dari itu gerakannya dibatalkan sebelum terjadi (terukur: 0,038 =
+  tidak bergerak, versus 0,81 setelah diperbaiki).
+* **tahan** — kamera bergerak terus sampai tombol dilepas. Daemon mengirim ulang
+  perintah tiap 0,5 detik karena kamera menghentikan `ContinuousMove` sendiri
+  setelah beberapa detik; tanpa itu pan terasa putus-putus.
+* **berhenti sendiri di ujung** — wajar. Pan hanya punya sekitar 14–18 detik
+  jarak tempuh; kalau sudah mentok, menekan lagi tidak menggerakkan apa pun.
+
+## Potong atas (kamera terpasang terlalu tinggi)
+
+Kalau kamera membidik terlalu ke atas, tekan **⬓ Potong atas**: 15% → 25% → 35%
+→ 50% → penuh. Ini hanya memotong **tampilan**; rekaman tetap frame utuh.
+
+Alasannya terukur: kecerahan delapan baris dari atas ke bawah 142 166 167 154 142
+131 121 112 — langit-langit yang terang memenuhi separuh atas. Menekan tilt ke
+bawah 3,2 detik hanya menggeser selisih itu dari 37 ke 25 lalu berhenti berubah,
+jadi motor sudah di batas bawah dan penyebabnya posisi pemasangan, bukan PTZ.
+
 ## Spesifikasi yang dipakai
 
 | | |
@@ -377,6 +401,24 @@ MIT.
     step must start *large* (~700 ms) and halve, and the finest step is limited
     by that dead time -- a residual of about one step is the floor, not a bug.
 
+23. **A click on an arrow must last longer than the motor's dead time.**
+    The panel sent `hold=1` on `pointerdown` and `stop` on `pointerup`, so a
+    normal click fired both back to back. Every ONVIF command has ~130 ms of
+    dead time before the motor starts, so the move was cancelled before it ever
+    began. Measured with that exact sequence the picture changed by 0.038
+    (noise); with the press held for a minimum 450 ms it changes by 0.81. This
+    is what "tidak mengikuti gerakan" actually was, and it is worth measuring
+    the stream first: the source was a healthy 1.2 s behind live with a fragment
+    every 100 ms, so nothing was wrong with the video at all.
+
+24. **Rewriting `innerHTML` deletes the wrapper someone else is styling.**
+    `startMse()` replaced `#vwrap`'s contents with a bare `<video>` and in doing
+    so removed the `#vclip` div that the "Potong atas" button applied its
+    transform to, so the button appeared to do nothing. Any code that rebuilds a
+    container must rebuild the wrappers inside it too, and apply the current
+    state afterwards. Also prefer a bottom-anchored `scale()` over a `clip-path`
+    for this: clipping the top leaves a black band, scaling keeps every pixel of
+    the remaining scene undistorted.
 22. **"The view is too high" was the mount, not the PTZ -- prove it before
     moving anything.** Measured the vertical brightness in eight bands,
     top->bottom: 142 166 167 154 142 131 121 112. The two brightest, most
