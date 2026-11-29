@@ -7,6 +7,24 @@ tanpa cloud Ezviz, tanpa langganan, tanpa NVR fisik.
 Dijalankan di Armbian (Debian) pada STB 4-core RAM 1–2 GB. Semua komponen
 open source, semua rekaman tetap di HDD lokal.
 
+![Panel CCTV NVR: live view dengan kontrol PTZ, timeline rekaman 24 jam, dan daftar kejadian gerak](screenshots/01-panel-utama.png)
+
+<table>
+  <tr>
+    <td width="40%"><img src="screenshots/04-mobile.png" alt="Panel di layar HP"></td>
+    <td>
+      <img src="screenshots/02-zona-gerak.png" alt="Menggambar zona yang diabaikan deteksi gerak"><br><br>
+      <img src="screenshots/03-sistem.png" alt="Status sistem dan sisa ruang HDD">
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Tampilan HP</sub></td>
+    <td align="center"><sub>Zona abaikan deteksi gerak · Status sistem dan HDD</sub></td>
+  </tr>
+</table>
+
+<sub>Screenshot diambil dari panel versi dev dengan data contoh (pola warna uji), bukan rekaman kamera asli.</sub>
+
 ```
 ┌──────────┐  RTSP   ┌─────────┐  H.264 MSE   ┌────────┐
 │ Ezviz    │────────▶│ go2rtc  │─────────────▶│ Browser│  latency ~0.1 s
