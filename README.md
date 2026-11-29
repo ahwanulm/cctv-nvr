@@ -36,7 +36,7 @@ open source, semua rekaman tetap di HDD lokal.
 | **Rekam ke HDD** | Segmentasi 2 menit, `-c:v copy` (nol transcode, H.264 asli kamera). Retensi 14 hari, hapus darurat kalau sisa disk < 15 GB. |
 | **Putar ulang** | Rekaman diputar **langsung** di browser (tanpa konversi, bisa di-seek), dan klip berikutnya dimuat di elemen video kedua sehingga satu hari berjalan **tanpa jeda** seperti NVR. Klip HEVC lama masih dikonversi sekali (cache 8 GB). |
 | **PTZ** | **ONVIF langsung di LAN** lewat daemon socket (`/api/ptz/{dir}`), ~60 ms per perintah. Tekan-tahan untuk bergerak. "Depan" bisa dibatalkan, catatan gerakannya tersimpan di disk. |
-| **Deteksi gerak** | Selisih piksel lokal (160×90 grey, 10 fps, numpy) dengan gerbang *fill* + konfirmasi jendela. Satu decoder untuk deteksi + foto bukti. Diabaikan selama kamera diputar. Notifikasi Telegram opsional. |
+| **Deteksi gerak** | Selisih piksel lokal (160×90 grey, 10 fps, numpy) dengan gerbang *fill* + konfirmasi jendela. Satu decoder untuk deteksi + foto bukti. Diabaikan selama kamera diputar. **Zona abaikan** digambar di panel (ikon zona di rail). Notifikasi Telegram opsional. |
 | **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Panel di balik HTTP Basic auth. |
 | **Kesehatan** | Panel memperingatkan kalau rekaman berhenti ditulis > 5 menit, HDD tidak ter-mount / hampir penuh, kamera offline, atau deteksi mati. |
 
@@ -190,6 +190,7 @@ merestart layanan. Secret di box tidak disentuh.
 | `/api/recordings?day=YYYY-MM-DD` | Semua segmen satu hari, dengan jam mulai (dari nama file) |
 | `/api/days` | Hari yang punya rekaman/gerakan, dengan jumlahnya |
 | `/api/events?day=YYYY-MM-DD&limit=` | Event gerak satu hari |
+| `/api/motion/zones` | GET/POST zona yang diabaikan detektor: `{"ignore": [[x0,y0,x1,y1], ...]}` (0–1) |
 | `/rec/<file>` | File rekaman langsung (Range) |
 | `/play/<file>` | Playback hasil transcode |
 | `/hls/stream.m3u8` | Fallback HLS (on-demand) |
@@ -309,115 +310,116 @@ Dikumpulkan di sini supaya tidak terulang.
     kembali memberi dua event dengan foto hampir identik. Cek
     `grep "api/ptz" /var/log/nginx/*.log` sebelum menyalahkan detektor.
 
-15. **`SIGTERM` from systemd skips `finally`.** The detector's evidence ring is
-    a child ffmpeg; relying on `try/finally` left it running after every
-    `systemctl restart`, so two muxers wrote the same `.latest.jpg` at ~20% of a
-    core each. Nothing errored -- the file stayed valid, only the load average
-    climbed (4.40 on a 4-core box). → a `SIGTERM` handler in `main()` plus a
-    sweep in `ring_start()` that kills any leftover muxer for that file, so even
-    a `SIGKILL` or a crash cannot double the cost.
+15. **`SIGTERM` dari systemd melewati `finally`.** Ring foto bukti dulu berupa
+    ffmpeg anak; mengandalkan `try/finally` membuatnya tetap hidup setelah
+    setiap `systemctl restart`, sehingga dua muxer menulis `.latest.jpg` yang
+    sama, masing-masing ±20% satu core. Tidak ada error — file tetap valid,
+    hanya load average naik (4,40 di box 4-core). → handler `SIGTERM` di
+    `main()` plus sapuan di `ring_start()` yang membunuh muxer sisa untuk file
+    itu, jadi `SIGKILL` atau crash pun tidak bisa menggandakan biayanya.
+    (Kini ring adalah output kedua dari decoder detektor itu sendiri.)
 
-16. **A child process does not die with its parent -- count the real
-    processes.** After any restart involving ffmpeg, check
-    `ps -eo pid,args | grep ffmpeg` rather than trusting `systemctl is-active`:
-    the unit can be `active` while an old worker is still doing the job.
+16. **Proses anak tidak ikut mati bersama induknya — hitung proses yang
+    nyata.** Setelah restart apa pun yang melibatkan ffmpeg, cek
+    `ps -eo pid,args | grep ffmpeg`, jangan percaya `systemctl is-active`: unit
+    bisa `active` sementara worker lama masih bekerja.
 
-17. **This camera has no absolute position, and every "home" it advertises is a
-    no-op or a drift.** Measured, not assumed:
+17. **Kamera ini tidak punya posisi absolut, dan setiap "home" yang ia
+    iklankan tidak melakukan apa-apa atau meleset.** Diukur, bukan diasumsikan:
 
-    | attempt | result |
+    | percobaan | hasil |
     |---|---|
-    | `GetNodes` spaces | only `VelocityGenericSpace`, `VelocitySpaceFOV` |
-    | `AbsoluteMove` | HTTP 500 `env:Sender` "the xml format error"; with a position space, `ter:SpaceNotSupported` |
-    | `GetStatus` | `PanTilt=IDLE\|MOVING` only, **no** `<tt:Position>` |
+    | spaces `GetNodes` | hanya `VelocityGenericSpace`, `VelocitySpaceFOV` |
+    | `AbsoluteMove` | HTTP 500 `env:Sender` "the xml format error"; dengan position space, `ter:SpaceNotSupported` |
+    | `GetStatus` | hanya `PanTilt=IDLE\|MOVING`, **tanpa** `<tt:Position>` |
     | `HomeSupported` | `false` |
-    | `GotoHomePosition` | HTTP 200, `GetStatus` never `MOVING`, picture unchanged |
-    | `GotoPreset` | moves, but never lands: 0.41, 0.43, 0.49, 0.50, 0.38, 0.44 over six calls |
-    | `SetPreset` with a token | 500 "the requested preset token does not exist"; without a token it assigns one, but the preset often does not survive a session drop (`GetPresets` came back empty) |
-    | ISAPI (Hikvision, since Ezviz is their brand) | every `/ISAPI/...` path 404 |
+    | `GotoHomePosition` | HTTP 200, `GetStatus` tidak pernah `MOVING`, gambar tidak berubah |
+    | `GotoPreset` | bergerak, tapi tidak pernah sampai: 0,41, 0,43, 0,49, 0,50, 0,38, 0,44 dalam enam panggilan |
+    | `SetPreset` dengan token | 500 "the requested preset token does not exist"; tanpa token ia memberi token sendiri, tapi preset sering hilang saat sesi putus (`GetPresets` kembali kosong) |
+    | ISAPI (Hikvision, karena Ezviz merek mereka) | semua path `/ISAPI/...` 404 |
 
-    So a "look forward" button cannot be one command. `ptzd.py` keeps a ledger
-    of every move since the view was saved and mirrors it in reverse; that lands
-    within about one minimum move (measured 0.09–0.27 on a 0–1 scale where
-    identical is 0.00 and a full pan is 0.84).
+    Jadi tombol "hadap depan" tidak bisa satu perintah. `ptzd.py` mencatat
+    setiap gerakan sejak posisi disimpan lalu memutarnya terbalik; hasilnya
+    jatuh dalam ±satu gerakan minimum (terukur 0,09–0,27 pada skala 0–1, di mana
+    identik = 0,00 dan pan penuh = 0,84). Catatan itu kini disimpan di disk.
 
-18. **The frame-difference ratio is a cliff, not a ramp -- it saturates.**
-    Calibrated on this camera: identical 0.00, one 125 ms move 0.28, one 250 ms
-    move 0.57, anything past ~750 ms **0.80**. Beyond roughly fifteen degrees
-    every direction measures the same, so a greedy hill climb has no gradient
-    and simply stalls (observed: 0.7995 → 0.7986 having accepted no move at
-    all). The metric only works near home, which is exactly where the ledger
-    replay leaves you.
+18. **Rasio selisih frame itu tebing, bukan landaian — ia jenuh.** Dikalibrasi
+    di kamera ini: identik 0,00, satu gerakan 125 ms 0,28, 250 ms 0,57, lewat
+    ±750 ms **0,80**. Lebih dari ±15 derajat setiap arah terukur sama, jadi
+    hill-climb rakus tidak punya gradien dan macet (teramati: 0,7995 → 0,7986
+    tanpa satu gerakan pun diterima). Metrik ini hanya berguna dekat posisi
+    depan — persis tempat replay catatan meninggalkan kamera.
 
-19. **A rejected probe must be undone by mirroring, never by an opposite move.**
-    Each ONVIF move has ~130 ms of dead time before the motor starts, so
-    `+step, -2step, +step` does not return to where it started. A polish loop
-    that "put it back" by hand walked the view from 0.26 to 0.47 while accepting
-    zero improvements. Logging the probe in the ledger and mirroring it is the
-    only cancellation that measured clean.
+19. **Probe yang ditolak harus dibatalkan dengan cermin, bukan gerakan
+    berlawanan.** Setiap gerakan ONVIF punya *dead time* ±130 ms sebelum motor
+    mulai, jadi `+step, -2step, +step` tidak kembali ke titik awal. Loop
+    polish yang "mengembalikan" secara manual menggeser tampilan dari 0,26 ke
+    0,47 sambil tidak menerima satu perbaikan pun. Mencatat probe di catatan
+    lalu mencerminkannya adalah satu-satunya pembatalan yang terukur bersih.
 
-20. **Short equal-and-opposite moves do NOT cancel; long ones do.** Because the
-    dead time is a fixed ~130 ms per command, it is ~6% of a 2000 ms move (which
-    therefore cancels to 0.005) and well over 100% of a 125 ms move (which
-    drifts monotonically, 0.40 → 0.55 over five rounds). Consequence: the polish
-    step must start *large* (~700 ms) and halve, and the finest step is limited
-    by that dead time -- a residual of about one step is the floor, not a bug.
+20. **Gerakan pendek yang sama-dan-berlawanan TIDAK saling meniadakan; yang
+    panjang ya.** Karena dead time tetap ±130 ms per perintah, itu ±6% dari
+    gerakan 2000 ms (yang karenanya kembali ke 0,005) tapi jauh di atas 100%
+    dari gerakan 125 ms (yang terus bergeser, 0,40 → 0,55 dalam lima putaran).
+    Akibatnya langkah polish harus mulai *besar* (±700 ms) lalu dibagi dua, dan
+    langkah terhalus dibatasi dead time itu — sisa sekitar satu langkah adalah
+    batas bawah, bukan bug.
 
-21. **The ring image lags the motor by ~2.4 s.** After a 1500 ms pan the frame
-    kept changing until t = 4.2 s while `GetStatus` already said `IDLE`. Any
-    capture made sooner is mid-travel, which silently corrupted most
-    measurements in this investigation. `_settled_gray()` therefore waits for
-    two consecutive frames to agree instead of using a fixed timer.
+21. **Gambar ring tertinggal ±2,4 detik dari motor.** Setelah pan 1500 ms frame
+    masih berubah sampai t = 4,2 detik padahal `GetStatus` sudah `IDLE`. Setiap
+    pengambilan yang lebih cepat terjadi di tengah perjalanan, dan itu diam-diam
+    merusak sebagian besar pengukuran investigasi ini. Karena itu
+    `_settled_gray()` menunggu dua frame berturut-turut sama, bukan timer tetap.
+    (Lag yang sama dipakai untuk penanda PTZ ke detektor, jebakan #32.)
 
-22. **"The view is too high" was the mount, not the PTZ -- prove it before
-    moving anything.** Measured the vertical brightness in eight bands,
-    top->bottom: 142 166 167 154 142 131 121 112. The two brightest, most
-    uniform bands are the ceiling, and they filled the upper half of the frame.
-    Tilting down in 400 ms steps then moved that bias (top mean minus bottom
-    mean) only from 37.4 to 25.1 and it stopped changing from +1600 ms onward,
-    so the motor was already at its bottom limit. No amount of PTZ work could
-    fix it; the honest fix is to clip the top of the live picture (the
-    "Potong atas" button, 0/15/25/35/50%) while the recording keeps the full
-    frame, because it is a separate ffmpeg pipeline.
+22. **"Tampilan terlalu tinggi" itu pemasangan, bukan PTZ — buktikan dulu
+    sebelum menggerakkan apa pun.** Kecerahan vertikal dalam delapan pita, atas
+    ke bawah: 142 166 167 154 142 131 121 112. Dua pita paling terang dan rata
+    adalah langit-langit, dan mengisi separuh atas frame. Tilt ke bawah per
+    400 ms hanya menggeser bias itu (rata-rata atas dikurangi bawah) dari 37,4
+    ke 25,1 lalu berhenti berubah sejak +1600 ms, jadi motor sudah di batas
+    bawah. Tidak ada kerja PTZ yang bisa memperbaikinya; perbaikan jujurnya
+    memotong atas gambar live (tombol "Potong atas", 0/15/25/35/50%) sementara
+    rekaman tetap utuh karena pipeline ffmpeg-nya terpisah.
 
-23. **A click on an arrow must last longer than the motor's dead time.**
-    The panel sent `hold=1` on `pointerdown` and `stop` on `pointerup`, so a
-    normal click fired both back to back. Every ONVIF command has ~130 ms of
-    dead time before the motor starts, so the move was cancelled before it ever
-    began. Measured with that exact sequence the picture changed by 0.038
-    (noise); with the press held for a minimum 450 ms it changes by 0.81. This
-    is what "tidak mengikuti gerakan" actually was, and it is worth measuring
-    the stream first: the source was a healthy 1.2 s behind live with a fragment
-    every 100 ms, so nothing was wrong with the video at all.
+23. **Klik pada panah harus lebih lama dari dead time motor.** Panel mengirim
+    `hold=1` saat `pointerdown` dan `stop` saat `pointerup`, sehingga klik biasa
+    mengirim keduanya berturut-turut. Setiap perintah ONVIF punya dead time
+    ±130 ms, jadi gerakan dibatalkan sebelum sempat mulai. Dengan urutan itu
+    gambar berubah 0,038 (noise); dengan tekanan minimal 450 ms berubah 0,81.
+    Inilah "tidak mengikuti gerakan" yang sebenarnya — dan layak mengukur stream
+    dulu: sumbernya sehat, 1,2 detik di belakang live dengan satu fragmen tiap
+    100 ms, jadi videonya sama sekali tidak bermasalah.
 
-24. **Rewriting `innerHTML` deletes the wrapper someone else is styling.**
-    `startMse()` replaced `#vwrap`'s contents with a bare `<video>` and in doing
-    so removed the `#vclip` div that the "Potong atas" button applied its
-    transform to, so the button appeared to do nothing. Any code that rebuilds a
-    container must rebuild the wrappers inside it too, and apply the current
-    state afterwards. Also prefer a bottom-anchored `scale()` over a `clip-path`
-    for this: clipping the top leaves a black band, scaling keeps every pixel of
-    the remaining scene undistorted.
+24. **Menulis ulang `innerHTML` menghapus wrapper yang sedang di-style kode
+    lain.** `startMse()` mengganti isi `#vwrap` dengan `<video>` polos dan ikut
+    menghapus div `#vclip` tempat tombol "Potong atas" memasang transform-nya,
+    sehingga tombol tampak tidak berfungsi. Kode yang membangun ulang sebuah
+    container harus membangun ulang wrapper di dalamnya dan menerapkan state
+    saat itu setelahnya. Untuk ini pakai `scale()` yang berjangkar di bawah,
+    bukan `clip-path`: memotong atas meninggalkan pita hitam, scale menjaga
+    sisa adegan tetap utuh tanpa distorsi.
 
-25. **Trimming 2 s behind the playhead emptied the whole SourceBuffer, and that
-    was the black-then-grey picture.** This one cost the most because every
-    obvious suspect measured clean: the source was 1.2 s behind live, go2rtc
-    sent one init segment with zero timebase jumps and lost 0.00 s of media in
-    90 s, and the real `avcC` bytes were exactly `profile_idc=100`,
-    `level_idc=41` -- matching the announced `avc1.640029`. The fault was in the
-    player. Instrumenting `SourceBuffer.prototype.remove` in Chrome showed:
+25. **Memangkas 2 detik di belakang playhead mengosongkan seluruh
+    SourceBuffer, dan itulah gambar hitam-lalu-abu.** Ini yang paling mahal,
+    karena setiap tersangka yang jelas terukur bersih: sumber 1,2 detik di
+    belakang live, go2rtc mengirim satu init segment tanpa lompatan timebase
+    dan kehilangan 0,00 detik media dalam 90 detik, dan byte `avcC` yang nyata
+    persis `profile_idc=100`, `level_idc=41` — cocok dengan `avc1.640029` yang
+    diumumkan. Kesalahannya di player. Instrumentasi
+    `SourceBuffer.prototype.remove` di Chrome menunjukkan:
 
         remove:CALL  s=0 e=6.61  before [[0, 8.8]]  currentTime 8.61
-        remove:DONE             after  []            <- entire buffer gone
+        remove:DONE             after  []            <- seluruh buffer hilang
 
-    After that the clock sat at 8.77 with `readyState 2` while fragments kept
-    arriving from 9.9 onward -- stranded in a hole it can never bridge -- until
-    the watchdog reconnected, which rebuilds the timeline and shows black then
-    grey. Rule: trim only for a genuinely huge backlog (a backgrounded tab),
-    cut far behind the playhead, and afterwards verify the clock is still inside
-    a buffered range, jumping it to the surviving range if not. A stuck clock in
-    front of buffered data is a stranded playhead, not a dead socket: rescue it
-    in place instead of reconnecting.
+    Setelah itu jam diam di 8,77 dengan `readyState 2` sementara fragmen terus
+    datang dari 9,9 — terdampar di lubang yang tak bisa dijembatani — sampai
+    watchdog menyambung ulang, membangun ulang timeline dan menampilkan hitam
+    lalu abu. Aturannya: pangkas hanya untuk backlog yang benar-benar besar (tab
+    di latar), potong jauh di belakang playhead, lalu pastikan jam masih di
+    dalam rentang ter-buffer, dan lompatkan ke rentang yang tersisa bila tidak.
+    Jam yang macet di depan data ter-buffer adalah playhead terdampar, bukan
+    socket mati: selamatkan di tempat, jangan menyambung ulang.
 
 26. **Listrik mati meninggalkan segmen yang tidak akan pernah bisa diputar.**
     MP4 baru bisa dibaca setelah ffmpeg menulis trailer (`moov`); sampai saat

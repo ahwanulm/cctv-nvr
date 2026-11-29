@@ -716,6 +716,37 @@ def panel_html():
 
 MANUAL_MARK = "/opt/cctv/manual-record"
 
+# Areas the motion detector ignores; motion.py re-reads the file on change.
+ZONES_FILE = os.environ.get("MOTION_ZONES", "/opt/cctv/motion_zones.json")
+MAX_ZONES = 20
+
+
+def read_zones():
+    try:
+        with open(ZONES_FILE, "r", encoding="utf-8") as fh:
+            return json.load(fh).get("ignore", [])
+    except (OSError, ValueError):
+        return []
+
+
+def write_zones(rects):
+    """Validate [[x0,y0,x1,y1], ...] in 0..1 and store them atomically."""
+    if not isinstance(rects, list) or len(rects) > MAX_ZONES:
+        raise ValueError(f"maksimal {MAX_ZONES} zona")
+    out = []
+    for r in rects:
+        if not isinstance(r, list) or len(r) != 4:
+            raise ValueError("setiap zona harus [x0, y0, x1, y1]")
+        x0, y0, x1, y1 = (round(min(1.0, max(0.0, float(v))), 4) for v in r)
+        if x1 - x0 < 0.01 or y1 - y0 < 0.01:
+            continue                       # a click, not a rectangle
+        out.append([x0, y0, x1, y1])
+    tmp = ZONES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"ignore": out}, fh)
+    os.replace(tmp, ZONES_FILE)
+    return out
+
 
 def safe_join(base, rel):
     """``base/rel`` if it really lies inside ``base`` (symlinks resolved).
@@ -956,6 +987,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/days":
             return self._send(200, json.dumps({"items": days_list()}))
 
+        if path == "/api/motion/zones":
+            return self._send(200, json.dumps({"ignore": read_zones()}))
+
         if path == "/api/events":
             limit = qint("limit", 20, 1, 2000)
             return self._send(200, json.dumps(
@@ -1082,6 +1116,19 @@ class Handler(BaseHTTPRequestHandler):
                                                "home/save", "home/status"]}))
             return self._send(200, json.dumps(
                 ptz(d, action="hold" if hold else "start", speed=speed, ms=ms)))
+
+        if path == "/api/motion/zones":
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 16384:
+                    raise ValueError("terlalu besar")
+                body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+                zones = write_zones(body.get("ignore", []))
+            except (ValueError, TypeError, AttributeError) as e:
+                return self._send(400, json.dumps({"ok": False, "error": f"zona tidak valid: {e}"}))
+            except OSError as e:
+                return self._send(500, json.dumps({"ok": False, "error": str(e)[:120]}))
+            return self._send(200, json.dumps({"ok": True, "ignore": zones}))
 
         if path == "/api/snapshot":
             name = take_snapshot()

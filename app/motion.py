@@ -179,6 +179,44 @@ except ImportError:      # pragma: no cover - plain-python fallback
     np = None
 
 
+# --- zones -------------------------------------------------------------------
+# Rectangles the detector ignores (a TV, a window with moving trees, a mirror),
+# drawn in the panel and stored as fractions of the frame:
+#     {"ignore": [[x0, y0, x1, y1], ...]}      0..1, top-left origin
+# Ratios stay relative to the WHOLE frame, so TRIG/MIN_FILL keep their
+# calibrated meaning: a person is the same number of pixels with or without a
+# zone elsewhere. The file is re-read when it changes; no restart needed.
+ZONES_FILE = os.environ.get("MOTION_ZONES", "/opt/cctv/motion_zones.json")
+
+
+def load_zones(path=ZONES_FILE):
+    """List of (x0, y0, x1, y1) fractions, or [] when absent/invalid."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        out = []
+        for r in d.get("ignore", []):
+            x0, y0, x1, y1 = (min(1.0, max(0.0, float(v))) for v in r)
+            if x1 > x0 and y1 > y0:
+                out.append((x0, y0, x1, y1))
+        return out
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def zone_mask(zones, w=W, h=H):
+    """bytearray of w*h: 1 = watched, 0 = ignored. None when nothing ignored."""
+    if not zones:
+        return None
+    m = bytearray(b"\x01" * (w * h))
+    for x0, y0, x1, y1 in zones:
+        c0, c1 = int(x0 * w), min(w, int(round(x1 * w)))
+        r0, r1 = int(y0 * h), min(h, int(round(y1 * h)))
+        for y in range(r0, r1):
+            m[y * w + c0:y * w + c1] = b"\x00" * (c1 - c0)
+    return m
+
+
 def ptz_busy():
     try:
         with open(PTZ_BUSY, "r", encoding="utf-8") as fh:
@@ -343,6 +381,36 @@ class Detector:
         self.last_good = seed_reference()
         self.evidence_lock = threading.Lock()
         self.ring = None
+        self.mask = None          # bytearray, 1 = watched (see zone_mask)
+        self.mask_np = None
+        self._zones_key = None
+        self._zones_checked = 0.0
+        self.refresh_zones(force=True)
+
+    def refresh_zones(self, force=False):
+        """Pick up zone edits from the panel, checked at most every 3 s."""
+        now = time.time()
+        if not force and now - self._zones_checked < 3:
+            return
+        self._zones_checked = now
+        try:
+            st = os.stat(ZONES_FILE)
+            key = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            key = None
+        if key == self._zones_key and not force:
+            return
+        self._zones_key = key
+        zones = load_zones() if key else []
+        self.mask = zone_mask(zones, self.W, self.H)
+        self.mask_np = (np.frombuffer(bytes(self.mask), np.uint8).astype(bool)
+                        if (self.mask is not None and np is not None) else None)
+        # a new mask changes every ratio: start the baseline and evidence over
+        self.recent.clear()
+        self.hits.clear()
+        self.strong_hits.clear()
+        log(f"zona diabaikan: {len(zones)}"
+            + (f" ({100 - 100 * sum(self.mask) // len(self.mask)}% frame)" if self.mask else ""))
 
     # ---------------------------------------------------------------- ffmpeg
     def start(self):
@@ -472,6 +540,8 @@ class Detector:
             # cost ~19 % of a core at 10 fps (measured), this costs well under 1 %.
             d = np.abs(np.frombuffer(a, np.uint8).astype(np.int16)
                        - np.frombuffer(b, np.uint8).astype(np.int16)) > DELTA
+            if self.mask_np is not None:
+                d &= self.mask_np
             n = int(d.sum())
             if n == 0:
                 return 0.0, 0.0
@@ -483,8 +553,9 @@ class Detector:
         n = 0
         xmin, xmax = W, -1
         ymin, ymax = H, -1
+        mask = self.mask
         for i, (x, y) in enumerate(zip(a, b)):
-            if x - y > DELTA or y - x > DELTA:
+            if (x - y > DELTA or y - x > DELTA) and (mask is None or mask[i]):
                 n += 1
                 px, py = i % W, i // W
                 if px < xmin:
@@ -638,6 +709,7 @@ class Detector:
             self.last_frame = now
             self.frames += 1
 
+            self.refresh_zones()
             if self.prev is not None:
                 r, fill = self.ratio_spread(self.prev, buf)
                 if self.warmup_left > 0:
