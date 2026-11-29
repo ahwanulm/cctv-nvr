@@ -54,7 +54,10 @@ if [[ -n "${PUBLIC_HOST:-}" ]]; then
   log "updating nginx vhost for $PUBLIC_HOST"
   sed "s|cctv.example.com|$PUBLIC_HOST|" "$REPO_DIR/conf/nginx-cctv.conf" |
     ssh "${SSH_OPTS[@]}" "$HOST" \
-      "f=/etc/nginx/sites-available/$PUBLIC_HOST.conf; cp -a \$f \$f.bak 2>/dev/null || true;
+      "f=/etc/nginx/sites-available/$PUBLIC_HOST.conf;
+       # an older install named it without .conf: update that one, the enabled one
+       [ -e /etc/nginx/sites-available/$PUBLIC_HOST ] && f=/etc/nginx/sites-available/$PUBLIC_HOST;
+       cp -a \$f \$f.bak 2>/dev/null || true;
        cat > \$f && if nginx -t 2>/dev/null; then systemctl reload nginx;
        else echo '  nginx -t FAILED, restoring the old vhost' >&2; cp -a \$f.bak \$f; fi"
 fi
