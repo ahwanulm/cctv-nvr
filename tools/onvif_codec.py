@@ -6,13 +6,22 @@ Run on the box (it reads CAM_IP/CAM_USER/CAM_PASS from the environment):
     python3 onvif_codec.py show            # current settings + H264 profiles offered
     python3 onvif_codec.py set H264        # back up current XML, then switch
     python3 onvif_codec.py restore         # put the backed-up XML back
+    python3 onvif_codec.py gop 2           # keyframe every 2 s on both encoders
+    python3 onvif_codec.py restore /opt/cctv/backup/encoder-config-<ts>.xml
 
-Only Encoding (and the H.264 profile) changes; size, rate, bitrate and GOP are
-kept exactly as the camera had them.
+``set`` changes only Encoding (and the H.264 profile); size, rate, bitrate and
+GOP are kept exactly as the camera had them.
+
+``gop`` changes only GovLength, to <seconds> x the encoder's frame rate, after
+saving the current XML to a timestamped backup. Why: a browser can start a
+live picture only at a keyframe, and at the camera's default (one every 4 s,
+measured) switching to this camera in the panel waited 2 s on average and up
+to 4 s for the first picture. More keyframes cost bitrate at the same quality.
 """
 import os
 import re
 import sys
+import time
 
 sys.path.insert(0, "/opt/cctv")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
@@ -32,7 +41,23 @@ def configs():
 def summary(blk):
     g = lambda t: (re.search(rf"<tt:{t}>([^<]+)", blk) or [None, "?"])[1]
     prof = re.search(r'Profile="([^"]+)"', blk)
-    return f"{g('Encoding')} {g('Width')}x{g('Height')} profile={prof.group(1) if prof else '-'}"
+    gov = re.search(r'GovLength="(\d+)"', blk) or re.search(r"<tt:GovLength>(\d+)", blk)
+    fps = re.search(r'FrameRateLimit="([\d.]+)"', blk) or re.search(r"<tt:FrameRateLimit>([\d.]+)", blk)
+    br = re.search(r'BitrateLimit="(\d+)"', blk) or re.search(r"<tt:BitrateLimit>(\d+)", blk)
+    return (f"{g('Encoding')} {g('Width')}x{g('Height')} profile={prof.group(1) if prof else '-'} "
+            f"fps={fps.group(1) if fps else '?'} gop={gov.group(1) if gov else '?'} "
+            f"bitrate={br.group(1) if br else '?'}")
+
+
+def gov_ranges():
+    """[(min, max)] per encoder option set, as the camera advertises them."""
+    y = o.soap(URL, f"<tr2:GetVideoEncoderConfigurationOptions {NS}/>")
+    out = []
+    for blk in re.findall(r"<tr2:Options[^>]*>.*?</tr2:Options>", y, re.S):
+        m = re.search(r'GovLengthRange="([^"]+)"', blk) or re.search(r"<tt:GovLengthRange>([^<]+)", blk)
+        enc = re.search(r"<tt:Encoding>([^<]+)", blk)
+        out.append((enc.group(1) if enc else "?", m.group(1) if m else "?"))
+    return out
 
 
 def h264_profiles():
@@ -55,6 +80,28 @@ if cmd == "show":
     for b in configs():
         print(re.search(r'token="([^"]+)"', b).group(1), summary(b))
     print("H264 profiles offered:", h264_profiles())
+    print("GovLength ranges:", gov_ranges())
+elif cmd == "gop":
+    secs = float(sys.argv[2])
+    blks = configs()
+    path = time.strftime("/opt/cctv/backup/encoder-config-%Y%m%d-%H%M%S.xml")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        fh.write("\n<!--split-->\n".join(blks))
+    print("backup ->", path)
+    for b in blks:
+        fps = re.search(r'FrameRateLimit="([\d.]+)"', b) or re.search(r"<tt:FrameRateLimit>([\d.]+)", b)
+        if not fps:
+            print("skip (no frame rate):", summary(b))
+            continue
+        gov = max(1, int(round(float(fps.group(1)) * secs)))
+        if 'GovLength="' in b:
+            nb = re.sub(r'GovLength="\d+"', f'GovLength="{gov}"', b)
+        else:
+            nb = re.sub(r"<tt:GovLength>\d+</tt:GovLength>", f"<tt:GovLength>{gov}</tt:GovLength>", b)
+        put(nb)
+    for b in configs():
+        print("now", re.search(r'token="([^"]+)"', b).group(1), summary(b))
 elif cmd == "set":
     want = sys.argv[2]
     blks = configs()
@@ -74,7 +121,8 @@ elif cmd == "set":
     for b in configs():
         print("now", re.search(r'token="([^"]+)"', b).group(1), summary(b))
 elif cmd == "restore":
-    for b in open(BACKUP).read().split("\n<!--split-->\n"):
+    src = sys.argv[2] if len(sys.argv) > 2 else BACKUP
+    for b in open(src).read().split("\n<!--split-->\n"):
         put(b)
     for b in configs():
         print("restored", re.search(r'token="([^"]+)"', b).group(1), summary(b))

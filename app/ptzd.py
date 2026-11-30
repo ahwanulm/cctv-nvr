@@ -164,6 +164,27 @@ TRACK_DEAD_X = 0.15        # |offset| from centre that needs no move (of width)
 TRACK_DEAD_Y = 0.25
 TRACK_MIN_MS = 200                                   # <~130 ms is dead time (README #20/#23)
 TRACK_MAX_MS = int(os.environ.get("PTZ_TRACK_MAX_MS", "1500"))
+# "step": turn a computed amount, stop, look again (fast motor: the H6C).
+# "continuous": keep turning while re-detecting, stop when centred (slow
+# motor: the V380). See _track_follow.
+TRACK_MODE = os.environ.get("PTZ_TRACK_MODE", "step")
+TRACK_SPEED = float(os.environ.get("PTZ_TRACK_SPEED", "5"))
+TRACK_CHECK_S = 0.3        # continuous: between checks while turning
+TRACK_STOP_X = 0.07        # continuous: stop once this close to the centre
+TRACK_STOP_Y = 0.12
+TRACK_RUN_MAX_S = 15.0     # continuous: re-plan after this long in one direction
+TRACK_RUN_LOST_S = 1.2     # continuous: stop when the person is gone this long
+TRACK_SETTLE_S = 0.8       # continuous: let the picture catch up after a stop
+# continuous: how old the picture a decision is made on really is (reader
+# lag ~0.6 s + detection ~0.3 s + the check interval). The stop is decided on
+# where the person WILL be after this long, from how fast they moved across
+# the picture during the run. Deciding on where they were made the V380
+# swing left-right for a minute (30 Nov 14:17-14:19): it stopped at x=0.42,
+# kept turning ~0.2 of the frame, and the next look said "go back".
+TRACK_LEAD_S = float(os.environ.get("PTZ_TRACK_LEAD_S", "1.0"))
+TRACK_REVERSE_S = 4.0      # continuous: right after a stop, turning back...
+TRACK_REVERSE_X = 0.25     # ...needs the person this far off-centre (damping)
+TRACK_REVERSE_Y = 0.32
 TRACK_LOST_S = 6.0         # s without a person end a session
 TRACK_CONF = float(os.environ.get("PTZ_TRACK_CONF", "0.40"))   # to MOVE the camera
 TRACK_MAX_AREA = 0.5       # a "person" covering half the frame is not one to follow
@@ -1101,8 +1122,13 @@ class FrameReader:
 reader = FrameReader()
 
 
-def _track_step(p, boxes=None):
-    """One check-and-turn. Returns True if a person was seen.
+def _box_area(q):
+    b = q["box"]
+    return (b[2] - b[0]) * (b[3] - b[1])
+
+
+def _track_target(p, boxes=None, wait_s=6.0):
+    """The person to follow right now: (score, cx, cy), or None.
 
     `boxes` lets the first step of a session act at once on what motion.py
     already found, instead of waiting for the reader's first frame.
@@ -1113,7 +1139,7 @@ def _track_step(p, boxes=None):
     else:
         reader.start()
         frame = None
-        t_end = time.time() + 6            # the first frame needs a keyframe
+        t_end = time.time() + wait_s       # the first frame needs a keyframe
         while frame is None and time.time() < t_end:
             frame = reader.latest()
             if frame is None:
@@ -1121,30 +1147,143 @@ def _track_step(p, boxes=None):
         try:
             if frame is not None:
                 persons = person_det.detect_bgr(frame)
-            else:                           # reader not delivering: old path
+            elif wait_s >= 1.0:             # reader not delivering: old path
                 shutil.copyfile(HOME_CURRENT, TRACK_TMP)
                 persons = person_det.detect(TRACK_TMP)
+            else:
+                return None
         except Exception as e:
             log(f"ikuti: deteksi gagal ({str(e)[:80]})")
-            return False
+            return None
     # Only confident, plausible people move the camera. Measured failure on
     # 29 Nov 22:28: an IR-night false positive (score 0.195) whose box covered
     # the WHOLE frame (y centre 0.87) made the tracker tilt "down" 30 times.
     # Labels in the feed keep the low 0.18 threshold; turning the camera
     # needs TRACK_CONF.
-    def area(q):
-        b = q["box"]
-        return (b[2] - b[0]) * (b[3] - b[1])
     persons = [q for q in persons if q.get("score", 0) >= TRACK_CONF
-               and area(q) <= TRACK_MAX_AREA and (q["box"][2] - q["box"][0]) <= 0.9]
+               and _box_area(q) <= TRACK_MAX_AREA and (q["box"][2] - q["box"][0]) <= 0.9]
     if not persons:
-        return False
+        return None
     # the largest box is the nearest person; on ties the most certain one
-    tgt = max(persons, key=lambda q: (round(area(q), 2), q["score"]))
+    tgt = max(persons, key=lambda q: (round(_box_area(q), 2), q["score"]))
     b = tgt["box"]
     cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
     p.track_last_person = time.time()
     p.track_target = {"box": b, "score": tgt["score"], "at": time.strftime("%H:%M:%S")}
+    return tgt["score"], cx, cy
+
+
+def _reader_gray():
+    """The reader's newest frame as HOME_W x HOME_H grey, for _shift()."""
+    f = reader.latest(max_age=1.0)
+    if f is None or np is None:
+        return None
+    g = f.mean(axis=2)
+    ys = (np.arange(HOME_H) * f.shape[0] / HOME_H).astype(int)
+    xs = (np.arange(HOME_W) * f.shape[1] / HOME_W).astype(int)
+    return g[ys][:, xs].astype(np.uint8).tobytes()
+
+
+def _track_follow(p, boxes=None):
+    """Continuous follow, for a slow motor. Returns True if a person was seen.
+
+    The step mode (_track_step) turns a computed amount, stops, waits for the
+    picture and looks again. On the V380 -- ~18 s of pan for one frame width
+    -- a step is 2-5 s of motor plus the wait, so a correction came every
+    4-10 s (measured 30 Nov, 14:03) and the camera lagged behind anyone who
+    kept walking. Here the motor keeps running (a renewed hold, like a held
+    button) while the person is re-detected every TRACK_CHECK_S, and stops as
+    soon as they are back inside TRACK_STOP_X/Y of the centre. The reader
+    sees a move ~0.6 s after the command (measured), which at this motor
+    speed is ~3 % of the frame: the hysteresis between the start threshold
+    (TRACK_DEAD_*) and the stop threshold absorbs that without overshoot.
+    """
+    found = _track_target(p, boxes)
+    if found is None:
+        return False
+    score, cx, cy = found
+    ex, ey = cx - 0.5, cy - 0.5
+    pan = "right" if ex > 0 else "left"
+    tilt = "down" if ey > 0 else "up"
+    # damping: turning straight back after a stop needs a clearer reason
+    opposite = {"left": "right", "right": "left", "up": "down", "down": "up"}
+    last_dir, last_at = getattr(p, "track_last_stop", (None, 0.0))
+    recent = time.time() - last_at < TRACK_REVERSE_S
+    dead_x = TRACK_REVERSE_X if recent and opposite.get(last_dir) == pan else TRACK_DEAD_X
+    dead_y = TRACK_REVERSE_Y if recent and opposite.get(last_dir) == tilt else TRACK_DEAD_Y
+    if abs(ex) > dead_x and pan not in p.track_blocked:
+        direction, axis, stop_at = pan, 0, TRACK_STOP_X
+    elif abs(ey) > dead_y and tilt not in p.track_blocked:
+        direction, axis, stop_at = tilt, 1, TRACK_STOP_Y
+    else:
+        return True                     # centred, or every useful way is blocked
+    sign = 1 if direction in ("right", "down") else -1
+    e0 = e_last = ((cx, cy)[axis] - 0.5) * sign      # how far off-centre, this way
+    samples = [(time.time(), e0)]       # (when seen, offset) during this run
+    before = _reader_gray()
+    r = p.move(direction, TRACK_SPEED, hold=True, auto=True)
+    if not r.get("ok"):
+        return True
+    p.track_moved = True
+    t0 = last_seen = time.time()
+    log(f"ikuti: orang di x={cx:.2f} y={cy:.2f} (skor {score:.2f}) -> {direction} (terus)")
+    why = "batas waktu"
+    try:
+        while time.time() - t0 < TRACK_RUN_MAX_S:
+            time.sleep(TRACK_CHECK_S)
+            if (p.homing or not p.held or p.held[0] != direction
+                    or not track_cfg().get("enabled")
+                    or time.time() - p.manual_at < MANUAL_PAUSE):
+                why = "dihentikan"
+                break
+            found = _track_target(p, wait_s=0.5)
+            if found is None:
+                if time.time() - last_seen > TRACK_RUN_LOST_S:
+                    why = "orang hilang"
+                    break
+                p.move(direction, TRACK_SPEED, hold=True, auto=True)   # renew the lease
+                continue
+            last_seen = now = time.time()
+            _, cx, cy = found
+            e = e_last = ((cx, cy)[axis] - 0.5) * sign
+            samples.append((now, e))
+            # how fast the person closes in on the centre (fraction of the
+            # frame per second), over the last ~1.5 s of this run
+            old = [s for s in samples if now - s[0] <= 1.5]
+            ta, ea = old[0] if len(old) >= 2 else samples[0]
+            rate = max(0.0, (ea - e) / (now - ta)) if now - ta >= 0.4 else 0.0
+            if e - rate * TRACK_LEAD_S < stop_at:
+                why = f"di tengah (x={cx:.2f} y={cy:.2f}, laju {rate:.2f}/s)"
+                break
+            p.move(direction, TRACK_SPEED, hold=True, auto=True)
+    finally:
+        ran = time.time() - t0
+        if p.held and p.held[0] == direction:
+            p.stop()                    # logs the run in the "Depan" ledger
+        p.track_last_stop = (direction, time.time())
+    log(f"ikuti: {direction} berhenti setelah {ran:.1f} s ({why})")
+    # At a motor limit the hold is accepted but nothing turns. The ledger
+    # entry is dropped by _check_effect (ring photo); the tracker must also
+    # stop pushing that way for this session. Both signs must agree: the
+    # scene did not shift AND the person got no closer to the centre. The
+    # shift alone misreads a plain wall (a real 2 s pan measured 2 px there).
+    time.sleep(TRACK_SETTLE_S)
+    after = _reader_gray()
+    if before is not None and after is not None and ran >= 1.5:
+        dx, dy = p._shift(before, after)
+        if max(abs(dx), abs(dy)) <= NO_EFFECT_PX and e0 - e_last < TRACK_NO_EFFECT:
+            p.track_blocked.add(direction)
+            log(f"ikuti: {direction} tidak mengubah gambar (batas motor?), arah ini dihentikan")
+    return True
+
+
+def _track_step(p, boxes=None):
+    """One check-and-turn. Returns True if a person was seen."""
+    found = _track_target(p, boxes)
+    if found is None:
+        return False
+    score, cx, cy = found
+    tgt = {"score": score}
 
     # Did the previous move do anything? At a motor limit the command is
     # accepted but nothing turns, so the person stays put in the picture:
@@ -1242,7 +1381,8 @@ def track_loop(p):
                 if (not cfg.get("enabled") or p.homing
                         or time.time() - p.manual_at < MANUAL_PAUSE):
                     break
-                if _track_step(p, boxes):
+                step = _track_follow if TRACK_MODE == "continuous" else _track_step
+                if step(p, boxes):
                     seen_at = time.time()
                 else:
                     time.sleep(0.4)
