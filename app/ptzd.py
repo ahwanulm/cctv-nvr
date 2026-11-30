@@ -77,7 +77,16 @@ MAX_MOVE_MS = 8000
 # hold dropped to IDLE at 0.6 s, 6.4 s and 8.2 s while the button was still
 # down). Re-sending the same ContinuousMove keeps it running, which is what makes
 # press-and-hold feel continuous instead of stuttering.
-HOLD_KEEPALIVE_S = 0.5
+#
+# The V380 (macro-video firmware) needs this far more: one ContinuousMove
+# barely moves it (2 px of 160, measured 30 Nov), re-sent every 0.5 s it
+# moves jerkily and then keeps going ~2 s after a Stop, and only re-sent
+# every 0.25 s does it pan smoothly (~0.43 of the frame per second, whatever
+# the speed value) and stop when told. So the interval is per camera, and
+# PTZ_TIMED_KEEPALIVE=1 makes timed moves (taps, tracking steps, the "Depan"
+# replay) re-send too instead of sending one command and a Stop.
+HOLD_KEEPALIVE_S = float(os.environ.get("PTZ_HOLD_KEEPALIVE_S", "0.5"))
+TIMED_KEEPALIVE = os.environ.get("PTZ_TIMED_KEEPALIVE", "0") == "1"
 RECONNECT_SECS = 5.0
 
 # ---------------------------------------------------------------- home lock
@@ -181,10 +190,20 @@ TRACK_SETTLE_S = 0.8       # continuous: let the picture catch up after a stop
 # the picture during the run. Deciding on where they were made the V380
 # swing left-right for a minute (30 Nov 14:17-14:19): it stopped at x=0.42,
 # kept turning ~0.2 of the frame, and the next look said "go back".
-TRACK_LEAD_S = float(os.environ.get("PTZ_TRACK_LEAD_S", "1.0"))
-TRACK_REVERSE_S = 4.0      # continuous: right after a stop, turning back...
-TRACK_REVERSE_X = 0.25     # ...needs the person this far off-centre (damping)
-TRACK_REVERSE_Y = 0.32
+#
+# Second round, same afternoon (14:33): with a 1.0 s lead it still swung,
+# every 4-6 s. After the stop decision the picture kept moving 0.2-0.3 of
+# the frame (~1.5 s of motor), and the rate itself was measured too low
+# (0.10/s against ~0.17/s) because the first ~0.7 s of a run -- the motor
+# turning but the picture not yet showing it -- was counted. Now: samples
+# from that first TRACK_VIS_S are not used for the rate; until there are
+# usable ones the known motor speed (PTZ_TRACK_FULL_*_MS) stands in; the
+# lead is 1.5 s; and damping covers 8 s.
+TRACK_LEAD_S = float(os.environ.get("PTZ_TRACK_LEAD_S", "1.5"))
+TRACK_VIS_S = 0.7          # continuous: a run's first picture change shows after this
+TRACK_REVERSE_S = 8.0      # continuous: after a stop, turning back...
+TRACK_REVERSE_X = 0.28     # ...needs the person this far off-centre (damping)
+TRACK_REVERSE_Y = 0.34
 TRACK_LOST_S = 6.0         # s without a person end a session
 TRACK_CONF = float(os.environ.get("PTZ_TRACK_CONF", "0.40"))   # to MOVE the camera
 TRACK_MAX_AREA = 0.5       # a "person" covering half the frame is not one to follow
@@ -303,6 +322,7 @@ class Ptz:
                 log("hold: sewa habis, berhenti")
                 self.stop()
                 return
+            self._keepalive_stop()          # a timed move's re-sends (TIMED_KEEPALIVE)
             try:
                 self.call(lambda c: c.stop())
                 log("auto-stop")
@@ -792,15 +812,10 @@ class Ptz:
                 chunk = min(ms, MAX_MOVE_MS)
                 mark_busy(chunk / 1000.0)
                 try:
-                    self.call(lambda c: c.move_dir(opposite[direction], speed))
+                    self._run_for(opposite[direction], speed, chunk / 1000.0)
                 except Exception as e:
                     log(f"home: replay gagal ({str(e)[:80]})")
                     return done
-                time.sleep(chunk / 1000.0)
-                try:
-                    self.call(lambda c: c.stop())
-                except Exception:
-                    pass
                 self._wait_motor(max_s=15)
                 ms -= chunk
             done += 1
@@ -984,17 +999,35 @@ class Ptz:
             raise Aborted()
         mark_busy(ms / 1000.0)
         try:
-            self.call(lambda c: c.move_dir(direction, HOME_SPEED))
+            self._run_for(direction, HOME_SPEED, max(0.12, ms / 1000.0))
         except Exception:
             return False
-        time.sleep(max(0.12, ms / 1000.0))
+        self._wait_motor(max_s=12)
+        self._ledger_add(direction, ms)
+        return True
+
+    def _run_for(self, direction, speed, seconds):
+        """Turn for `seconds`, then Stop (blocking). Raises on a failed start.
+
+        With TIMED_KEEPALIVE the move is re-sent every HOLD_KEEPALIVE_S
+        meanwhile: on the V380 a single command and a Stop moves ~2 px.
+        """
+        self.call(lambda c: c.move_dir(direction, speed))
+        end = time.time() + seconds
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                break
+            time.sleep(min(left, HOLD_KEEPALIVE_S) if TIMED_KEEPALIVE else left)
+            if TIMED_KEEPALIVE and end - time.time() > 0.02:
+                try:
+                    self.call(lambda c: c.move_dir(direction, speed))
+                except Exception:
+                    pass
         try:
             self.call(lambda c: c.stop())
         except Exception:
             pass
-        self._wait_motor(max_s=12)
-        self._ledger_add(direction, ms)
-        return True
 
     def move(self, direction, speed=5.0, ms=None, hold=False, auto=False):
         if not auto:
@@ -1049,6 +1082,10 @@ class Ptz:
             ms = 400
         self._keepalive_stop()
         ms = max(50, min(int(ms), MAX_MOVE_MS))
+        if TIMED_KEEPALIVE:
+            # this camera needs the move re-sent to keep turning (see
+            # HOLD_KEEPALIVE_S); the auto-stop below ends the re-sends
+            self._keepalive_start(direction, speed)
         self._arm(ms)
         self.last_move_end = time.time() + ms / 1000.0
         # Remember it, so "home" can mirror it. A hold's real duration is not
@@ -1220,6 +1257,8 @@ def _track_follow(p, boxes=None):
     sign = 1 if direction in ("right", "down") else -1
     e0 = e_last = ((cx, cy)[axis] - 0.5) * sign      # how far off-centre, this way
     samples = [(time.time(), e0)]       # (when seen, offset) during this run
+    # fraction of the frame per second the motor turns on this axis
+    prior = 1000.0 / (TRACK_FULL_PAN_MS if axis == 0 else TRACK_FULL_TILT_MS)
     before = _reader_gray()
     r = p.move(direction, TRACK_SPEED, hold=True, auto=True)
     if not r.get("ok"):
@@ -1248,10 +1287,14 @@ def _track_follow(p, boxes=None):
             e = e_last = ((cx, cy)[axis] - 0.5) * sign
             samples.append((now, e))
             # how fast the person closes in on the centre (fraction of the
-            # frame per second), over the last ~1.5 s of this run
-            old = [s for s in samples if now - s[0] <= 1.5]
-            ta, ea = old[0] if len(old) >= 2 else samples[0]
-            rate = max(0.0, (ea - e) / (now - ta)) if now - ta >= 0.4 else 0.0
+            # frame per second): from samples taken once the picture shows
+            # the turn, over the last ~1.5 s; before that, the motor's known
+            # speed for this axis
+            vis = [s for s in samples if s[0] - t0 >= TRACK_VIS_S and now - s[0] <= 1.5]
+            if len(vis) >= 2 and vis[-1][0] - vis[0][0] >= 0.4:
+                rate = max(0.0, (vis[0][1] - vis[-1][1]) / (vis[-1][0] - vis[0][0]))
+            else:
+                rate = prior
             if e - rate * TRACK_LEAD_S < stop_at:
                 why = f"di tengah (x={cx:.2f} y={cy:.2f}, laju {rate:.2f}/s)"
                 break

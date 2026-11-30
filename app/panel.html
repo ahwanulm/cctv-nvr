@@ -64,6 +64,19 @@ main.main{flex:999 1 640px;min-width:0;margin:14px 0;padding:18px 22px 14px;bord
 .camseg button{display:inline-flex;align-items:center;gap:7px;min-height:34px;padding:0 13px;border:0;border-radius:999px;
   background:transparent;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
 .camseg button.on{background:var(--inv-bg);color:var(--inv-ink);font-weight:700}
+.pill.light.on{background:var(--inv-bg);color:var(--inv-ink)}
+
+/* ---- split cam: every camera live at once --------------------------------- */
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.tile{position:relative;aspect-ratio:16/9;border-radius:16px;overflow:hidden;background:#000;color:#fff;
+  border:0;padding:0;cursor:pointer;font:inherit;text-align:left}
+.tile .tv,.tile video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block;background:#000}
+.tile .tn{position:absolute;left:10px;bottom:8px;display:inline-flex;align-items:center;gap:7px;padding:4px 10px;
+  border-radius:8px;background:rgba(0,0,0,.55);font-size:12px;font-weight:700}
+.tile .tl{position:absolute;left:10px;top:8px;padding:2px 8px;border-radius:6px;background:var(--rec);font-size:11px;font-weight:800}
+.tile.on{outline:3px solid var(--accent);outline-offset:-3px}
+.tile:hover .tn{background:rgba(0,0,0,.75)}
+.tile .tmsg{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-size:12px;opacity:.8}
 
 /* ---- stage --------------------------------------------------------------- */
 .stage{position:relative;aspect-ratio:16/9;border-radius:16px;overflow:hidden;background:#000;color:#fff}
@@ -242,6 +255,7 @@ dialog.wide{width:min(900px,96vw)}
   .ptz{grid-template-columns:repeat(3,38px);gap:3px;padding:5px;right:8px;bottom:8px}
   .ptz button{width:38px;height:38px}
   .ptz .save,.ptz-state{display:none}
+  .grid{grid-template-columns:1fr}
   .logo{max-width:none}
   .tr-ov .ovb{width:36px;height:36px}
   .pc .t,.pc .end{min-width:0}
@@ -270,6 +284,9 @@ dialog.wide{width:min(900px,96vw)}
       <span class="ml"></span>
       <button type="button" class="pill warn" id="warnChip" hidden onclick="openSys()"></button>
       <div class="camseg" id="camSeg" role="group" aria-label="Pilih kamera" hidden></div>
+      <button type="button" class="pill light" id="gridBtn" hidden onclick="setView(S.view === 'grid' ? 'single' : 'grid')"
+        aria-pressed="false" title="tampilkan semua kamera sekaligus (split cam)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>Semua kamera</button>
       <span class="pill light" id="camChip"><span class="dot" id="camDot"></span><span id="camTxt">memuat…</span></span>
       <button type="button" class="pill light" id="liveBtn" onclick="goLive()" hidden><span class="dot red"></span>Kembali ke Live</button>
     </div>
@@ -339,6 +356,9 @@ dialog.wide{width:min(900px,96vw)}
         <div class="ptz-state" id="homeState"></div>
       </div>
     </div>
+
+    <!-- split cam: every camera live (SD), click one to open it -->
+    <div class="grid" id="grid" hidden></div>
 
     <div class="dayrow">
       <b id="dayTitle">Hari ini</b>
@@ -449,6 +469,7 @@ const S = {
   span: 24,                // timeline window in hours
   center: null,            // timeline window centre, seconds since midnight
   evSel: null,
+  view: 'single',          // 'single' | 'grid' (split cam)
 };
 const SPANS = [24, 12, 6, 3, 1];
 const isToday = () => S.day === ymd(boxNow());
@@ -947,6 +968,7 @@ function playClip(i, offset){
   if(!c) return;
   if(c.active){ msg('segmen ini masih direkam'); return; }
   if(c.broken){ msg('segmen ini tidak lengkap dan tidak bisa diputar'); return; }
+  if(S.view === 'grid') setView('single');      // playback needs the stage
   if(playTimer){ clearTimeout(playTimer); playTimer = null; }
   if(S.mode !== 'play') closeMse();
   clearNext();
@@ -1004,7 +1026,68 @@ function goLive(){
   setMode('live');
   $('#ttl').textContent = camTitle();
   renderClips(); renderHead();
-  if(!livePlayer) startLive();
+  if(!livePlayer && S.view !== 'grid') startLive();
+}
+
+// ---------------------------------------------------------------------------
+// Split cam: every camera live at once, SD to spare bandwidth. A tile opens
+// that camera in the single view (PTZ, crop, HD). The timeline and feed
+// below keep showing the selected camera, highlighted in the grid.
+// ---------------------------------------------------------------------------
+let tiles = [];
+function setView(v){
+  if(v === 'grid' && CAMS.length < 2) v = 'single';
+  const was = S.view;
+  S.view = v;
+  try{ localStorage.setItem('cctv.view', v); }catch(e){}
+  const g = v === 'grid';
+  const b = $('#gridBtn');
+  b.classList.toggle('on', g);
+  b.setAttribute('aria-pressed', String(g));
+  $('#stage').hidden = g;
+  $('#grid').hidden = !g;
+  if(g){
+    if(S.mode === 'play'){
+      if(playTimer){ clearTimeout(playTimer); playTimer = null; }
+      clearNext(); resetVideo(PV()); S.cur = -1; setMode('live');
+    }
+    closeMse();
+    drawLiveBoxes([]);
+    startGrid();
+    msg('semua kamera (SD) — klik satu untuk membukanya');
+  }else{
+    stopGrid();
+    if(was === 'grid' && S.mode === 'live' && !livePlayer) startLive();
+  }
+}
+function startGrid(){
+  stopGrid();
+  const el = $('#grid');
+  el.innerHTML = CAMS.map(c => `<button type="button" class="tile${c === CAM ? ' on' : ''}" data-id="${esc(c.id)}"
+      aria-label="Buka ${esc(c.name)}"><div class="tv"></div><span class="tl">LIVE</span>
+      <span class="tn"><span class="dot"></span>${esc(c.name)}</span></button>`).join('');
+  tiles = CAMS.map(c => {
+    const btn = el.querySelector(`.tile[data-id="${c.id}"]`);
+    btn.addEventListener('click', ()=>{ selectCam(c.id); setView('single'); });
+    const t = {cam: c, holder: btn.querySelector('.tv'), player: null};
+    playTile(t);
+    return t;
+  });
+  renderCams(lastStatus.cameras);
+}
+function playTile(t){
+  if(S.view !== 'grid' || tiles.indexOf(t) < 0 && tiles.length) return;
+  t.player = startMse({holder: t.holder, src: encodeURIComponent(t.cam.sd), restart: (delay)=>{
+    try{ if(t.player) t.player.close(); }catch(e){}
+    t.player = null;
+    setTimeout(()=>{ if(S.view === 'grid' && tiles.indexOf(t) >= 0) playTile(t); }, delay);
+  }});
+  if(!t.player) t.holder.innerHTML = '<span class="tmsg">browser ini tidak bisa memutar grid (tanpa MSE)</span>';
+}
+function stopGrid(){
+  tiles.forEach(t => { try{ if(t.player) t.player.close(); }catch(e){} });
+  tiles = [];
+  $('#grid').innerHTML = '';
 }
 // Switch the whole panel to another camera: live picture, day, timeline,
 // feed, PTZ and zones all follow. The day being looked at stays the same.
@@ -1024,7 +1107,10 @@ function selectCam(id){
   setMode('live');
   $('#ttl').textContent = camTitle();
   renderDayHeader(); renderTimeline(); renderStrip(); renderClips(); renderEvents(); renderDays();
-  startLive();
+  if(S.view === 'grid'){
+    // stay in the grid; only the highlight and the timeline/feed follow
+    document.querySelectorAll('#grid .tile').forEach(t => t.classList.toggle('on', t.dataset.id === id));
+  }else startLive();
   status(); loadDays(); loadDay(); homeRefresh(); trackRefresh();
   msg('kamera: ' + c.name);
 }
@@ -1032,10 +1118,15 @@ function renderCams(states){
   const el = $('#camSeg');
   const multi = CAMS.length > 1;
   el.hidden = !multi;
+  $('#gridBtn').hidden = !multi;
   $('#camChip').hidden = multi;
   if(!multi) return;
   const on = {};
   (states || []).forEach(s => on[s.id] = s.camera);
+  document.querySelectorAll('#grid .tile').forEach(t => {
+    const d = t.querySelector('.tn .dot'), s = on[t.dataset.id];
+    if(d) d.className = 'dot ' + (s === undefined ? '' : s ? 'ok' : 'red');
+  });
   el.innerHTML = CAMS.map(c => `<button type="button" class="${c === CAM ? 'on' : ''}" onclick="selectCam('${esc(c.id)}')"
     aria-pressed="${c === CAM}" title="${esc(c.name)}${on[c.id] === false ? ' — offline' : ''}">
     <span class="dot ${on[c.id] === undefined ? '' : on[c.id] ? 'ok' : 'red'}"></span>${esc(c.name)}</button>`).join('');
@@ -1337,15 +1428,32 @@ let livePlayer = null;
 //     Only a genuine multi-second lag (backgrounded tab) justifies a jump.
 //  5. If the backlog becomes absurd, reconnect cleanly instead of corrupting
 //     the timeline.
-function startMse(){
-  const holder = document.getElementById('vwrap');
+//
+// The same player drives the single live view and every tile of the grid
+// ("split cam"): startMse() is the single view (it owns livePlayer, the crop
+// and the status line); startMse({holder, src, restart}) plays `src` into
+// `holder` quietly and leaves restarting to the caller.
+function startMse(opts){
+  const tile = !!(opts && opts.holder);
+  const holder = tile ? opts.holder : document.getElementById('vwrap');
   if(!holder) return false;
   const MS = window.ManagedMediaSource || window.MediaSource;
   if(!MS) return false;
+  const say = tile ? (()=>{}) : msg;
+  const src = tile ? opts.src : liveSrc();
+  // after a fatal error: close this player and start a fresh one
+  const restart = tile ? opts.restart : (delay)=>{
+    closeMse();
+    setTimeout(()=>{ if(!livePlayer && S.mode === 'live' && S.view !== 'grid') startMse(); }, delay);
+  };
 
-  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div><div id="lboxes"></div></div>';
-  applyCrop();
-  const v = $('#v');
+  if(tile){
+    holder.innerHTML = '<video autoplay muted playsinline></video>';
+  }else{
+    holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div><div id="lboxes"></div></div>';
+    applyCrop();
+  }
+  const v = holder.querySelector('video');
 
   // The codec string must match the real stream, or the decoder rejects slices
   // exactly when the bitrate rises (movement) and the picture freezes. It used
@@ -1474,22 +1582,21 @@ function startMse(){
       sb.addEventListener('updateend', ()=>{ pump(); });
       sb.addEventListener('error', ()=>{
         if(closed) return;
-        msg('decode error, memulihkan…');
-        closeMse();
-        setTimeout(()=>{ if(!livePlayer && S.mode === 'live') startMse(); }, 800);
+        say('decode error, memulihkan…');
+        restart(800);
       });
       pump();
-    }catch(e){ msg('codec tidak didukung browser: ' + m); }
+    }catch(e){ say('codec tidak didukung browser: ' + m); }
   }
 
   function connect(){
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    ws = new WebSocket(proto + '://' + location.host + '/go2rtc/api/ws?src=' + liveSrc());
+    ws = new WebSocket(proto + '://' + location.host + '/go2rtc/api/ws?src=' + src);
     ws.binaryType = 'arraybuffer';
 
     ws.onopen = ()=>{
       ws.send(JSON.stringify({type:'mse', value: offer}));
-      msg('');
+      say('');
     };
 
     ws.onmessage = (ev)=>{
@@ -1498,7 +1605,7 @@ function startMse(){
         try{
           const j = JSON.parse(ev.data);
           if(j.type === 'mse' && j.value && !sb) makeBuffer(j.value);
-          else if(j.type === 'error') msg('stream: ' + j.value);
+          else if(j.type === 'error') say('stream: ' + j.value);
         }catch(e){}
         return;
       }
@@ -1509,9 +1616,8 @@ function startMse(){
       // a hole in the timeline.
       if(queue.length > 600){
         if(!closed){
-          msg('stream tertinggal jauh, menyambung ulang…');
-          closeMse();
-          setTimeout(()=>{ if(!livePlayer && S.mode === 'live') startMse(); }, 1000);
+          say('stream tertinggal jauh, menyambung ulang…');
+          restart(1000);
         }
         return;
       }
@@ -1540,12 +1646,8 @@ function startMse(){
   function socketDied(){
     if(closed || restarting) return;
     restarting = true;
-    msg('menyambung ulang stream…');
-    setTimeout(()=>{
-      if(closed) return;
-      closeMse();
-      if(!livePlayer && S.mode === 'live') startMse();
-    }, 1500);
+    say('menyambung ulang stream…');
+    setTimeout(()=>{ if(!closed) restart(0); }, 1500);
   }
 
   // ---- make the picture actually run --------------------------------------
@@ -1617,7 +1719,7 @@ function startMse(){
         lastAdv = now;
         return;
       }
-      if(reconnects >= 8){ msg('stream tidak stabil, muat ulang halaman'); return; }
+      if(reconnects >= 8){ say('stream tidak stabil, muat ulang halaman'); return; }
       reconnects++;
       socketDied();
     }
@@ -1632,7 +1734,7 @@ function startMse(){
   }
   ensurePlaying();
 
-  livePlayer = {kind:'mse', video:v, ws, close(){
+  const player = {kind:'mse', video:v, close(){
     closed = true;
     try{ clearInterval(chase); }catch(e){}
     try{ clearInterval(wd); }catch(e){}
@@ -1640,8 +1742,10 @@ function startMse(){
     try{ if(sb && ms.readyState === 'open'){ ms.endOfStream(); } }catch(e){}
     try{ if(ws) ws.close(); }catch(e){}
   }};
+  if(tile) return player;
+  livePlayer = player;
   setKind('MSE');
-  msg('live: MSE (latency rendah)');
+  say('live: MSE (latency rendah)');
   return true;
 }
 
@@ -1813,7 +1917,7 @@ function drawLiveBoxes(boxes){
 }
 let liveBoxBusy = false;
 setInterval(async ()=>{
-  if(!showBoxes || S.mode !== 'live' || document.hidden || liveBoxBusy) return;
+  if(!showBoxes || S.mode !== 'live' || S.view === 'grid' || document.hidden || liveBoxBusy) return;
   if(!camPtz()) return;           // boxes come from the camera's ptzd
   liveBoxBusy = true;
   try{
@@ -1868,7 +1972,10 @@ async function installApp(){
   try{ saved = localStorage.getItem('cctv.cam'); }catch(e){}
   CAM = CAMS.find(c => c.id === saved) || CAMS[0] || null;
   applyCam();
-  startLive();
+  let view = 'single';
+  try{ view = localStorage.getItem('cctv.view') || 'single'; }catch(e){}
+  if(view === 'grid' && CAMS.length > 1) setView('grid');
+  else startLive();
   homeRefresh(); trackRefresh();
   try{ await status(); }catch(e){}
   S.day = ymd(boxNow());

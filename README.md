@@ -51,6 +51,7 @@ open source, semua rekaman tetap di HDD lokal.
 | Fitur | Cara kerja |
 |---|---|
 | **Live view** | go2rtc **MSE over WebSocket**, H.264 kamera di-relay tanpa transcode. **HD** 2304×1296 / **SD** 768×432. Latensi ~0.1 s. |
+| **Banyak kamera + split cam** | Pemilih kamera di bilah atas (lihat "Kamera tambahan"). Tombol **Semua kamera** menampilkan semua kamera live sekaligus dalam grid (SD, hemat kuota; satu kolom di HP); klik satu petak untuk membukanya dengan PTZ, HD dan rekaman. Timeline dan daftar gerakan di bawah grid mengikuti kamera yang dipilih. Pilihan grid diingat per perangkat. |
 | **Rekam ke HDD** | Segmentasi 2 menit, `-c:v copy` (nol transcode, H.264 asli kamera). Retensi 14 hari, hapus darurat kalau sisa disk < 15 GB. |
 | **Putar ulang** | Rekaman diputar **langsung** di browser (tanpa konversi, bisa di-seek), dan klip berikutnya dimuat di elemen video kedua sehingga satu hari berjalan **tanpa jeda** seperti NVR. Klip HEVC lama masih dikonversi sekali (cache 8 GB). |
 | **PTZ** | **ONVIF langsung di LAN** lewat daemon socket (`/api/ptz/{dir}`), ~60 ms per perintah. Tekan-tahan untuk bergerak. "Depan" bisa dibatalkan, catatan gerakannya tersimpan di disk. |
@@ -236,8 +237,10 @@ Langkah menambah kamera `<id>`:
 2. `/opt/cctv/cams/<id>.env` (chmod 600): `CAM_IP`, `CAM_ONVIF_PORT` (V380:
    8899), `CAM_USER`, `CAM_PASS`, dan kalibrasi "Ikuti orang"
    `PTZ_TRACK_FULL_PAN_MS` / `PTZ_TRACK_FULL_TILT_MS` / `PTZ_TRACK_MAX_MS`
-   (ms motor untuk satu lebar/tinggi gambar; V380 terukur ±18 s per lebar,
-   H6C 3,4 s).
+   (ms motor untuk satu lebar/tinggi gambar; V380 ±5 s per lebar dan ±1,3 s
+   per tinggi dengan gerak yang dikirim ulang, H6C 3,4 s per lebar).
+   Opsional: `PTZ_HOLD_KEEPALIVE_S` / `PTZ_TIMED_KEEPALIVE` (lihat V380 di
+   bawah) dan `PTZ_TRACK_MODE=continuous` untuk motor yang benar-benar lambat.
 3. Entri di `/opt/cctv/cameras.json`, lalu
    `systemctl restart go2rtc cctv-recorder cctv-web` dan
    `systemctl enable --now cctv-motion@<id> cctv-ptzd@<id>`.
@@ -248,6 +251,15 @@ di port 8899 menerima password kosong. `GetStatus` selalu melaporkan posisi
 0,0, jadi "Depan" memakai cara yang sama dengan H6C (catatan gerakan +
 pencocokan gambar). Kalau password perangkat diisi di aplikasi V380, isi juga
 di `cams/v380.env` dan URL RTSP di `go2rtc.yaml`.
+
+Motor V380 bukan ONVIF yang "normal" (diukur 30 Nov): satu `ContinuousMove`
+hampir tidak menggerakkannya (2 px dari 160); dikirim ulang tiap 0,5 s ia
+tersendat lalu **terus bergerak ±2 s setelah Stop** (penyebab kamera
+berayun kiri-kanan saat "Ikuti orang"); baru dikirim ulang tiap 0,25 s ia
+berputar mulus dan berhenti saat disuruh. Nilai speed diabaikan (speed 2, 3
+dan 5 sama cepat). Karena itu `cams/v380.env` memakai
+`PTZ_HOLD_KEEPALIVE_S=0.25` dan `PTZ_TIMED_KEEPALIVE=1` (gerak berwaktu,
+langkah pelacak dan putar-balik "Depan" ikut mengirim ulang).
 
 ## Endpoint
 
