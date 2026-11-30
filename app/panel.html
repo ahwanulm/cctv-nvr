@@ -1302,7 +1302,7 @@ function setView(v){
     drawLiveBoxes([]);
     talkStop();
     startGrid();
-    msg('semua kamera (SD) — klik satu untuk membukanya');
+    msg('semua kamera (' + (gridHd() ? 'HD' : 'SD') + ') — klik satu untuk membukanya');
   }else{
     stopGrid();
     if(was === 'grid' && S.mode === 'live' && !livePlayer) startLive();
@@ -1313,7 +1313,7 @@ function startGrid(){
   gridFit();
   const el = $('#grid');
   el.innerHTML = CAMS.map(c => `<button type="button" class="tile${c === CAM ? ' on' : ''}${c.rotate === 180 ? ' rot180' : ''}" data-id="${esc(c.id)}"
-      aria-label="Buka ${esc(c.name)}"><div class="tv"></div><span class="tl">LIVE</span>
+      aria-label="Buka ${esc(c.name)}"><div class="tv"></div><span class="tl">LIVE · ${gridHd() ? 'HD' : 'SD'}</span>
       <span class="tn"><span class="dot"></span>${esc(c.name)}</span></button>`).join('');
   tiles = CAMS.map(c => {
     const btn = el.querySelector(`.tile[data-id="${c.id}"]`);
@@ -1326,7 +1326,7 @@ function startGrid(){
 }
 function playTile(t){
   if(S.view !== 'grid' || tiles.indexOf(t) < 0 && tiles.length) return;
-  t.player = startMse({holder: t.holder, cam: t.cam, src: encodeURIComponent(t.cam.sd), restart: (delay)=>{
+  t.player = startMse({holder: t.holder, cam: t.cam, src: encodeURIComponent(gridHd() ? t.cam.hd : t.cam.sd), restart: (delay)=>{
     try{ if(t.player) t.player.close(); }catch(e){}
     t.player = null;
     setTimeout(()=>{ if(S.view === 'grid' && tiles.indexOf(t) >= 0) playTile(t); }, delay);
@@ -1502,8 +1502,22 @@ function gridFit(){
   g.style.setProperty('--cols', best.cols);
   g.style.setProperty('--rows', best.rows);
   g.style.width = Math.floor(best.w * best.cols + gap * (best.cols - 1)) + 'px';
+  gridTileW = best.w;
 }
-addEventListener('resize', gridFit);
+// The split plays HD once a tile is shown wider than this (CSS px): the SD
+// stream is 768 px, so a ~1000 px tile was an enlarged, soft picture. A phone
+// never gets there (its tiles are ~375 px) and keeps SD -- data volume.
+const GRID_HD_PX = 800;
+let gridTileW = 0;
+function gridHd(){ return gridTileW > GRID_HD_PX; }
+let gridResizeT = 0;
+addEventListener('resize', ()=>{
+  const was = gridHd();
+  gridFit();
+  // tiles grew past (or shrank under) the HD size: reopen them on the other stream
+  clearTimeout(gridResizeT);
+  if(S.view === 'grid' && gridHd() !== was) gridResizeT = setTimeout(startGrid, 400);
+});
 
 // YouTube-style controls in full screen: they fade out after UI_IDLE_MS
 // without input. While hidden, a tap only brings them back (it does not

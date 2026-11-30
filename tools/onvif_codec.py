@@ -7,6 +7,7 @@ Run on the box (it reads CAM_IP/CAM_USER/CAM_PASS from the environment):
     python3 onvif_codec.py set H264        # back up current XML, then switch
     python3 onvif_codec.py restore         # put the backed-up XML back
     python3 onvif_codec.py gop 2           # keyframe every 2 s on both encoders
+    python3 onvif_codec.py tune VideoEncoderToken_1 quality=5 fps=20   # one encoder
     python3 onvif_codec.py restore /opt/cctv/backup/encoder-config-<ts>.xml
 
 ``set`` changes only Encoding (and the H.264 profile); size, rate, bitrate and
@@ -120,6 +121,47 @@ elif cmd == "set":
         put(nb)
     for b in configs():
         print("now", re.search(r'token="([^"]+)"', b).group(1), summary(b))
+elif cmd == "tune":
+    # tune <token> [quality=N] [fps=N] [bitrate=KBPS] [gop_s=SECONDS]
+    # Only the given values change. A new fps keeps the keyframe interval in
+    # SECONDS (GovLength scaled), so a live view still starts as soon.
+    tok = sys.argv[2]
+    kv = dict(a.split("=", 1) for a in sys.argv[3:])
+    blks = configs()
+    path = time.strftime("/opt/cctv/backup/encoder-config-%Y%m%d-%H%M%S.xml")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        fh.write("\n<!--split-->\n".join(blks))
+    print("backup ->", path)
+    for b in blks:
+        if f'token="{tok}"' not in b:
+            continue
+        nb = b
+
+        def setel(tag, val):
+            global nb
+            if f"<tt:{tag}>" not in nb:
+                raise SystemExit(f"{tag} tidak ada di konfigurasi {tok}")
+            nb = re.sub(rf"<tt:{tag}>[^<]*</tt:{tag}>", f"<tt:{tag}>{val}</tt:{tag}>", nb)
+
+        old_fps = float(re.search(r"<tt:FrameRateLimit>([\d.]+)", b).group(1))
+        old_gov = int(re.search(r'GovLength="(\d+)"', b).group(1))
+        if "quality" in kv:
+            setel("Quality", kv["quality"])
+        if "bitrate" in kv:
+            setel("BitrateLimit", int(kv["bitrate"]))
+        fps = float(kv.get("fps", old_fps))
+        if "fps" in kv:
+            setel("FrameRateLimit", int(fps))
+        secs = float(kv.get("gop_s", old_gov / old_fps))
+        nb = re.sub(r'GovLength="\d+"', f'GovLength="{max(1, int(round(fps * secs)))}"', nb)
+        put(nb)
+        break
+    else:
+        raise SystemExit(f"tidak ada encoder {tok}")
+    for b in configs():
+        print("now", re.search(r'token="([^"]+)"', b).group(1), summary(b),
+              "quality=" + (re.search(r"<tt:Quality>([\d.]+)", b) or [None, "?"])[1])
 elif cmd == "restore":
     src = sys.argv[2] if len(sys.argv) > 2 else BACKUP
     for b in open(src).read().split("\n<!--split-->\n"):

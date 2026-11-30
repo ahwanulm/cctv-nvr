@@ -87,6 +87,29 @@ Terukur setelahnya: load box 0,67 (sebelumnya 4,5–9), `/play/` menjawab dalam
 H.264 sedikit lebih kasar saat banyak gerakan. Kalau kamera dikembalikan ke
 H.265, `h6c_mse` di `go2rtc.yaml` harus kembali ke `ffmpeg:...#video=h264`.
 
+### Kualitas encoder (1 Des)
+
+Dibaca lewat ONVIF: stream utama sudah di resolusi (2304×1296) dan batas
+bitrate (1536 kbit/s) tertinggi yang ditawarkan kamera, tapi fps 15 dari 25 dan
+kualitas VBR 3 dari 5 — rata-rata nyata hanya ±580 kbit/s. Substream di bitrate
+terendah (256 dari 768) dan kualitas 3 (rata-rata ±84 kbit/s), padahal split
+kini menampilkannya selebar ±1000 px. Sekarang:
+
+| Encoder | Sebelumnya | Sekarang |
+|---|---|---|
+| utama `VideoEncoderToken_1` | 15 fps, kualitas 3, GOP 30 | **20 fps, kualitas 5, GOP 40** (tetap 2 s) |
+| sub `VideoEncoderToken_2` | 256 kbit/s, kualitas 3 | **768 kbit/s, kualitas 5** (fps tetap 10) |
+
+    python3 tools/onvif_codec.py tune VideoEncoderToken_1 quality=5 fps=20
+    python3 tools/onvif_codec.py tune VideoEncoderToken_2 quality=5 bitrate=768
+    python3 tools/onvif_codec.py restore /opt/cctv/backup/encoder-config-<ts>.xml   # kembali
+
+Beban box hampir tidak berubah: stream utama hanya **disalin** (rekaman,
+go2rtc), yang di-decode box hanya substream untuk deteksi gerak, dan fps-nya
+sengaja tetap 10 (15 fps = ±11% satu core lagi). Split memakai **HD** begitu
+tiap petak lebih lebar dari 800 px CSS (di HP tetap SD, hemat kuota); decode-nya
+di browser, box hanya meneruskan.
+
 ## Kenapa arsitekturnya begini
 
 Beberapa keputusan ini bukan pilihan gaya, tapi hasil dari bug yang sudah
