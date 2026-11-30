@@ -143,13 +143,49 @@ class Aborted(Exception):
     """home() was cancelled by a stop."""
 
 
+# Two moves on one axis whose durations differ by at most this many ms are
+# taken to cancel. What is left is at most this much motor time (H6C: ~0.01
+# of the frame), which the picture-driven polish after the replay removes.
+HOME_CANCEL_MS = int(os.environ.get("PTZ_HOME_CANCEL_MS", "60"))
+
+
+def _cancel_pairs(entries):
+    """The ledger without move pairs that undo each other.
+
+    "Kembali ke depan" mirrors every recorded move. After the tracker swung
+    left-right for a while (V380, 30 Nov 21:15-21:19: ~20 steps), that
+    replay swung the camera another ~20 times, a minute after the person
+    had gone -- the camera "moving by itself". Moves along one axis commute
+    (where a move ends depends only on its own duration, and moves into a
+    limit are already dropped or clipped by _check_effect / tilt_floor), so
+    a left N and a right N anywhere in the history are a net nothing.
+    """
+    out = list(entries)
+    i = 0
+    while i < len(out):
+        axis, ms = out[i]
+        j = next((k for k in range(i + 1, len(out))
+                  if out[k][0] == axis and (out[k][1] > 0) != (ms > 0)
+                  and abs(abs(out[k][1]) - abs(ms)) <= HOME_CANCEL_MS), None)
+        if j is None:
+            i += 1
+        else:
+            del out[j]
+            del out[i]
+    return out
+
+
 # ---------------------------------------------------------------- tracking
 # "Ikuti orang": turn towards a person the detector found. What the numbers
 # allow on this camera (tools/ptz_calib.py, measured):
 #   * the evidence photo trails the motor by ~3.2-3.7 s, and a person check
 #     costs ~1.5 s, so a correction can be made every ~4-5 s -- a slow
 #     follow, not smooth tracking;
-#   * one frame width of pan is ~3400 ms at speed 5 (0.093 px/ms on 320 px).
+#   * one frame width of pan is ~5000 ms (0.064 px/ms on 320 px; 200 ms ->
+#     0.03, 700 ms -> 0.11, 1200 ms -> 0.23 of the width, measured 30 Nov at
+#     night with the NCC search in tools/ptz_calib.py). The 3400 ms used
+#     before came from phase correlation and made every step ~2/3 of what
+#     was meant: the "slow" follow. Speed 7 travels the same as speed 5.
 # Each step re-centres the person by a fraction (GAIN < 1) so a moving person
 # is not overshot, and the next step waits for the picture to show the move.
 TRACK_FILE = os.environ.get("PTZ_TRACK_FILE", os.path.join(STATE_DIR, "ptz_track.json"))
@@ -166,13 +202,51 @@ TRACK_FPS = 5
 READER_LINGER = 90               # s to keep the reader open after a session
 # Motor speed differs per camera model, so these are per-camera settings
 # (PTZ_TRACK_FULL_PAN_MS etc. in the camera's env file). Defaults: the H6C.
-TRACK_FULL_PAN_MS = int(os.environ.get("PTZ_TRACK_FULL_PAN_MS", "3400"))   # ms for one frame width
+TRACK_FULL_PAN_MS = int(os.environ.get("PTZ_TRACK_FULL_PAN_MS", "5000"))   # ms for one frame width
 TRACK_FULL_TILT_MS = int(os.environ.get("PTZ_TRACK_FULL_TILT_MS", "1900"))  # same rate, 16:9
 TRACK_GAIN = 0.7
 TRACK_DEAD_X = 0.15        # |offset| from centre that needs no move (of width)
 TRACK_DEAD_Y = 0.25
 TRACK_MIN_MS = 200                                   # <~130 ms is dead time (README #20/#23)
 TRACK_MAX_MS = int(os.environ.get("PTZ_TRACK_MAX_MS", "1500"))
+
+
+def _steps_env(name):
+    """PTZ_TRACK_PAN_STEPS="120:0.11,250:0.24" -> [(120, 0.11), (250, 0.24)]."""
+    out = []
+    for part in os.environ.get(name, "").split(","):
+        ms, _, frac = part.strip().partition(":")
+        try:
+            if ms and frac and int(ms) > 0 and float(frac) > 0:
+                out.append((int(ms), float(frac)))
+        except ValueError:
+            pass
+    return out
+
+
+# A motor whose travel is NOT proportional to the move's duration gets a
+# measured table instead of PTZ_TRACK_FULL_*_MS: "ms:fraction of the frame"
+# (tools/ptz_calib.py, CALIB_AXIS=tilt for the second one). The V380 moves in
+# bursts per re-sent command (measured 30 Nov, pan): 120 ms -> 0.11 of the
+# width, 250/500/750 ms -> all 0.24, 950 ms -> 0.49. Computed from its old
+# 4000 ms/width, every step travelled ~1.4x what was meant, so each look
+# found the person further off on the OTHER side: a swing that grew.
+TRACK_PAN_STEPS = _steps_env("PTZ_TRACK_PAN_STEPS")
+TRACK_TILT_STEPS = _steps_env("PTZ_TRACK_TILT_STEPS")
+
+
+def _track_ms(err, axis):
+    """Motor ms to bring a person `err` (fraction of the frame) to the centre.
+
+    None when no move gets them closer. With a table: the step that lands
+    nearest the centre -- a moving person is re-checked after every step.
+    """
+    steps = TRACK_PAN_STEPS if axis == 0 else TRACK_TILT_STEPS
+    if steps:
+        ms, travel = min(steps, key=lambda s: abs(err - s[1]))
+        return ms if abs(err - travel) < err else None
+    full = TRACK_FULL_PAN_MS if axis == 0 else TRACK_FULL_TILT_MS
+    return int(min(TRACK_MAX_MS, max(TRACK_MIN_MS, err * full * TRACK_GAIN)))
 # "step": turn a computed amount, stop, look again (fast motor: the H6C).
 # "continuous": keep turning while re-detecting, stop when centred (slow
 # motor: the V380). See _track_follow.
@@ -764,7 +838,11 @@ class Ptz:
         """
         entries = list(self.ledger)
         self._ledger_reset()
-        return self._mirror(entries, speed)
+        kept = _cancel_pairs(entries)
+        if len(kept) < len(entries):
+            log(f"home: {len(entries) - len(kept)} langkah saling meniadakan, "
+                f"{len(kept)} diputar balik")
+        return self._mirror(kept, speed)
 
     def _undo_since(self, mark, speed=HOME_SPEED):
         """Mirror only the ledger entries added at or after `mark`."""
@@ -1351,12 +1429,13 @@ def _track_step(p, boxes=None):
     direction = None
     pan = "right" if ex > 0 else "left"
     tilt = "down" if ey > 0 else "up"
+    ms = None
     if abs(ex) > TRACK_DEAD_X and pan not in p.track_blocked:
-        ms = int(min(TRACK_MAX_MS, max(TRACK_MIN_MS, abs(ex) * TRACK_FULL_PAN_MS * TRACK_GAIN)))
-        direction = pan
-    elif abs(ey) > TRACK_DEAD_Y and tilt not in p.track_blocked:
-        ms = int(min(TRACK_MAX_MS, max(TRACK_MIN_MS, abs(ey) * TRACK_FULL_TILT_MS * TRACK_GAIN)))
-        direction = tilt
+        ms = _track_ms(abs(ex), 0)
+        direction = pan if ms else None
+    if direction is None and abs(ey) > TRACK_DEAD_Y and tilt not in p.track_blocked:
+        ms = _track_ms(abs(ey), 1)
+        direction = tilt if ms else None
     if direction is None:
         return True                     # centred, or every useful way is blocked
     r = p.move(direction, 5, ms, auto=True)

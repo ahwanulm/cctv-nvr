@@ -240,8 +240,13 @@ Langkah menambah kamera `<id>`:
 2. `/opt/cctv/cams/<id>.env` (chmod 600): `CAM_IP`, `CAM_ONVIF_PORT` (V380:
    8899), `CAM_USER`, `CAM_PASS`, dan kalibrasi "Ikuti orang"
    `PTZ_TRACK_FULL_PAN_MS` / `PTZ_TRACK_FULL_TILT_MS` / `PTZ_TRACK_MAX_MS`
-   (ms motor untuk satu lebar/tinggi gambar; V380 ±5 s per lebar dan ±1,3 s
-   per tinggi dengan gerak yang dikirim ulang, H6C 3,4 s per lebar).
+   (ms motor untuk satu lebar/tinggi gambar; H6C ±5 s per lebar, ±1,9 s per
+   tinggi — default di kode). Motor yang geserannya **tidak sebanding**
+   dengan durasi (V380) memakai tabel hasil ukur sebagai gantinya:
+   `PTZ_TRACK_PAN_STEPS` / `PTZ_TRACK_TILT_STEPS` = `ms:bagian_frame,...`.
+   Ukur dengan `CAM_ID=<id> python3 tools/ptz_calib.py 120 250 500 950`
+   (tambahkan `CALIB_AXIS=tilt` untuk naik-turun); kamera bergerak lalu
+   kembali, kolom `frac` adalah geserannya.
    Opsional: `PTZ_HOLD_KEEPALIVE_S` / `PTZ_TIMED_KEEPALIVE` (lihat V380 di
    bawah) dan `PTZ_TRACK_MODE=continuous` untuk motor yang benar-benar lambat.
 3. Entri di `/opt/cctv/cameras.json`, lalu
@@ -263,6 +268,21 @@ berputar mulus dan berhenti saat disuruh. Nilai speed diabaikan (speed 2, 3
 dan 5 sama cepat). Karena itu `cams/v380.env` memakai
 `PTZ_HOLD_KEEPALIVE_S=0.25` dan `PTZ_TIMED_KEEPALIVE=1` (gerak berwaktu,
 langkah pelacak dan putar-balik "Depan" ikut mengirim ulang).
+
+Dengan pengiriman ulang itu geserannya **bertingkat, bukan sebanding durasi**
+(diukur 30 Nov malam): pan 120 ms → 0,11 lebar, 250 / 500 / 750 ms → semuanya
+0,24, 950 ms → 0,49; tilt 250 / 500 ms → 0,19 tinggi. Angka lama
+`PTZ_TRACK_FULL_PAN_MS=4000` membuat setiap langkah ±1,4× terlalu jauh, jadi
+orang selalu terlempar ke sisi seberang dan ayunannya makin lebar
+(21:16–21:19: x 0,17 → 0,84 → 0,08 → 0,89 …), lalu "kembali ke depan"
+mengulang semua ayunan itu dua menit kemudian. Sekarang `cams/v380.env`:
+
+    PTZ_TRACK_PAN_STEPS=120:0.11,250:0.24,950:0.49
+    PTZ_TRACK_TILT_STEPS=250:0.19
+
+Pelacak memilih langkah yang mendaratkan orang paling dekat ke tengah, dan
+"kembali ke depan" membuang pasangan gerak yang saling meniadakan (kiri N +
+kanan N) sebelum memutar balik catatannya.
 
 ## Bicara ke kamera
 
@@ -643,8 +663,10 @@ Dikumpulkan di sini supaya tidak terulang.
 36. **"Ikuti orang" hanya bisa pelan di kamera ini — ukur sebelum menyetel.**
     `tools/ptz_calib.py` (pan kanan lalu kiri dengan durasi sama, jadi kamera
     kembali): foto bukti baru berubah **3,2–3,7 detik** setelah perintah, dan
-    satu lebar gambar ≈ **3400 ms** pan pada speed 5 (0,093 px/ms di frame
-    320 px). Ditambah ±1,5 detik deteksi orang, satu langkah koreksi butuh
+    satu lebar gambar ≈ **5000 ms** pan (0,064 px/ms di frame 320 px; speed
+    5 dan 7 sama). Angka 3400 ms yang dulu dipakai berasal dari korelasi fase,
+    yang pada gambar malam (IR) puncaknya hanya 0,03–0,05 dan meleset; alat
+    kalibrasi sekarang juga mencari geseran terbaik secara langsung (NCC). Ditambah ±1,5 detik deteksi orang, satu langkah koreksi butuh
     ±4–5 detik. Karena itu setiap langkah hanya memusatkan 70% dari jarak
     (supaya orang yang terus berjalan tidak terlewati), area tengah ±15% lebar
     tidak memicu gerakan, langkah dibatasi 200–1500 ms (di bawah ±130 ms motor
