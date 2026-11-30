@@ -283,6 +283,15 @@ def notify(photo, caption):
     try:
         with open(photo, "rb") as fh:
             img = fh.read()
+        if cams.rotation(CAM) == 180:
+            # mounted upside down: the photo on disk stays as the stream is
+            # (the panel turns it), Telegram gets it the right way up
+            turned = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", "pipe:0", "-vf", "hflip,vflip",
+                 "-q:v", "3", "-f", "mjpeg", "pipe:1"],
+                input=img, capture_output=True, timeout=10).stdout
+            if len(turned) > 1000:
+                img = turned
         boundary = "----cctv" + str(int(now * 1000))
         parts = []
         for k, v in (("chat_id", TG_CHAT), ("caption", caption)):

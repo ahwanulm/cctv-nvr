@@ -120,6 +120,37 @@ def get(cid=None, path=None):
     raise KeyError(f"kamera {cid!r} tidak ada di {path or CAMS_FILE}")
 
 
+def view_file(cam):
+    return os.path.join(cam["state_dir"], "view.json")
+
+
+def rotation(cam):
+    """0, or 180 for a camera mounted upside down.
+
+    Set from the panel (``/api/view``), stored in the camera's state dir. The
+    camera cannot flip its own picture (the H6C's ONVIF video source offers no
+    Rotate), so the stream and the recordings stay as the sensor sees them:
+    the panel turns what it shows, person.py turns what it gives the model.
+    """
+    try:
+        with open(view_file(cam), "r", encoding="utf-8") as fh:
+            deg = int(json.load(fh).get("rotate", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        deg = int(cam.get("rotate") or 0)
+    return 180 if deg == 180 else 0
+
+
+def set_rotation(cam, deg):
+    deg = 180 if int(deg) == 180 else 0
+    path = view_file(cam)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"rotate": deg}, fh)
+    os.replace(tmp, path)
+    return deg
+
+
 def label(cam, all_=None):
     """Prefix for notifications: the camera's name, but only with >1 camera."""
     all_ = all_ if all_ is not None else load()

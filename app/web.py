@@ -655,6 +655,15 @@ def take_snapshot(cam):
             data = r.read()
         if len(data) < 1000:
             return None
+        if cams.rotation(cam) == 180:
+            # mounted upside down: the snapshot opens in a plain tab, so turn
+            # the file itself; keep the original if ffmpeg fails
+            turned = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", "pipe:0", "-vf", "hflip,vflip",
+                 "-q:v", "2", "-f", "mjpeg", "pipe:1"],
+                input=data, capture_output=True, timeout=15).stdout
+            if len(turned) >= 1000:
+                data = turned
         with open(path, "wb") as fh:
             fh.write(data)
     except Exception:
@@ -844,7 +853,7 @@ def cam_from(qs):
 def public_cam(c):
     """What the panel needs to know about a camera. No paths, no secrets."""
     return {"id": c["id"], "name": c["name"], "ptz": bool(c.get("ptz")),
-            "hide_logo": bool(c.get("hide_logo")),
+            "hide_logo": bool(c.get("hide_logo")), "rotate": cams.rotation(c),
             "sd": c["streams"]["sd"], "hd": c["streams"]["hd"],
             "sd_label": c.get("sd_label") or "", "hd_label": c.get("hd_label") or ""}
 
@@ -1280,6 +1289,23 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as e:
                 return self._send(500, json.dumps({"ok": False, "error": str(e)[:120]}))
             return self._send(200, json.dumps({"ok": True, "ignore": zones}))
+
+        if path == "/api/view":
+            # {"rotate": 0 | 180}: the camera is mounted upside down
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 1024:
+                    raise ValueError("terlalu besar")
+                body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+                deg = int(body.get("rotate", 0))
+                if deg not in (0, 180):
+                    raise ValueError("rotate harus 0 atau 180")
+                deg = cams.set_rotation(cam, deg)
+            except (ValueError, TypeError, AttributeError) as e:
+                return self._send(400, json.dumps({"ok": False, "error": str(e)[:120]}))
+            except OSError as e:
+                return self._send(500, json.dumps({"ok": False, "error": str(e)[:120]}))
+            return self._send(200, json.dumps({"ok": True, "rotate": deg}))
 
         if path == "/api/snapshot":
             name = take_snapshot(cam)

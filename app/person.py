@@ -153,11 +153,45 @@ def is_ir(content):
     return float((np.abs(a[:, 0] - a[:, 1]) + np.abs(a[:, 1] - a[:, 2])).mean()) < IR_CHROMA
 
 
+_rot = {"at": -1e9, "flip": False}
+
+
+def _flipped():
+    """Is this process's camera mounted upside down (cams.rotation)?
+
+    YOLOX is trained on upright people and misses most upside-down ones, so
+    the picture is turned before the model and the boxes turned back: every
+    box stays in the stream's own coordinates, like the stream itself.
+    Re-read at most every 5 s, so the panel's rotate button takes effect
+    without a restart.
+    """
+    now = time.monotonic()
+    if now - _rot["at"] > 5:
+        _rot["at"] = now
+        try:
+            import cams
+            _rot["flip"] = cams.rotation(cams.get()) == 180
+        except Exception:
+            _rot["flip"] = False
+    return _rot["flip"]
+
+
+def _unflip(res):
+    for p in res:
+        x0, y0, x1, y1 = p["box"]
+        p["box"] = [round(1 - x1, 4), round(1 - y1, 4), round(1 - x0, 4), round(1 - y0, 4)]
+    return res
+
+
 def detect_ex(path, conf=None):
     """(persons, ir) for a JPEG. conf None = CONF by day, CONF_IR at night."""
     img, r, w, h = _load(path)
     ir = is_ir(img[:h, :w])
-    return _infer(img, r, w, h, conf if conf is not None else (CONF_IR if ir else CONF)), ir
+    flip = _flipped()
+    if flip:
+        img[:h, :w] = img[:h, :w][::-1, ::-1].copy()
+    res = _infer(img, r, w, h, conf if conf is not None else (CONF_IR if ir else CONF))
+    return (_unflip(res) if flip else res), ir
 
 
 def detect(path, conf=None):
@@ -172,11 +206,13 @@ def detect_bgr(frame, conf=None):
     no JPEG, no ffmpeg process per check -- the model alone, ~0.3 s.
     """
     nh, nw = frame.shape[:2]
+    flip = _flipped()
     img = np.full((SIZE, SIZE, 3), 114, np.uint8)
-    img[:nh, :nw] = frame
+    img[:nh, :nw] = frame[::-1, ::-1] if flip else frame
     if conf is None:
         conf = CONF_IR if is_ir(frame) else CONF
-    return _infer(img, 1.0, nw, nh, conf)
+    res = _infer(img, 1.0, nw, nh, conf)
+    return _unflip(res) if flip else res
 
 
 def _infer(img, r, w, h, conf):

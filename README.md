@@ -60,6 +60,7 @@ open source, semua rekaman tetap di HDD lokal.
 | **Aplikasi di HP (PWA)** | Panel bisa dipasang ke layar utama: Chrome/Edge → tombol "Pasang sebagai aplikasi" di Sistem (atau ikon pasang di bilah alamat), iPhone → Bagikan → Tambahkan ke Layar Utama. Hanya manifest, ikon, dan `sw.js` yang tersaji tanpa login; service worker tidak menyimpan apa pun (tampilan CCTV tidak boleh basi), hanya menampilkan "Tidak terhubung ke CCTV" saat box tidak terjangkau. Ikon dibuat ulang dengan `tools/make_icons.py`. |
 | **Kotak orang di live** | Selama live ditonton, ptzd mendeteksi orang pada pembaca frame low-latency 1× per detik dan panel menggambar kotaknya di atas video (Sistem → "Tampilkan kotak orang di live"). ±80% satu core hanya selama ditonton; berhenti 6 detik setelah panel ditutup. |
 | **Ikuti orang** | Tombol di pad PTZ. Saat ada kejadian berisi orang, ptzd memutar kamera ke arah orang itu, reaksi pertama ±2 detik, lalu satu koreksi tiap ±2–3 detik, sampai orangnya tidak terlihat 6 detik; 120 detik tanpa orang → kembali ke "Depan". Tombol apa pun yang ditekan orang menjeda pelacakan 45 detik. |
+| **Kamera terbalik** | Tombol putar (ikon panah melingkar) di pojok kanan atas gambar memutar tampilan 180°, per kamera, tersimpan di box (`view.json` di folder state kamera) sehingga berlaku di semua perangkat. Kamera H6C tidak punya Rotate di ONVIF, jadi stream dan rekaman tetap apa adanya: panel memutar live, putar ulang, foto, grid, dan zona; tombol PTZ ikut dibalik; deteksi orang memutar frame sebelum YOLOX (model ini gagal mengenali orang terbalik) lalu mengembalikan kotaknya ke koordinat stream; snapshot dan foto Telegram diputar. Klip MP4 yang diunduh tetap terbalik. |
 | **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Panel di balik HTTP Basic auth. |
 | **Kesehatan** | Panel memperingatkan kalau rekaman berhenti ditulis > 5 menit, HDD tidak ter-mount / hampir penuh, kamera offline, atau deteksi mati. |
 
@@ -274,6 +275,7 @@ langkah pelacak dan putar-balik "Depan" ikut mengirim ulang).
 | `/api/recordings?day=YYYY-MM-DD` | Semua segmen satu hari, dengan jam mulai (dari nama file) |
 | `/api/days` | Hari yang punya rekaman/gerakan, dengan jumlahnya |
 | `/api/events?day=YYYY-MM-DD&limit=` | Event gerak satu hari |
+| `/api/view` | POST `{"rotate": 0 \| 180}`: kamera dipasang terbalik (tombol putar di panel) |
 | `/api/motion/zones` | GET/POST zona yang diabaikan detektor: `{"ignore": [[x0,y0,x1,y1], ...]}` (0–1) |
 | `/rec/<file>` | File rekaman langsung (Range) |
 | `/play/<file>` | Playback hasil transcode |
