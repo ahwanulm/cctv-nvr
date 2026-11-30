@@ -918,6 +918,30 @@ def talk_info(cam):
                                    f"di stream {name}"}
 
 
+def listen_info(cam):
+    """Does the live stream carry the camera's microphone? None = cannot tell.
+
+    The panel's "Dengar" asks go2rtc for an audio codec; this says whether
+    there is one to get. The H6C's mic comes through h6c_hd / h6c_mse
+    (#audio=copy in go2rtc.yaml); the V380 puts no audio in its RTSP at all
+    (DESCRIBE: one video track), though its ONVIF lists an AAC encoder.
+    go2rtc lists a stream's tracks only while it runs, hence None.
+    """
+    seen = False
+    for name in (cam["streams"]["hd"], cam["streams"]["sd"]):
+        try:
+            _, body, _ = http_get(GO2RTC + "/api/streams?src=" + urllib.parse.quote(name), timeout=3)
+            info = json.loads(body.decode() or "{}") or {}
+        except Exception:
+            continue
+        for p in info.get("producers") or []:
+            medias = [str(m) for m in p.get("medias") or []]
+            seen = seen or bool(medias)
+            if any(m.startswith("audio, recvonly") for m in medias):
+                return True
+    return False if seen else None
+
+
 def _go2rtc_play(stream, src, timeout):
     q = urllib.parse.urlencode({"dst": stream, "src": src})
     req = urllib.request.Request(GO2RTC + "/api/streams?" + q, data=b"", method="POST")
@@ -1415,7 +1439,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/talk/status":
             info = talk_info(cam)
-            return self._send(200, json.dumps({k: info[k] for k in ("ok", "reason", "codec") if k in info}))
+            out = {k: info[k] for k in ("ok", "reason", "codec") if k in info}
+            out["listen"] = listen_info(cam)
+            return self._send(200, json.dumps(out))
 
         if path == "/api/ptz/home/status":
             return self._send(200, json.dumps(

@@ -63,6 +63,8 @@ open source, semua rekaman tetap di HDD lokal.
 | **Kamera terbalik** | Tombol putar (ikon panah melingkar) di pojok kanan atas gambar memutar tampilan 180°, per kamera, tersimpan di box (`view.json` di folder state kamera) sehingga berlaku di semua perangkat. Kamera H6C tidak punya Rotate di ONVIF, jadi stream dan rekaman tetap apa adanya: panel memutar live, putar ulang, foto, grid, dan zona; tombol PTZ ikut dibalik; deteksi orang memutar frame sebelum YOLOX (model ini gagal mengenali orang terbalik) lalu mengembalikan kotaknya ke koordinat stream; snapshot dan foto Telegram diputar. Klip MP4 yang diunduh tetap terbalik. |
 | **Layar penuh** | Tombol di pojok kanan atas gambar (atau klik dua kali pada gambar) membuat seluruh panggung layar penuh, live maupun putar ulang, dengan PTZ dan tombol tetap di atas gambar. HP diputar ke landscape otomatis bila browser mengizinkan. Browser tanpa layar penuh elemen (Safari iPhone) memakai mode cadangan: gambar menutupi seluruh jendela, Esc / tombol yang sama untuk keluar. |
 | **Bicara ke kamera** | Tombol mikrofon: suara mikrofon HP/laptop keluar dari speaker kamera lewat backchannel audio go2rtc, tanpa sesi RTSP tambahan. Klik untuk mulai, klik lagi untuk berhenti; satu perangkat per kamera. Butuh HTTPS. Lihat "Bicara ke kamera". |
+| **Dengar suara kamera** | Tombol speaker: live dibuka ulang dengan audio mikrofon kamera (H6C: AAC 16 kHz) dan tidak lagi dibisukan. Mati secara default — live yang dibisukan tetap stream video saja. Kamera tanpa audio di RTSP (V380) menampilkan tombolnya redup. Lihat "Dengar suara kamera". |
+| **Tanpa layar hitam** | Video live baru memakai foto terbaru kamera (`.latest.jpg`, 2× per detik) sebagai poster sampai keyframe pertama tiba, dan `cctv-warm@h6c_hd` menjaga stream HD H6C tetap menyala (pembuka pertama 4,4 s → 0,5–2 s, diukur dengan `tools/first_frame.py`). |
 | **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Panel di balik HTTP Basic auth. |
 | **Kesehatan** | Panel memperingatkan kalau rekaman berhenti ditulis > 5 menit, HDD tidak ter-mount / hampir penuh, kamera offline, atau deteksi mati. |
 
@@ -283,6 +285,28 @@ mengulang semua ayunan itu dua menit kemudian. Sekarang `cams/v380.env`:
 Pelacak memilih langkah yang mendaratkan orang paling dekat ke tengah, dan
 "kembali ke depan" membuang pasangan gerak yang saling meniadakan (kiri N +
 kanan N) sebelum memutar balik catatannya.
+
+## Dengar suara kamera
+
+H6C mengirim audio mikrofonnya (AAC 16 kHz) di kedua stream RTSP-nya. Stream
+untuk browser dulu `#video=copy` saja; sekarang `#video=copy#audio=copy`, tapi
+go2rtc hanya mengirim track yang **diminta** penonton. Panel meminta codec
+audio (`mp4a.40.2`) hanya setelah tombol speaker ditekan, jadi live yang
+dibisukan tetap stream video saja, persis seperti sebelumnya. Konsumen lain
+(rekaman, deteksi gerak, pembaca ptzd) semuanya memakai `-an`. Rekaman di HDD
+tetap tanpa suara.
+
+Terukur di Chrome (30 Nov): dengan suara, video 15 fps, 0,6 detik di belakang
+live, tidak dipercepat. Browser memutar suara hanya setelah pengguna mengetuk
+sesuatu; kalau tetap ditolak (iPhone), panel kembali bisu dan memberi tahu.
+`GET /api/talk/status` menjawab `"listen": true/false` (null kalau stream
+belum jalan).
+
+**V380 tidak bisa**, baik dengar maupun bicara: ONVIF-nya mencantumkan encoder
+audio AAC tapi RTSP-nya (`/live/ch00_0` dan `_1`, juga URI dari
+`GetStreamUri`) hanya berisi satu track video (`DESCRIBE`), dan ia tidak punya
+`AudioOutput` (`GetAudioOutputs` → `ActionNotSupported`). Aplikasi V380
+memakai protokol cloud-nya sendiri untuk suara.
 
 ## Bicara ke kamera
 

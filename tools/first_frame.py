@@ -25,7 +25,11 @@ import time
 import urllib.request
 
 GO2RTC = os.environ.get("GO2RTC", "127.0.0.1:1984")
-CODECS = "avc1.640029,avc1.64002A,avc1.640033,avc1.4D0029,avc1.42E01E,hvc1.1.6.L153.B0,mp4a.40.2,opus"
+# What the viewer offers. The panel offers video only unless "Dengar" is on;
+# NO_AUDIO=1 measures that case.
+CODECS = "avc1.640029,avc1.64002A,avc1.640033,avc1.4D0029,avc1.4D4032,avc1.42E01E,hvc1.1.6.L153.B0"
+if os.environ.get("NO_AUDIO") != "1":
+    CODECS += ",mp4a.40.2,mp4a.40.5,opus"
 
 
 def consumers(src):
@@ -78,10 +82,16 @@ def measure(src):
     ws_send(s, json.dumps({"type": "mse", "value": CODECS}))
     init_s = media_s = None
     frags = 0
+    codecs = None
     try:
         while True:
             op, data = ws_frame(s)
             now = time.time() - t0
+            if op == 1 and codecs is None:
+                try:
+                    codecs = json.loads(data).get("value")
+                except ValueError:
+                    pass
             if op == 2:
                 if init_s is None:
                     init_s = now
@@ -99,7 +109,7 @@ def measure(src):
     r = lambda v: round(v, 2) if v is not None else None  # noqa: E731
     return {"src": src, "warm_consumers": warm, "init_s": r(init_s), "media_s": r(media_s),
             "gap_s": r(media_s - init_s) if init_s is not None and media_s is not None else None,
-            "frags_per_s": round(frags / 2.0, 1)}
+            "frags_per_s": round(frags / 2.0, 1), "codecs": codecs}
 
 
 if __name__ == "__main__":

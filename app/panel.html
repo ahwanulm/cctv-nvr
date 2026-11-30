@@ -382,6 +382,8 @@ dialog.wide{width:min(900px,96vw)}
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button>
         <button type="button" class="ovb on" id="ptzBtn" onclick="togglePtz()" aria-label="Tampilkan kontrol PTZ" title="kontrol arah kamera">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m12 7-2 2h4zM12 17l-2-2h4zM7 12l2-2v4zM17 12l-2-2v4z"/></svg></button>
+        <button type="button" class="ovb" id="listenBtn" onclick="toggleListen()" aria-label="Dengar suara kamera" aria-pressed="false" title="dengar suara dari mikrofon kamera" hidden>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z"/><g id="listenWaves" style="display:none"><path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/></g><g id="listenX"><path d="m17 10 4 4M21 10l-4 4"/></g></svg></button>
         <button type="button" class="ovb" id="talkBtn" onclick="toggleTalk()" aria-label="Bicara lewat speaker kamera" aria-pressed="false" title="bicara: suara mikrofon perangkat ini keluar dari speaker kamera" hidden>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
         <button type="button" class="ovb" id="splitBtn" onclick="setView('grid')" aria-label="Semua kamera (split)" title="semua kamera sekaligus" hidden>
@@ -1424,6 +1426,43 @@ class TalkProc extends AudioWorkletProcessor{
   process(ins){ const ch = ins[0] && ins[0][0]; if(ch) this.f(ch); return true; }
 }
 registerProcessor('talk-proc', TalkProc);`;
+// ---- listen: the camera's microphone in the live view ("Dengar") ----------
+// Off by default: a browser plays sound only after a tap, and the muted
+// video-only stream is what the live player was tuned on. On, the live view
+// is reopened asking go2rtc for audio as well (startMse) and unmuted. The
+// choice is kept while switching cameras; one without audio (V380: none in
+// its RTSP) just shows the button dimmed.
+const LISTEN = {on: false};
+function camListen(){ return !(TALK.info && TALK.info.listen === false); }
+function listenUi(){
+  const b = $('#listenBtn');
+  const can = camListen(), on = LISTEN.on && can;
+  b.hidden = !CAM || S.mode === 'play' || $('#kindChip').textContent !== 'MSE';   // HLS: no audio track
+  b.classList.toggle('on', on);
+  b.classList.toggle('talkoff', !can);
+  b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  $('#listenWaves').style.display = on ? '' : 'none';
+  $('#listenX').style.display = on ? 'none' : '';
+  b.title = !can ? 'kamera ini tidak mengirim suara (RTSP-nya hanya berisi video)'
+    : on ? 'matikan suara kamera' : 'dengar suara dari mikrofon kamera';
+}
+function toggleListen(){
+  if(!camListen()){ msg('kamera ini tidak mengirim suara (RTSP-nya hanya berisi video)'); return; }
+  LISTEN.on = !LISTEN.on;
+  listenUi();
+  if(S.mode === 'live' && S.view !== 'grid'){ closeMse(); startLive(); }
+  msg(LISTEN.on ? 'suara kamera menyala' : 'suara kamera dimatikan');
+}
+function listenNoAudio(){
+  if(TALK.info) TALK.info.listen = false;
+  listenUi();
+  msg('kamera ini tidak mengirim suara');
+}
+function listenBlocked(){
+  LISTEN.on = false;
+  listenUi();
+  msg('browser menahan suara — ketuk tombol speaker sekali lagi');
+}
 function camTalk(){ return !!(CAM && CAM.talk !== false); }
 function talkUi(){
   const b = $('#talkBtn'), st = TALK.state;
@@ -1437,6 +1476,7 @@ function talkUi(){
   $('#talkChip').hidden = st === 'off' || S.mode === 'play';
   $('#talkTxt').textContent = st === 'on' ? 'BICARA' : 'MENYAMBUNG…';
   if(st === 'off') $('#talkLvl').style.width = '0';
+  listenUi();
 }
 async function talkCheck(){
   TALK.info = null;
@@ -1829,6 +1869,7 @@ function startMse(opts){
     applyCrop();
   }
   const v = holder.querySelector('video');
+  if(!tile && LISTEN.on) v.muted = false;
 
   // The codec string must match the real stream, or the decoder rejects slices
   // exactly when the bitrate rises (movement) and the picture freezes. It used
@@ -1839,8 +1880,15 @@ function startMse(opts){
   // which codecs this browser can take, as its own player does.
   const CANDIDATES = ['avc1.640029', 'avc1.64002A', 'avc1.640033', 'avc1.4D4032',
                       'avc1.4D401F', 'avc1.42E01E', 'hvc1.1.6.L153.B0'];
-  const offer = CANDIDATES.filter(c => MS.isTypeSupported('video/mp4; codecs="' + c + '"')).join(',')
+  let offer = CANDIDATES.filter(c => MS.isTypeSupported('video/mp4; codecs="' + c + '"')).join(',')
                 || 'avc1.640029';
+  // "Dengar": only then is audio asked for, so go2rtc sends a video-only
+  // stream otherwise -- exactly what this player was tuned on
+  const wantAudio = !tile && LISTEN.on;
+  if(wantAudio){
+    const aud = ['mp4a.40.2', 'mp4a.40.5', 'opus'].filter(c => MS.isTypeSupported('audio/mp4; codecs="' + c + '"'));
+    if(aud.length) offer += ',' + aud.join(',');
+  }
   let mime = null;
 
   const ms = new MS();
@@ -1952,6 +2000,7 @@ function startMse(opts){
   function makeBuffer(m){
     try{
       mime = m;
+      if(wantAudio && !/mp4a|opus/i.test(m)) listenNoAudio();
       sb = ms.addSourceBuffer(m);
       sb.mode = 'segments';
       sb.addEventListener('updateend', ()=>{ pump(); });
@@ -2032,7 +2081,13 @@ function startMse(opts){
   function ensurePlaying(){
     if(closed) return;
     if(!v.paused && v.currentTime > 0) return;
-    try{ v.play().catch(()=>{}); }catch(e){}
+    try{
+      v.play().catch(e => {
+        // a browser that allows only muted autoplay (iPhone, a tab with no
+        // tap yet): keep the picture, drop the sound, say so
+        if(e && e.name === 'NotAllowedError' && !v.muted){ v.muted = true; listenBlocked(); }
+      });
+    }catch(e){}
     if(++playTries < 60) setTimeout(ensurePlaying, 500);
   }
   v.addEventListener('loadeddata', ()=>{ playTries = 0; ensurePlaying(); });
@@ -2189,7 +2244,7 @@ function startLive(){
   startHls();
   msg('live: HLS (mode kompatibel)');
 }
-function setKind(k){ $('#kindChip').textContent = k; $('#qChip').hidden = k !== 'MSE' || S.mode === 'play'; }
+function setKind(k){ $('#kindChip').textContent = k; $('#qChip').hidden = k !== 'MSE' || S.mode === 'play'; listenUi(); }
 // Live quality. Both are the camera's own H.264 relayed by go2rtc with no
 // transcode, so HD costs bandwidth, not CPU on the box. Phones default to SD.
 let liveQ = 'hd';

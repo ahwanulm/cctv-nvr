@@ -35,10 +35,15 @@ streams:
   # change copy to h264 (a transcode).
   # Sources are go2rtc's OWN rtsp server, NOT the camera: the camera accepts
   # only 2 concurrent RTSP sessions and both are used by h6c_main and h6c_sub.
+  #
+  # #audio=copy passes the camera's microphone (AAC 16 kHz) through. A viewer
+  # gets it only if it asks for an audio codec: the panel asks only once
+  # "Dengar" is on, so the muted live view stays video-only. Every other
+  # consumer (recorder, motion, ptzd reader) runs ffmpeg with -an.
   h6c_mse:
-    - ffmpeg:rtsp://127.0.0.1:8554/h6c_sub#video=copy
+    - ffmpeg:rtsp://127.0.0.1:8554/h6c_sub#video=copy#audio=copy
   h6c_hd:
-    - ffmpeg:rtsp://127.0.0.1:8554/h6c_main#video=copy
+    - ffmpeg:rtsp://127.0.0.1:8554/h6c_main#video=copy#audio=copy
 
   # NEVER add a stream that dials the camera directly. A third session is
   # rejected, or worse, silently corrupts the other two (broken video and a
