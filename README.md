@@ -198,13 +198,63 @@ python3 tools/gap_attrib.py 300
 ```
 
 Skrip ini cek sintaks Python, mem-backup `web.py` di box, menyalin kode, dan
-merestart layanan. Secret di box tidak disentuh.
+merestart layanan (termasuk instance `cctv-motion@*` / `cctv-ptzd@*` kamera
+tambahan). Secret di box tidak disentuh.
+
+## Kamera tambahan
+
+Box ini bisa melayani lebih dari satu kamera; panel menampilkan pemilih
+kamera begitu `/opt/cctv/cameras.json` berisi lebih dari satu entri. Tanpa
+file itu semuanya berjalan seperti satu kamera dulu. Contoh yang terpasang
+(Ezviz H6C + V380):
+
+```json
+[
+  {"id": "h6c", "name": "Ezviz H6C", "legacy": true},
+  {"id": "v380", "name": "V380", "streams": {"sd": "v380_sub", "hd": "v380_main"},
+   "hd_label": "1280×720", "sd_label": "640×360"}
+]
+```
+
+* Kamera `legacy` tetap memakai path lama (`cctv/rec`, `cctv/motion`,
+  `/opt/cctv/ptz_home.json`, layanan `cctv-motion` / `cctv-ptzd`), jadi riwayat
+  14 harinya tidak berpindah.
+* Kamera lain mendapat `$HDD_MOUNT/cctv/cams/<id>/{rec,motion}`,
+  `/opt/cctv/cams/<id>/` (zona, posisi depan, ikuti orang) dan instance
+  `cctv-motion@<id>`, `cctv-ptzd@<id>`, `cctv-hls@<id>` (HLS hanya on-demand).
+* Satu `cctv-recorder` merekam semua kamera, jadi retensi dan pembersihan
+  disk darurat menghapus file tertua dari kamera mana pun.
+* Semua endpoint di bawah menerima `?cam=<id>`; tanpa itu = kamera pertama.
+
+Langkah menambah kamera `<id>`:
+
+1. Stream di `/opt/cctv/go2rtc.yaml`: `<id>_main` dan `<id>_sub` (masing-masing
+   satu sesi ke kamera). Kalau SDP kamera sudah membawa `sprop-parameter-sets`
+   (V380: ya), browser bisa memutar keduanya langsung, cukup isi
+   `"streams": {"sd": "<id>_sub", "hd": "<id>_main"}`. Kalau tidak (H6C), buat
+   juga `<id>_mse` / `<id>_hd` lewat `ffmpeg:...#video=copy` seperti H6C.
+2. `/opt/cctv/cams/<id>.env` (chmod 600): `CAM_IP`, `CAM_ONVIF_PORT` (V380:
+   8899), `CAM_USER`, `CAM_PASS`, dan kalibrasi "Ikuti orang"
+   `PTZ_TRACK_FULL_PAN_MS` / `PTZ_TRACK_FULL_TILT_MS` / `PTZ_TRACK_MAX_MS`
+   (ms motor untuk satu lebar/tinggi gambar; V380 terukur ±18 s per lebar,
+   H6C 3,4 s).
+3. Entri di `/opt/cctv/cameras.json`, lalu
+   `systemctl restart go2rtc cctv-recorder cctv-web` dan
+   `systemctl enable --now cctv-motion@<id> cctv-ptzd@<id>`.
+
+Catatan V380 (firmware "macro-video", 192.168.1.12): RTSP `/live/ch00_0`
+(1280×720) dan `/live/ch00_1` (640×360), H.264 20 fps, **tanpa login**; ONVIF
+di port 8899 menerima password kosong. `GetStatus` selalu melaporkan posisi
+0,0, jadi "Depan" memakai cara yang sama dengan H6C (catatan gerakan +
+pencocokan gambar). Kalau password perangkat diisi di aplikasi V380, isi juga
+di `cams/v380.env` dan URL RTSP di `go2rtc.yaml`.
 
 ## Endpoint
 
 | Path | Keterangan |
 |---|---|
 | `/` | Panel web (Basic auth) |
+| `/api/cameras` | Daftar kamera (id, nama, stream live) |
 | `/api/status` | Status sistem, kamera, motion |
 | `/api/ptz/<arah>` | `up` `down` `left` `right` `center` `stop`, `?ms=2000&speed=6` |
 | `/api/ptz/<arah>?hold=1` | mulai bergerak, tetap bergerak sampai `/api/ptz/stop` |

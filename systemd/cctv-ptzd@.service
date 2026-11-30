@@ -1,0 +1,26 @@
+# PTZ daemon for an additional camera: cctv-ptzd@<id> (see app/cams.py).
+# The original camera keeps the plain cctv-ptzd service.
+[Unit]
+Description=CCTV PTZ daemon (%i, ONVIF over LAN)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/opt/cctv/cctv.env
+# CAM_IP / CAM_ONVIF_PORT / CAM_USER / CAM_PASS (+ PTZ_TRACK_* calibration)
+# for this camera live here, chmod 600, not in git.
+EnvironmentFile=/opt/cctv/cams/%i.env
+Environment=CAM_ID=%i
+RuntimeDirectory=cctv-ptz-%i
+Environment=PTZ_SOCK=/run/cctv-ptz-%i/ptzd.sock
+ExecStart=/usr/bin/python3 /opt/cctv/ptzd.py
+Restart=always
+RestartSec=5
+User=root
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cctv-ptzd-%i
+
+[Install]
+WantedBy=multi-user.target

@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""CCTV web/API server for Ezviz CS-H6C on Armbian.
+"""CCTV web/API server on Armbian, for every camera in cams.py.
+
+Every camera-specific endpoint takes ``?cam=<id>`` (default: the first
+camera, so old bookmarks and scripts keep working).
 
 Serves:
   /                 -> UI (live view, recordings, PTZ, motion events)
+  /api/cameras      -> the configured cameras
   /api/status       -> service & camera status
   /api/recordings   -> list recorded segments
   /api/snapshot     -> fresh JPEG snapshot
@@ -29,21 +33,27 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cams  # noqa: E402
 
 GO2RTC = os.environ.get("GO2RTC_URL", "http://127.0.0.1:1984")
 HLS_BASE = GO2RTC + "/api"
 _HDD = os.environ.get("HDD_MOUNT", "/mnt/hdd")
-REC_DIR = os.path.join(_HDD, "cctv/rec")
 SNAP_DIR = os.path.join(_HDD, "cctv/snap")
-HLS_DIR = os.environ.get("HLS_DIR", "/run/cctv-hls")
 ENV_FILE = os.environ.get("CCTV_ENV_FILE", "/opt/cctv/web.env")
+
+CAMS = cams.load()
+CAM_BY_ID = {c["id"]: c for c in CAMS}
+DEFAULT_CAM = CAMS[0]
 
 USER = os.environ.get("CCTV_USER", "admin")
 PASSWORD = os.environ.get("CCTV_PASS", "")
 # Only for local development: serve without a password.
 NO_AUTH = os.environ.get("CCTV_NO_AUTH") == "1"
-BRAND = "CCTV H6C"
+BRAND = "CCTV"
 
 def load_env():
     global USER, PASSWORD
@@ -88,54 +98,54 @@ def go2rtc_streams():
 # once nobody has touched HLS for HLS_IDLE_SECS.
 # ----------------------------------------------------------------------------
 HLS_IDLE_SECS = 120
-_hls_last_use = 0.0
+_hls_last_use = {}      # camera id -> last /hls/ request
 _hls_lock = threading.Lock()
 
 
-def hls_touch():
-    global _hls_last_use
-    _hls_last_use = time.time()
+def hls_touch(cam):
+    _hls_last_use[cam["id"]] = time.time()
 
 
-def hls_running():
+def hls_running(cam):
     try:
-        out = subprocess.run(["systemctl", "is-active", "cctv-hls"],
+        out = subprocess.run(["systemctl", "is-active", cam["hls_unit"]],
                              capture_output=True, text=True, timeout=5)
         return out.stdout.strip() == "active"
     except Exception:
-        return os.path.exists(os.path.join(HLS_DIR, "index.m3u8"))
+        return os.path.exists(os.path.join(cam["hls_dir"], "index.m3u8"))
 
 
-def hls_start():
+def hls_start(cam):
     """Start the muxer once; concurrent callers do not stack up."""
     with _hls_lock:
-        if hls_running():
+        if hls_running(cam):
             return
         try:
-            subprocess.run(["systemctl", "start", "cctv-hls"],
+            subprocess.run(["systemctl", "start", cam["hls_unit"]],
                            capture_output=True, timeout=20)
         except Exception:
             pass
 
 
 def hls_stop_if_idle():
-    global _hls_last_use
-    if not _hls_last_use:
-        # Nothing used HLS since this process started -- but a muxer may still
-        # be running from before a restart, and with no timestamp it was never
-        # stopped (found running on the box after a deploy). Give it one idle
-        # period from now, then stop it like any other.
-        if hls_running():
-            _hls_last_use = time.time()
-        return
-    if time.time() - _hls_last_use < HLS_IDLE_SECS:
-        return
-    with _hls_lock:
-        try:
-            subprocess.run(["systemctl", "stop", "cctv-hls"],
-                           capture_output=True, timeout=20)
-        except Exception:
-            pass
+    for cam in CAMS:
+        last = _hls_last_use.get(cam["id"], 0.0)
+        if not last:
+            # Nothing used HLS since this process started -- but a muxer may
+            # still be running from before a restart, and with no timestamp it
+            # was never stopped (found running on the box after a deploy).
+            # Give it one idle period from now, then stop it like any other.
+            if hls_running(cam):
+                _hls_last_use[cam["id"]] = time.time()
+            continue
+        if time.time() - last < HLS_IDLE_SECS:
+            continue
+        with _hls_lock:
+            try:
+                subprocess.run(["systemctl", "stop", cam["hls_unit"]],
+                               capture_output=True, timeout=20)
+            except Exception:
+                pass
 
 
 _MOOV_CACHE = {}
@@ -196,7 +206,6 @@ def mp4_closed(path, size, mtime):
 #   * a job nobody has polled for PLAY_STALE seconds (the viewer clicked
 #     another clip or closed the tab) is killed.
 PLAY_CACHE = os.path.join(_HDD, "cctv/playcache")
-REC_SUB_DIR = os.path.join(_HDD, "cctv/rec-sub")
 PLAY_JOBS = 1
 PLAY_STALE = 12.0
 _play_lock = threading.Lock()
@@ -212,7 +221,12 @@ def playback_key(full):
 
 
 def playback_source(full):
-    """The file to convert for ``full``: its substream twin if usable."""
+    """The file to convert for ``full``: its substream twin if usable.
+
+    The twin lives in the camera's rec-sub/, the sibling of the rec/ that
+    holds ``full`` (rec/<day>/<name> -> rec-sub/<day>/...).
+    """
+    rec_sub_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(full))), "rec-sub")
     # The two recorders cut on their own keyframes, so a segment's name can
     # differ by a few seconds between streams (main 13:00:02, sub 13:00:00).
     # Match the sub segment whose start is nearest, within SUB_MATCH seconds.
@@ -222,8 +236,8 @@ def playback_source(full):
     t0 = datetime.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S")
     day = os.path.basename(os.path.dirname(full))
     best = None
-    for p in glob.glob(os.path.join(REC_SUB_DIR, day, t0.strftime("%Y%m%d-%H") + "*.mp4")) + \
-            glob.glob(os.path.join(REC_SUB_DIR, day, (t0 - datetime.timedelta(minutes=1)).strftime("%Y%m%d-%H%M") + "*.mp4")):
+    for p in glob.glob(os.path.join(rec_sub_dir, day, t0.strftime("%Y%m%d-%H") + "*.mp4")) + \
+            glob.glob(os.path.join(rec_sub_dir, day, (t0 - datetime.timedelta(minutes=1)).strftime("%Y%m%d-%H%M") + "*.mp4")):
         sm = _SEG_RE.fullmatch(os.path.basename(p))
         if not sm:
             continue
@@ -410,16 +424,17 @@ def prune_play_cache(max_gb=8):
         pass
 
 
-def rec_list(limit=200):
+def rec_list(cam, limit=200):
+    rec_dir = cam["rec_dir"]
     items = []
-    for p in glob.glob(os.path.join(REC_DIR, "**", "*.mp4"), recursive=True):
+    for p in glob.glob(os.path.join(rec_dir, "**", "*.mp4"), recursive=True):
         try:
             st = os.stat(p)
         except OSError:
             continue
         if st.st_size < 1024:
             continue
-        rel = os.path.relpath(p, REC_DIR)
+        rel = os.path.relpath(p, rec_dir)
         items.append({
             "file": rel,
             "size": st.st_size,
@@ -435,7 +450,7 @@ _DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _SEG_RE = re.compile(r"(\d{8}-\d{6})\.mp4")
 
 
-def rec_day(day):
+def rec_day(cam, day):
     """Every segment of one day, oldest first, with its real START time.
 
     The recorder names each segment after the moment it began
@@ -443,7 +458,7 @@ def rec_day(day):
     end. The timeline needs the start, so it comes from the name.
     """
     items = []
-    for p in _day_files(day):
+    for p in _day_files(cam, day):
         m = _SEG_RE.fullmatch(os.path.basename(p))
         try:
             st = os.stat(p)
@@ -459,7 +474,7 @@ def rec_day(day):
         # showing "sedang direkam" forever.
         live = not closed and time.time() - st.st_mtime < STALE_SECS
         items.append({
-            "file": os.path.relpath(p, REC_DIR),
+            "file": os.path.relpath(p, cam["rec_dir"]),
             "size": st.st_size,
             "start": start.strftime("%H:%M:%S"),
             "start_ts": int(start.timestamp()),
@@ -474,7 +489,7 @@ def rec_day(day):
 STALE_SECS = 180   # a segment is 120 s; no write for longer means ffmpeg is gone
 
 
-def _day_files(day):
+def _day_files(cam, day):
     """Segments that BELONG to ``day``, wherever they were filed.
 
     The recorder used to keep writing into the previous day's folder after
@@ -485,23 +500,24 @@ def _day_files(day):
     prev = (datetime.date.fromisoformat(day) - datetime.timedelta(days=1)).isoformat()
     out = []
     for d in (prev, day):
-        for p in glob.glob(os.path.join(REC_DIR, d, stamp + "-*.mp4")):
+        for p in glob.glob(os.path.join(cam["rec_dir"], d, stamp + "-*.mp4")):
             if _SEG_RE.fullmatch(os.path.basename(p)):
                 out.append(p)
     return out
 
 
-_ev_cache = {"key": None, "items": []}
+_ev_cache = {}     # camera id -> {"key", "items"}
 
 
-def _read_events():
-    """All local events, parsed once per change of the file.
+def _read_events(cam):
+    """All local events of one camera, parsed once per change of the file.
 
     The file now holds 14 days (thousands of lines) and the panel polls it
     every 30 s, so parsing it on every request would be wasted CPU on the STB.
     """
-    path = os.path.join(_HDD, "cctv/motion/events.jsonl")
-    side = os.path.join(_HDD, "cctv/motion/persons.jsonl")
+    path = os.path.join(cam["motion_dir"], "events.jsonl")
+    side = os.path.join(cam["motion_dir"], "persons.jsonl")
+    cache = _ev_cache.setdefault(cam["id"], {"key": None, "items": []})
     try:
         st = os.stat(path)
     except OSError:
@@ -512,8 +528,8 @@ def _read_events():
     except OSError:
         skey = None
     key = (st.st_mtime_ns, st.st_size, skey)
-    if _ev_cache["key"] == key:
-        return _ev_cache["items"]
+    if cache["key"] == key:
+        return cache["items"]
     try:
         with open(path, "r", encoding="utf-8") as fh:
             lines = fh.readlines()
@@ -533,8 +549,8 @@ def _read_events():
                         continue
         except OSError:
             pass
-    _ev_cache["key"] = key
-    _ev_cache["items"] = out = []
+    cache["key"] = key
+    cache["items"] = out = []
     for line in lines:
         line = line.strip()
         if not line:
@@ -560,15 +576,16 @@ def is_person(e):
     return p is not None and p >= PERSON_CONF
 
 
-def days_list(limit=14):
+def days_list(cam, limit=14):
     """Days that have recordings or motion, newest first, with counts."""
     counts = {}
+    rec_dir = cam["rec_dir"]
     try:
-        for d in os.listdir(REC_DIR):
+        for d in os.listdir(rec_dir):
             if not _DAY_RE.fullmatch(d):
                 continue
             # count by the date in the segment NAME (see _day_files)
-            for p in glob.glob(os.path.join(REC_DIR, d, "*.mp4")):
+            for p in glob.glob(os.path.join(rec_dir, d, "*.mp4")):
                 m = _SEG_RE.fullmatch(os.path.basename(p))
                 if m:
                     s = m.group(1)
@@ -577,7 +594,7 @@ def days_list(limit=14):
     except OSError:
         pass
     persons = {}
-    for e in _read_events():
+    for e in _read_events(cam):
         d = str(e.get("time", ""))[:10]
         if _DAY_RE.fullmatch(d):
             counts.setdefault(d, [0, 0])[1] += 1
@@ -588,23 +605,22 @@ def days_list(limit=14):
              "persons": persons.get(d, 0)} for d in days]
 
 
-def motion_info():
-    """Motion service status + counters."""
-    out = {"active": False, "events": 0, "last": None}
+def unit_active(unit):
     try:
-        r = subprocess.run(["systemctl", "is-active", "cctv-motion"],
+        r = subprocess.run(["systemctl", "is-active", unit],
                            capture_output=True, text=True, timeout=5)
-        out["active"] = r.stdout.strip() == "active"
+        return r.stdout.strip() == "active"
     except Exception:
-        pass
-    try:
-        with open(os.path.join(_HDD, "cctv/motion/events.jsonl"), "r", encoding="utf-8") as fh:
-            lines = [ln for ln in fh if ln.strip()]
-        out["events"] = len(lines)
-        if lines:
-            out["last"] = json.loads(lines[-1]).get("time")
-    except Exception:
-        pass
+        return False
+
+
+def motion_info(cam):
+    """Motion service status + counters for one camera."""
+    out = {"active": unit_active(cam["motion_unit"]), "events": 0, "last": None}
+    events = _read_events(cam)
+    out["events"] = len(events)
+    if events:
+        out["last"] = events[-1].get("time")
     return out
 
 
@@ -622,7 +638,7 @@ def disk_info():
             "mounted": True}
 
 
-def take_snapshot():
+def take_snapshot(cam):
     """Grab a JPEG via go2rtc instead of spawning a new ffmpeg + RTSP session.
 
     The camera allows only 2 RTSP sessions, and go2rtc already holds both, so
@@ -630,9 +646,10 @@ def take_snapshot():
     motion detector.
     """
     os.makedirs(SNAP_DIR, exist_ok=True)
-    name = datetime.datetime.now().strftime("snap-%Y%m%d-%H%M%S.jpg")
+    tag = "" if cam["legacy"] else cam["id"] + "-"
+    name = datetime.datetime.now().strftime(f"snap-{tag}%Y%m%d-%H%M%S.jpg")
     path = os.path.join(SNAP_DIR, name)
-    url = f"{GO2RTC}/api/frame.jpeg?src=h6c_main"
+    url = f"{GO2RTC}/api/frame.jpeg?src={cam['streams']['main']}"
     try:
         with urllib.request.urlopen(url, timeout=20) as r:
             data = r.read()
@@ -646,15 +663,24 @@ def take_snapshot():
 
 
 PTZ_DIRS = ("up", "down", "left", "right")
-PTZ_SOCK = os.environ.get("PTZ_SOCK", "/run/cctv-ptz/ptzd.sock")
 
 
-def ptz_raw(req, timeout=6.0):
-    """Send one request to the PTZ daemon. None if it is unreachable."""
+def ptz_sock(cam):
+    # PTZ_SOCK overrides only the first camera's socket (local development)
+    if cam is DEFAULT_CAM and os.environ.get("PTZ_SOCK"):
+        return os.environ["PTZ_SOCK"]
+    return cam["ptz_sock"]
+
+
+def ptz_raw(cam, req, timeout=6.0):
+    """Send one request to this camera's PTZ daemon."""
+    sock = ptz_sock(cam)
+    if not cam.get("ptz"):
+        return {"ok": False, "error": f"{cam['name']} tidak punya PTZ"}
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
-            s.connect(PTZ_SOCK)
+            s.connect(sock)
             s.sendall((json.dumps(req) + "\n").encode())
             buf = b""
             while not buf.endswith(b"\n"):
@@ -665,10 +691,10 @@ def ptz_raw(req, timeout=6.0):
         return json.loads(buf.decode("utf-8", "replace") or "{}")
     except Exception:
         return {"ok": False,
-                "error": f"daemon PTZ tidak berjalan ({PTZ_SOCK})"}
+                "error": f"daemon PTZ tidak berjalan ({sock})"}
 
 
-def ptz(dirname, action="start", speed=5, ms=900):
+def ptz(cam, dirname, action="start", speed=5, ms=900):
     """PTZ through the always-on ONVIF daemon.
 
     Two things had to change here:
@@ -695,31 +721,29 @@ def ptz(dirname, action="start", speed=5, ms=900):
         req = {"cmd": "move", "dir": dirname, "speed": speed, "ms": ms}
 
     timeout = 300.0 if req["cmd"] == "home" else 6.0
-    res = ptz_raw(req, timeout=timeout)
-    if res is not None:
-        return res
-    return {"ok": False,
-            "error": f"daemon PTZ tidak berjalan ({PTZ_SOCK})"}
+    return ptz_raw(cam, req, timeout=timeout)
 
 
-def motion_events(limit=20, day=None):
+def motion_events(cam, limit=20, day=None):
     """Local motion events (preferred), fallback to Ezviz cloud alarms.
 
     With ``day`` only that day's local events are returned and there is no
     cloud fallback: an empty day is a real answer, not a missing detector.
+    The cloud fallback exists only for the original (Ezviz) camera.
     """
     items = []
-    events = _read_events()
+    events = _read_events(cam)
     if day:
         events = [e for e in events if str(e.get("time", "")).startswith(day)]
+    q = "?cam=" + urllib.parse.quote(cam["id"])
     for e in reversed(events[-limit:]):
         items.append({"time": e.get("time"), "ts": e.get("ts"),
-                      "pic": "/motion/" + e.get("img", ""),
+                      "pic": "/motion/" + urllib.parse.quote(e.get("img", "")) + q,
                       "detail": e.get("detail"), "src": "lokal",
                       # None = not checked (no model / not backfilled yet)
                       "person": e.get("person"), "boxes": e.get("boxes") or [],
                       "is_person": is_person(e)})
-    if items or day:
+    if items or day or not cam["legacy"]:
         return items
 
     script = "/opt/cctv/events.py"
@@ -766,19 +790,25 @@ def panel_html():
 MANUAL_MARK = "/opt/cctv/manual-record"
 
 # Areas the motion detector ignores; motion.py re-reads the file on change.
-ZONES_FILE = os.environ.get("MOTION_ZONES", "/opt/cctv/motion_zones.json")
 MAX_ZONES = 20
 
 
-def read_zones():
+def zones_file(cam):
+    # MOTION_ZONES overrides only the first camera's file (local development)
+    if cam is DEFAULT_CAM and os.environ.get("MOTION_ZONES"):
+        return os.environ["MOTION_ZONES"]
+    return cam["zones"]
+
+
+def read_zones(cam):
     try:
-        with open(ZONES_FILE, "r", encoding="utf-8") as fh:
+        with open(zones_file(cam), "r", encoding="utf-8") as fh:
             return json.load(fh).get("ignore", [])
     except (OSError, ValueError):
         return []
 
 
-def write_zones(rects):
+def write_zones(cam, rects):
     """Validate [[x0,y0,x1,y1], ...] in 0..1 and store them atomically."""
     if not isinstance(rects, list) or len(rects) > MAX_ZONES:
         raise ValueError(f"maksimal {MAX_ZONES} zona")
@@ -790,11 +820,51 @@ def write_zones(rects):
         if x1 - x0 < 0.01 or y1 - y0 < 0.01:
             continue                       # a click, not a rectangle
         out.append([x0, y0, x1, y1])
-    tmp = ZONES_FILE + ".tmp"
+    path = zones_file(cam)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump({"ignore": out}, fh)
-    os.replace(tmp, ZONES_FILE)
+    os.replace(tmp, path)
     return out
+
+
+def cam_from(qs):
+    """The camera a request is about: ?cam=<id>, default the first one.
+
+    None for an unknown id (-> 404), never a silent fallback: a viewer who
+    asked for one camera must not be shown another camera's recordings.
+    """
+    cid = (qs.get("cam") or [""])[0]
+    if not cid:
+        return DEFAULT_CAM
+    return CAM_BY_ID.get(cid)
+
+
+def public_cam(c):
+    """What the panel needs to know about a camera. No paths, no secrets."""
+    return {"id": c["id"], "name": c["name"], "ptz": bool(c.get("ptz")),
+            "hide_logo": bool(c.get("hide_logo")),
+            "sd": c["streams"]["sd"], "hd": c["streams"]["hd"],
+            "sd_label": c.get("sd_label") or "", "hd_label": c.get("hd_label") or ""}
+
+
+def cam_status(cam, streams):
+    """Is this camera's recording still being written?"""
+    today = datetime.date.today()
+    today_files = _day_files(cam, today.isoformat())
+    # "recorder: active" only says the python process runs. What the viewer
+    # needs to know is whether segments are still being written: the age of
+    # the newest file says that.
+    newest = 0.0
+    for p in today_files or _day_files(cam, (today - datetime.timedelta(days=1)).isoformat()):
+        try:
+            newest = max(newest, os.path.getmtime(p))
+        except OSError:
+            pass
+    return {"camera": bool(streams.get(cam["streams"]["main"])),
+            "files_today": len(today_files),
+            "last_write_age": round(time.time() - newest) if newest else None}
 
 
 def safe_join(base, rel):
@@ -1000,54 +1070,48 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             return self._send(200, panel_html(), "text/html; charset=utf-8")
 
+        qs = urllib.parse.parse_qs(u.query)
+        cam = cam_from(qs)
+        if cam is None:
+            return self._send(404, json.dumps({"error": "kamera tidak dikenal",
+                                               "cameras": [c["id"] for c in CAMS]}))
+
+        if path == "/api/cameras":
+            return self._send(200, json.dumps({"items": [public_cam(c) for c in CAMS]}))
+
         if path == "/api/status":
             streams = go2rtc_streams()
-            cam = bool(streams.get("h6c_main"))
-            rec_active = False
-            try:
-                out = subprocess.run(["systemctl", "is-active", "cctv-recorder"],
-                                     capture_output=True, text=True, timeout=5)
-                rec_active = out.stdout.strip() == "active"
-            except Exception:
-                pass
-            today_files = _day_files(datetime.date.today().isoformat())
-            files_today = len(today_files)
-            # "recorder: active" only says the python process runs. What the
-            # viewer needs to know is whether segments are still being
-            # written: the age of the newest file says that.
-            newest = 0.0
-            for p in today_files or _day_files(
-                    (datetime.date.today() - datetime.timedelta(days=1)).isoformat()):
-                try:
-                    newest = max(newest, os.path.getmtime(p))
-                except OSError:
-                    pass
+            rec_active = unit_active("cctv-recorder")
+            st = cam_status(cam, streams)
+            others = [{"id": c["id"], "name": c["name"],
+                       "camera": bool(streams.get(c["streams"]["main"]))}
+                      for c in CAMS]
             return self._send(200, json.dumps({
-                "last_write_age": round(time.time() - newest) if newest else None,
+                **st,
+                "cam": cam["id"],
                 # The box's own clock and date: the panel draws "now" and picks
                 # "today" from this, not from the viewer's device, which may be
                 # in another time zone or simply wrong.
                 "now": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "camera": cam, "recorder": rec_active,
-                "files_today": files_today, "disk": disk_info(),
-                "motion": motion_info(),
+                "recorder": rec_active,
+                "disk": disk_info(),
+                "motion": motion_info(cam),
                 "manual_record": os.path.exists(MANUAL_MARK),
+                "cameras": others,
             }))
 
         if path == "/api/ptz/home/status":
             return self._send(200, json.dumps(
-                ptz_raw({"cmd": "home/status"}, timeout=30.0)))
+                ptz_raw(cam, {"cmd": "home/status"}, timeout=30.0)))
 
         if path == "/api/live/persons":
             # person boxes for the live picture; asking keeps detection on
             return self._send(200, json.dumps(
-                ptz_raw({"cmd": "live/persons"}, timeout=3.0)))
+                ptz_raw(cam, {"cmd": "live/persons"}, timeout=3.0)))
 
         if path == "/api/ptz/track/status":
             return self._send(200, json.dumps(
-                ptz_raw({"cmd": "track/status"}, timeout=5.0)))
-
-        qs = urllib.parse.parse_qs(u.query)
+                ptz_raw(cam, {"cmd": "track/status"}, timeout=5.0)))
 
         def qint(name, default, lo, hi):
             try:
@@ -1061,37 +1125,37 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/recordings":
             if day:
-                return self._send(200, json.dumps({"items": rec_day(day)}))
+                return self._send(200, json.dumps({"items": rec_day(cam, day)}))
             limit = qint("limit", 200, 1, 2000)
-            return self._send(200, json.dumps({"items": rec_list(limit)}))
+            return self._send(200, json.dumps({"items": rec_list(cam, limit)}))
 
         if path == "/api/days":
-            return self._send(200, json.dumps({"items": days_list()}))
+            return self._send(200, json.dumps({"items": days_list(cam)}))
 
         if path == "/api/motion/zones":
-            return self._send(200, json.dumps({"ignore": read_zones()}))
+            return self._send(200, json.dumps({"ignore": read_zones(cam)}))
 
         if path == "/api/events":
             limit = qint("limit", 20, 1, 2000)
             return self._send(200, json.dumps(
-                {"items": motion_events(limit, day or None)}))
+                {"items": motion_events(cam, limit, day or None)}))
 
         if path.startswith("/motion/"):
-            name = os.path.basename(path[8:])
-            return self._serve_file(os.path.join(_HDD, "cctv/motion", name))
+            name = os.path.basename(urllib.parse.unquote(path[8:]))
+            return self._serve_file(os.path.join(cam["motion_dir"], name))
 
         if path.startswith("/snap/"):
             name = os.path.basename(path[6:])
             return self._serve_file(os.path.join(SNAP_DIR, name))
 
         if path.startswith("/rec/"):
-            full = safe_join(REC_DIR, path[5:])
+            full = safe_join(cam["rec_dir"], path[5:])
             if not full:
                 return self._send(403, json.dumps({"error": "forbidden"}))
             return self._serve_file(full)
 
         if path.startswith("/play/"):
-            full = safe_join(REC_DIR, path[6:])
+            full = safe_join(cam["rec_dir"], path[6:])
             if not full:
                 return self._send(403, json.dumps({"error": "forbidden"}))
             if os.path.isfile(full) and not mp4_closed(
@@ -1121,14 +1185,14 @@ class Handler(BaseHTTPRequestHandler):
             # fallback (iOS Safari, or the manual "HLS" button): first request
             # starts it, and the janitor stops it after HLS_IDLE_SECS of no use.
             # ------------------------------------------------------------------
-            hls_touch()
-            if not hls_running():
-                hls_start()
+            hls_touch(cam)
+            if not hls_running(cam):
+                hls_start(cam)
                 return self._send(503, json.dumps({
                     "error": "stream belum siap", "retry": 3,
                 }), extra={"Retry-After": "3"})
 
-            full = os.path.join(HLS_DIR, name)
+            full = os.path.join(cam["hls_dir"], name)
             if not re.fullmatch(r"(index\.m3u8|seg\d+\.ts)", name):
                 return self._send(404, json.dumps({"error": "not found"}))
             if not os.path.isfile(full):
@@ -1139,7 +1203,8 @@ class Handler(BaseHTTPRequestHandler):
                         txt = fh.read()
                 except OSError as e:
                     return self._send(503, json.dumps({"error": str(e)[:120]}))
-                txt = re.sub(r"^(seg\d+\.ts)$", r"/hls/\1", txt, flags=re.M)
+                q = "?cam=" + urllib.parse.quote(cam["id"])
+                txt = re.sub(r"^(seg\d+\.ts)$", r"/hls/\1" + q, txt, flags=re.M)
                 return self._send(200, txt, "application/vnd.apple.mpegurl")
             return self._serve_file(full)
 
@@ -1152,10 +1217,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, json.dumps({"error": "permintaan lintas situs ditolak"}))
         u = urllib.parse.urlparse(self.path)
         path = u.path
+        qs = urllib.parse.parse_qs(u.query)
+        cam = cam_from(qs)
+        if cam is None:
+            return self._send(404, json.dumps({"error": "kamera tidak dikenal"}))
 
         if path.startswith("/api/ptz/"):
             d = path[len("/api/ptz/"):].strip("/")
-            qs = urllib.parse.parse_qs(u.query)
             try:
                 speed = int(qs.get("speed", ["5"])[0])
             except ValueError:
@@ -1172,33 +1240,33 @@ class Handler(BaseHTTPRequestHandler):
             # or accept an absolute position, so the daemon closes the loop on
             # the picture; it takes several seconds, hence the long timeout.
             if d == "home":
-                return self._send(200, json.dumps(ptz_raw({"cmd": "home"},
+                return self._send(200, json.dumps(ptz_raw(cam, {"cmd": "home"},
                                                           timeout=300.0)))
             if d == "home/save":
                 return self._send(200, json.dumps(
-                    ptz_raw({"cmd": "home/save"}, timeout=30.0)))
+                    ptz_raw(cam, {"cmd": "home/save"}, timeout=30.0)))
             if d == "home/status":
                 return self._send(200, json.dumps(
-                    ptz_raw({"cmd": "home/status"}, timeout=30.0)))
+                    ptz_raw(cam, {"cmd": "home/status"}, timeout=30.0)))
             if d == "home/clear":
                 return self._send(200, json.dumps(
-                    ptz_raw({"cmd": "home/clear"}, timeout=15.0)))
+                    ptz_raw(cam, {"cmd": "home/clear"}, timeout=15.0)))
             if d in ("track/on", "track/off"):
-                return self._send(200, json.dumps(ptz_raw({"cmd": d}, timeout=5.0)))
+                return self._send(200, json.dumps(ptz_raw(cam, {"cmd": d}, timeout=5.0)))
 
             if d == "stop":
-                return self._send(200, json.dumps(ptz("stop")))
+                return self._send(200, json.dumps(ptz(cam, "stop")))
             if d == "center":
                 # Legacy alias. GotoHomePosition is a no-op on this camera,
                 # so this now runs the picture-feedback version.
-                return self._send(200, json.dumps(ptz("center")))
+                return self._send(200, json.dumps(ptz(cam, "center")))
             if d not in PTZ_DIRS:
                 return self._send(400, json.dumps({
                     "ok": False, "error": f"arah tidak didukung: {d}",
                     "valid": list(PTZ_DIRS) + ["stop", "center", "home",
                                                "home/save", "home/status"]}))
             return self._send(200, json.dumps(
-                ptz(d, action="hold" if hold else "start", speed=speed, ms=ms)))
+                ptz(cam, d, action="hold" if hold else "start", speed=speed, ms=ms)))
 
         if path == "/api/motion/zones":
             try:
@@ -1206,7 +1274,7 @@ class Handler(BaseHTTPRequestHandler):
                 if n > 16384:
                     raise ValueError("terlalu besar")
                 body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
-                zones = write_zones(body.get("ignore", []))
+                zones = write_zones(cam, body.get("ignore", []))
             except (ValueError, TypeError, AttributeError) as e:
                 return self._send(400, json.dumps({"ok": False, "error": f"zona tidak valid: {e}"}))
             except OSError as e:
@@ -1214,7 +1282,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"ok": True, "ignore": zones}))
 
         if path == "/api/snapshot":
-            name = take_snapshot()
+            name = take_snapshot(cam)
             if not name:
                 return self._send(500, json.dumps({"ok": False, "error": "snapshot failed"}))
             return self._send(200, json.dumps({"ok": True, "url": "/snap/" + name}))

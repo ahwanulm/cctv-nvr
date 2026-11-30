@@ -1,0 +1,22 @@
+# HLS fallback for an additional camera: cctv-hls@<id>. Like cctv-hls it is
+# never enabled; web.py starts it on the first /hls/ request for that camera
+# and stops it after 120 s without one.
+[Unit]
+Description=CCTV HLS live stream (%i)
+After=network-online.target go2rtc.service
+Wants=network-online.target
+Requires=go2rtc.service
+
+[Service]
+Type=simple
+Environment=SRC=rtsp://127.0.0.1:8554/%i_sub
+Environment=HLS_DIR=/run/cctv-hls-%i
+ExecStart=/opt/cctv/hls.sh
+Restart=always
+SuccessExitStatus=255 130 143
+KillSignal=SIGINT
+RestartSec=5
+User=root
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cctv-hls-%i

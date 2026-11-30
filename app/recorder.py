@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""CCTV recorder for Ezviz CS-H6C via go2rtc -> $HDD_MOUNT/cctv
+"""CCTV recorder: every camera in cams.py, via go2rtc -> $HDD_MOUNT
 
-Writes segmented MP4 (2 min) continuously:
+Writes segmented MP4 (2 min) continuously, per camera (see cams.py for where
+each camera's folders are; the original camera keeps $HDD_MOUNT/cctv/rec):
 
-* ``rec/``     the main stream (2304x1296 HEVC), the evidence copy, downloads.
+* ``rec/``     the main stream, the evidence copy, downloads.
 * ``rec-sub/`` optionally (REC_SUB=1) the substream, ~90 kbit/s.
+
+One process records all cameras so that retention and the low-disk cleanup
+see every camera's files at once and delete the oldest of them, instead of
+two janitors each emptying only their own camera.
 
 Why the second copy: browsers cannot decode HEVC, so every clip has to be
 transcoded on this S905X before it plays. From the main stream that runs at
@@ -25,21 +30,24 @@ import os
 import signal
 import subprocess
 import threading
+import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cams  # noqa: E402
+
 _HDD = os.environ.get("HDD_MOUNT", "/mnt/hdd")
-STREAMS = [
-    # (name, source, output root)
-    ("main", os.environ.get("REC_RTSP", "rtsp://127.0.0.1:8554/h6c_main"),
-     os.path.join(_HDD, "cctv/rec")),
-    ("sub", os.environ.get("REC_SUB_RTSP", "rtsp://127.0.0.1:8554/h6c_sub"),
-     os.path.join(_HDD, "cctv/rec-sub")),
-]
-# Off by default since the camera records H.264 (playable as is); set
+CAMS = cams.load()
+RELAY = os.environ.get("REC_RELAY", "rtsp://127.0.0.1:8554")
+# Off by default since the cameras record H.264 (playable as is); set
 # REC_SUB=1 to keep a small copy for slow links or HEVC cameras.
-if os.environ.get("REC_SUB", "0") != "1":
-    STREAMS = STREAMS[:1]
-OUTROOT = STREAMS[0][2]
+REC_SUB = os.environ.get("REC_SUB", "0") == "1"
+STREAMS = []
+for _c in CAMS:
+    # (name, source, output root)
+    STREAMS.append((f"{_c['id']}:main", f"{RELAY}/{_c['streams']['main']}", _c["rec_dir"]))
+    if REC_SUB:
+        STREAMS.append((f"{_c['id']}:sub", f"{RELAY}/{_c['streams']['sub']}", _c["rec_sub_dir"]))
 SEG_SECONDS = 120
 KEEP_DAYS = 14
 MIN_FREE_GB = 15
@@ -61,7 +69,7 @@ def free_gb(path):
 
 # Every folder that holds recordings, whether or not it is recorded right now
 # (a disabled substream still has old files that must expire).
-REC_ROOTS = [os.path.join(_HDD, "cctv/rec"), os.path.join(_HDD, "cctv/rec-sub")]
+REC_ROOTS = [p for c in CAMS for p in (c["rec_dir"], c["rec_sub_dir"])]
 PLAY_CACHE = os.path.join(_HDD, "cctv/playcache")
 # Emergency cleanup frees space until this much is free, not just MIN_FREE_GB,
 # so it does not run again on the very next segment.

@@ -59,6 +59,11 @@ main.main{flex:999 1 640px;min-width:0;margin:14px 0;padding:18px 22px 14px;bord
 .dot{width:8px;height:8px;border-radius:50%;background:var(--muted);display:inline-block;flex:none}
 .dot.red{background:var(--rec)} .dot.ok{background:var(--ok)}
 .ml{margin-left:auto}
+/* camera picker: one button per camera, with its online dot */
+.camseg{display:inline-flex;gap:3px;padding:3px;border-radius:999px;background:var(--card)}
+.camseg button{display:inline-flex;align-items:center;gap:7px;min-height:34px;padding:0 13px;border:0;border-radius:999px;
+  background:transparent;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
+.camseg button.on{background:var(--inv-bg);color:var(--inv-ink);font-weight:700}
 
 /* ---- stage --------------------------------------------------------------- */
 .stage{position:relative;aspect-ratio:16/9;border-radius:16px;overflow:hidden;background:#000;color:#fff}
@@ -264,6 +269,7 @@ dialog.wide{width:min(900px,96vw)}
       <button type="button" class="pill" id="tabPer" onclick="setFilter('person')" title="hanya kejadian yang fotonya berisi orang (YOLOX)">Ada orang</button>
       <span class="ml"></span>
       <button type="button" class="pill warn" id="warnChip" hidden onclick="openSys()"></button>
+      <div class="camseg" id="camSeg" role="group" aria-label="Pilih kamera" hidden></div>
       <span class="pill light" id="camChip"><span class="dot" id="camDot"></span><span id="camTxt">memuat…</span></span>
       <button type="button" class="pill light" id="liveBtn" onclick="goLive()" hidden><span class="dot red"></span>Kembali ke Live</button>
     </div>
@@ -376,10 +382,10 @@ dialog.wide{width:min(900px,96vw)}
 </div>
 
 <dialog id="sys">
-  <h2>Sistem</h2>
+  <h2 id="sysTitle">Sistem</h2>
   <button type="button" class="pill on" id="installBtn" hidden style="width:100%;margin-bottom:10px" onclick="installApp()">Pasang sebagai aplikasi di perangkat ini</button>
   <label class="st" style="cursor:pointer"><span>Tampilkan kotak orang di live<br><span class="muted" style="font-weight:400">deteksi berjalan hanya selama live ditonton</span></span><input type="checkbox" id="boxChk" onchange="toggleBoxes(this.checked)" style="width:20px;height:20px"></label>
-  <label class="st" style="cursor:pointer"><span>Sembunyikan logo EZVIZ di panel<br><span class="muted" style="font-weight:400">kamera tidak bisa mematikannya; rekaman MP4 tetap berlogo</span></span><input type="checkbox" id="logoChk" onchange="toggleLogo(this.checked)" style="width:20px;height:20px"></label>
+  <label class="st" id="logoRow" style="cursor:pointer"><span>Sembunyikan logo EZVIZ di panel<br><span class="muted" style="font-weight:400">kamera tidak bisa mematikannya; rekaman MP4 tetap berlogo</span></span><input type="checkbox" id="logoChk" onchange="toggleLogo(this.checked)" style="width:20px;height:20px"></label>
   <div id="stats"><div class="empty">memuat…</div></div>
   <div class="meter"><div id="diskMeter" style="width:0"></div></div>
   <div class="muted" id="diskTxt" style="margin-top:6px"></div>
@@ -409,7 +415,15 @@ dialog.wide{width:min(900px,96vw)}
 const $ = s => document.querySelector(s);
 function msg(t){ $('#msg').textContent = t || ''; }
 function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-async function api(p, opt){ const r = await fetch(p, opt); return r.json().catch(()=>({})); }
+// ---------------------------------------------------------------------------
+// Cameras. Every request about recordings, events, PTZ or zones carries
+// ?cam=<id>; the server defaults to the first camera without it.
+// ---------------------------------------------------------------------------
+let CAMS = [], CAM = null;
+function camUrl(p){ return CAM ? p + (p.indexOf('?') >= 0 ? '&' : '?') + 'cam=' + encodeURIComponent(CAM.id) : p; }
+const camPtz = () => !CAM || CAM.ptz;
+const camTitle = () => CAM ? CAM.name : 'BRAND';
+async function api(p, opt){ const r = await fetch(camUrl(p), opt); return r.json().catch(()=>({})); }
 const pad2 = n => String(n).padStart(2, '0');
 function ymd(d){ return d.getFullYear() + '-' + pad2(d.getMonth()+1) + '-' + pad2(d.getDate()); }
 function hms(sec){ sec = Math.max(0, Math.floor(sec)); return pad2(Math.floor(sec/3600)) + ':' + pad2(Math.floor(sec%3600/60)) + ':' + pad2(sec%60); }
@@ -450,7 +464,9 @@ let lastStatus = {};
 let clockOff = 0;
 function boxNow(){ return new Date(Date.now() + clockOff); }
 async function status(){
+  const cam = CAM;
   const s = await api('/api/status');
+  if(cam !== CAM) return;           // another camera was picked meanwhile
   lastStatus = s;
   if(s.now){
     const [d, t] = s.now.split(' '), [y, mo, da] = d.split('-').map(Number), [h, mi, se] = t.split(':').map(Number);
@@ -467,6 +483,9 @@ async function status(){
   if(!s.camera) w.push('Kamera offline');
   if(d.mounted !== false && d.free_gb !== undefined && d.free_gb < 20) w.push('HDD hampir penuh (' + d.free_gb + ' GB)');
   if(s.motion && !s.motion.active) w.push('Deteksi gerak mati');
+  // the camera not on screen matters too: say which one is down
+  (s.cameras || []).forEach(c => { if(!c.camera && c.id !== s.cam) w.push(c.name + ' offline'); });
+  renderCams(s.cameras);
   const wc = $('#warnChip');
   wc.hidden = !w.length;
   wc.textContent = w.length ? '⚠ ' + w[0] + (w.length > 1 ? ' (+' + (w.length - 1) + ')' : '') : '';
@@ -494,7 +513,13 @@ function renderSys(){
   $('#diskTxt').textContent = d.mounted === false ? 'HDD belum ter-mount'
     : `HDD ${d.free_gb ?? '-'} GB bebas dari ${d.total_gb ?? '-'} GB · rekaman disimpan 14 hari`;
 }
-function openSys(){ renderSys(); $('#logoChk').checked = hideLogo; $('#boxChk').checked = showBoxes; $('#sys').showModal(); status(); }
+function openSys(){
+  renderSys();
+  $('#sysTitle').textContent = CAMS.length > 1 ? 'Sistem · ' + camTitle() : 'Sistem';
+  $('#logoRow').hidden = !(CAM && CAM.hide_logo);
+  $('#logoChk').checked = hideLogo; $('#boxChk').checked = showBoxes;
+  $('#sys').showModal(); status();
+}
 
 // ---------------------------------------------------------------------------
 // Motion zones: rectangles (fractions of the frame) the detector ignores.
@@ -513,13 +538,14 @@ function renderZones(draft){
 async function openZones(){
   const j = await api('/api/motion/zones');
   zones = (j.ignore || []).map(r => r.slice());
-  $('#zimg').src = '/motion/.latest.jpg?t=' + Date.now();
+  $('#zimg').src = camUrl('/motion/.latest.jpg?t=' + Date.now());
+  $('#zTitle').textContent = 'Zona yang diabaikan' + (CAMS.length > 1 ? ' · ' + camTitle() : '');
   renderZones();
   $('#zonesDlg').showModal();
 }
 function zonesClear(){ zones = []; renderZones(); }
 async function zonesSave(){
-  const r = await fetch('/api/motion/zones', {method:'POST', headers:{'Content-Type':'application/json'},
+  const r = await fetch(camUrl('/api/motion/zones'), {method:'POST', headers:{'Content-Type':'application/json'},
                                              body: JSON.stringify({ignore: zones})});
   const j = await r.json().catch(()=>({}));
   if(j.ok){ msg(`zona deteksi disimpan (${j.ignore.length})`); $('#zonesDlg').close(); }
@@ -556,7 +582,9 @@ async function zonesSave(){
 // Day data
 // ---------------------------------------------------------------------------
 async function loadDays(){
+  const cam = CAM;
   const j = await api('/api/days');
+  if(cam !== CAM) return;
   S.days = {};
   (j.items || []).forEach(d => S.days[d.day] = d);
   renderDays();
@@ -576,12 +604,12 @@ function renderDays(){
   $('#days').innerHTML = out.join('');
 }
 async function loadDay(){
-  const day = S.day;
+  const day = S.day, cam = CAM;
   const [r, e] = await Promise.all([
     api('/api/recordings?day=' + day),
     api('/api/events?limit=2000&day=' + day),
   ]);
-  if(day !== S.day) return;       // the user picked another day meanwhile
+  if(day !== S.day || cam !== CAM) return;   // another day/camera picked meanwhile
   S.clips = r.items || [];
   S.events = e.items || [];
   S.clips.forEach(c => { c.s = sod(c.start); c.motion = 0; c.person = 0; });
@@ -849,7 +877,7 @@ function preloadNext(){
   const j = nextIndex(S.cur);
   if(j === null) return;
   NEXT.i = j;
-  const cur = S.cur, url = '/play/' + S.clips[j].file;
+  const cur = S.cur, url = camUrl('/play/' + S.clips[j].file);
   const tryIt = async ()=>{
     if(S.mode !== 'play' || S.cur !== cur || NEXT.i !== j) return;
     try{
@@ -899,10 +927,10 @@ function setMode(m){
   PVnext().hidden = true;
   $('#vwrap').style.visibility = play ? 'hidden' : '';
   $('#pctl').hidden = !play;
-  $('#ptz').hidden = play || !ptzShown;
+  $('#ptz').hidden = play || !ptzShown || !camPtz();
   $('#followChip').hidden = play || !(track.enabled && track.active);
   $('#pmask').hidden = !play;
-  $('#ptzBtn').hidden = play;
+  $('#ptzBtn').hidden = play || !camPtz();
   $('#cropBtn').hidden = play;
   $('#recBtn').hidden = play;
   $('#kindChip').hidden = play;
@@ -932,9 +960,9 @@ function playClip(i, offset){
   ppIcon(false);
   $('#ptime').textContent = '00:00 / --:--';
   $('#seek').value = 0;
-  $('#ttl').textContent = CAM_TITLE + ' · ' + S.day;
+  $('#ttl').textContent = camTitle() + ' · ' + S.day;
   $('#clock').textContent = c.start;
-  const url = '/play/' + c.file;
+  const url = camUrl('/play/' + c.file);
   m.textContent = 'memuat video…';
   const attempt = async (n)=>{
     if(S.cur !== i || S.mode !== 'play') return;
@@ -974,10 +1002,62 @@ function goLive(){
   S.cur = -1;
   if(S.day !== ymd(boxNow())){ S.day = ymd(boxNow()); S.hour = null; S.center = null; renderDays(); loadDay(); }
   setMode('live');
-  $('#ttl').textContent = CAM_TITLE;
+  $('#ttl').textContent = camTitle();
   renderClips(); renderHead();
   if(!livePlayer) startLive();
 }
+// Switch the whole panel to another camera: live picture, day, timeline,
+// feed, PTZ and zones all follow. The day being looked at stays the same.
+function selectCam(id){
+  const c = CAMS.find(x => x.id === id);
+  if(!c || c === CAM) return;
+  CAM = c;
+  try{ localStorage.setItem('cctv.cam', id); }catch(e){}
+  if(playTimer){ clearTimeout(playTimer); playTimer = null; }
+  clearNext();
+  resetVideo(PV());
+  closeMse();
+  S.cur = -1; S.hour = null; S.evSel = null; S.clips = []; S.events = []; S.days = {};
+  track = {}; drawLiveBoxes([]); setHome('');
+  applyCam();
+  $('#smsg').textContent = '';
+  setMode('live');
+  $('#ttl').textContent = camTitle();
+  renderDayHeader(); renderTimeline(); renderStrip(); renderClips(); renderEvents(); renderDays();
+  startLive();
+  status(); loadDays(); loadDay(); homeRefresh(); trackRefresh();
+  msg('kamera: ' + c.name);
+}
+function renderCams(states){
+  const el = $('#camSeg');
+  const multi = CAMS.length > 1;
+  el.hidden = !multi;
+  $('#camChip').hidden = multi;
+  if(!multi) return;
+  const on = {};
+  (states || []).forEach(s => on[s.id] = s.camera);
+  el.innerHTML = CAMS.map(c => `<button type="button" class="${c === CAM ? 'on' : ''}" onclick="selectCam('${esc(c.id)}')"
+    aria-pressed="${c === CAM}" title="${esc(c.name)}${on[c.id] === false ? ' — offline' : ''}">
+    <span class="dot ${on[c.id] === undefined ? '' : on[c.id] ? 'ok' : 'red'}"></span>${esc(c.name)}</button>`).join('');
+}
+// Per-camera presentation: PTZ pad, logo blur, crop, quality labels.
+function applyCam(){
+  renderCams(lastStatus.cameras);
+  $('#ptz').hidden = !ptzShown || S.mode === 'play' || !camPtz();
+  $('#ptzBtn').hidden = S.mode === 'play' || !camPtz();
+  document.body.classList.toggle('hide-logo', hideLogo && !!(CAM && CAM.hide_logo));
+  cropPct = 0;
+  try{
+    const c = parseInt(localStorage.getItem(cropKey()) || '0', 10);
+    if([0,15,25,35,50].indexOf(c) >= 0) cropPct = c;
+  }catch(e){}
+  applyCrop();
+  const hd = (CAM && CAM.hd_label) || 'resolusi penuh', sd = (CAM && CAM.sd_label) || 'resolusi kecil';
+  $('#qChip').title = `HD = ${hd}, SD = ${sd} (hemat kuota)`;
+  $('#ttl').textContent = S.mode === 'play' ? camTitle() + ' · ' + S.day : camTitle();
+}
+// the first camera keeps the key it always had
+function cropKey(){ return !CAM || CAM === CAMS[0] ? 'cctv.crop' : 'cctv.crop.' + CAM.id; }
 function playPause(){ const v = PV(); if(v.paused) v.play().catch(()=>{}); else v.pause(); }
 function skip(d){ const v = PV(); if(v.duration) v.currentTime = Math.max(0, Math.min(v.duration - 0.2, v.currentTime + d)); }
 function stepClip(d){
@@ -992,7 +1072,7 @@ const RATES = [1, 2, 4];
 let rateI = 0;
 function cycleRate(){ rateI = (rateI + 1) % RATES.length; PV().playbackRate = RATES[rateI]; $('#rateBtn').textContent = RATES[rateI] + '×'; }
 function fullscreen(){ const st = $('#stage'); (document.fullscreenElement ? document.exitFullscreen() : (st.requestFullscreen || st.webkitRequestFullscreen).call(st)); }
-function downloadClip(){ const c = S.clips[S.cur]; if(c) window.open('/rec/' + c.file, '_blank'); }
+function downloadClip(){ const c = S.clips[S.cur]; if(c) window.open(camUrl('/rec/' + c.file), '_blank'); }
 function ppIcon(on){
   $('#ppIco').innerHTML = on
     ? '<rect x="6" y="5" width="4" height="14" fill="currentColor"/><rect x="14" y="5" width="4" height="14" fill="currentColor"/>'
@@ -1033,7 +1113,7 @@ let ptzShown = true;
 function togglePtz(){
   ptzShown = !ptzShown;
   try{ localStorage.setItem('cctv.ptz', ptzShown ? '1' : '0'); }catch(e){}
-  $('#ptz').hidden = !ptzShown || S.mode === 'play';
+  $('#ptz').hidden = !ptzShown || S.mode === 'play' || !camPtz();
   $('#ptzBtn').classList.toggle('on', ptzShown);
 }
 // The pad on the picture and the Sistem dialog both show where "front" is.
@@ -1102,9 +1182,11 @@ async function homeSave(){
   }catch(e){ msg('Gagal menyimpan (jaringan)'); }
 }
 async function homeRefresh(){
+  if(!camPtz()) return;
   try{
+    const cam = CAM;
     const r = await api('/api/ptz/home/status');
-    if(!r || !r.ok) return;
+    if(cam !== CAM || !r || !r.ok) return;
     if(!r.saved){ setHome('posisi depan belum disimpan'); return; }
     if(r.ratio === null || r.ratio === undefined){ setHome(r.note || 'acuan mode ini belum ada'); return; }
     setHome('selisih dari depan ' + r.ratio + (r.at_home ? ' ✓' : '') + (r.mode === 'night' ? ' (malam)' : ''));
@@ -1125,7 +1207,12 @@ function renderTrack(){
   c.hidden = !(track.enabled && track.active) || S.mode !== 'live';
 }
 async function trackRefresh(){
-  try{ const r = await api('/api/ptz/track/status'); if(r && r.ok){ track = r; renderTrack(); } }catch(e){}
+  if(!camPtz()) return;
+  try{
+    const cam = CAM;
+    const r = await api('/api/ptz/track/status');
+    if(cam === CAM && r && r.ok){ track = r; renderTrack(); }
+  }catch(e){}
 }
 async function toggleFollow(){
   const on = !track.enabled;
@@ -1571,7 +1658,7 @@ function startHls(){
   holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div><div id="lboxes"></div></div>';
   applyCrop();
   const vid = $('#v');
-  const url = '/hls/stream.m3u8';
+  const url = camUrl('/hls/stream.m3u8');
   setKind('HLS');
   livePlayer = {kind:'hls', close(){ try{ vid.pause(); vid.removeAttribute('src'); vid.load(); }catch(e){} }};
   if(vid.canPlayType('application/vnd.apple.mpegurl')){
@@ -1628,14 +1715,19 @@ function setKind(k){ $('#kindChip').textContent = k; $('#qChip').hidden = k !== 
 // transcode, so HD costs bandwidth, not CPU on the box. Phones default to SD.
 let liveQ = 'hd';
 try{ liveQ = localStorage.getItem('cctv.q') || (matchMedia('(min-width: 901px)').matches ? 'hd' : 'sd'); }catch(e){}
-// h6c_hd / h6c_mse go through ffmpeg copy in go2rtc so the init segment carries
-// the real SPS (the camera's SDP has none; see go2rtc.yaml).
-function liveSrc(){ return liveQ === 'hd' ? 'h6c_hd' : 'h6c_mse'; }
+// The go2rtc stream per camera and quality comes from /api/cameras. For the
+// H6C they are h6c_hd / h6c_mse, which go through ffmpeg copy in go2rtc so
+// the init segment carries the real SPS (its SDP has none; see go2rtc.yaml).
+function liveSrc(){
+  const c = CAM || {hd: 'h6c_hd', sd: 'h6c_mse'};
+  return encodeURIComponent(liveQ === 'hd' ? c.hd : c.sd);
+}
 function toggleQuality(){
   liveQ = liveQ === 'hd' ? 'sd' : 'hd';
   try{ localStorage.setItem('cctv.q', liveQ); }catch(e){}
   $('#qChip').textContent = liveQ.toUpperCase();
-  msg('live: ' + (liveQ === 'hd' ? 'HD 2304×1296' : 'SD 768×432'));
+  const lbl = CAM && (liveQ === 'hd' ? CAM.hd_label : CAM.sd_label);
+  msg('live: ' + liveQ.toUpperCase() + (lbl ? ' ' + lbl : ''));
   if(S.mode === 'live'){ closeMse(); startLive(); }
 }
 function toggleKind(){
@@ -1672,7 +1764,7 @@ function toggleCrop(){
   const steps = [0, 15, 25, 35, 50];
   const i = steps.indexOf(cropPct);
   cropPct = steps[(i + 1) % steps.length];
-  try{ localStorage.setItem('cctv.crop', String(cropPct)); }catch(e){}
+  try{ localStorage.setItem(cropKey(), String(cropPct)); }catch(e){}
   applyCrop();
   msg(cropPct > 0 ? `tampilan: atas dipotong ${cropPct}%` : 'tampilan: penuh');
 }
@@ -1680,7 +1772,6 @@ function toggleCrop(){
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
-const CAM_TITLE = $('#ttl').textContent;
 try{
   const c = parseInt(localStorage.getItem('cctv.crop') || '0', 10);
   if([0,15,25,35,50].indexOf(c) >= 0) cropPct = c;
@@ -1699,7 +1790,7 @@ document.body.classList.toggle('hide-logo', hideLogo);
 function toggleLogo(on){
   hideLogo = on;
   try{ localStorage.setItem('cctv.logo', on ? 'hide' : 'show'); }catch(e){}
-  document.body.classList.toggle('hide-logo', on);
+  document.body.classList.toggle('hide-logo', on && !!(CAM ? CAM.hide_logo : true));
 }
 
 // ---- live person boxes ----------------------------------------------------
@@ -1723,11 +1814,13 @@ function drawLiveBoxes(boxes){
 let liveBoxBusy = false;
 setInterval(async ()=>{
   if(!showBoxes || S.mode !== 'live' || document.hidden || liveBoxBusy) return;
+  if(!camPtz()) return;           // boxes come from the camera's ptzd
   liveBoxBusy = true;
   try{
+    const cam = CAM;
     const r = await api('/api/live/persons');
     const fresh = r && r.ok && r.age !== null && r.age < 2.5;
-    drawLiveBoxes(fresh && S.mode === 'live' ? (r.boxes || []) : []);
+    drawLiveBoxes(fresh && S.mode === 'live' && cam === CAM ? (r.boxes || []) : []);
   }catch(e){ drawLiveBoxes([]); }
   finally{ liveBoxBusy = false; }
 }, 500);
@@ -1764,14 +1857,23 @@ async function installApp(){
   $('#installBtn').hidden = true;
 }
 
-// "today" comes from the box clock, so learn it before loading the day
+// The camera list first (every request names a camera), then "today" from
+// the box clock, then the day.
 (async ()=>{
+  try{
+    const j = await fetch('/api/cameras').then(r => r.json());
+    CAMS = j.items || [];
+  }catch(e){ CAMS = []; }
+  let saved = null;
+  try{ saved = localStorage.getItem('cctv.cam'); }catch(e){}
+  CAM = CAMS.find(c => c.id === saved) || CAMS[0] || null;
+  applyCam();
+  startLive();
+  homeRefresh(); trackRefresh();
   try{ await status(); }catch(e){}
   S.day = ymd(boxNow());
   loadDays(); loadDay();
 })();
-homeRefresh();
-startLive();
 setInterval(status, 15000);
 let lastToday = null;
 setInterval(()=>{
@@ -1785,7 +1887,6 @@ setInterval(()=>{
   loadDays();
 }, 30000);
 setInterval(homeRefresh, 30000);
-trackRefresh();
 setInterval(()=>{ if(S.mode === 'live') trackRefresh(); }, 4000);
 </script>
 </body></html>

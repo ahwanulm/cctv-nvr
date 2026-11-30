@@ -1,5 +1,5 @@
 [Unit]
-Description=CCTV web panel (H6C)
+Description=CCTV web panel
 After=network-online.target go2rtc.service
 Wants=network-online.target
 

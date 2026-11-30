@@ -1,0 +1,26 @@
+# Motion detection for an additional camera: cctv-motion@<id>, where <id> is
+# its entry in /opt/cctv/cameras.json (see app/cams.py). The original camera
+# keeps the plain cctv-motion service.
+[Unit]
+Description=CCTV local motion detection (%i)
+After=network-online.target go2rtc.service
+Wants=network-online.target
+Requires=go2rtc.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/opt/cctv/cctv.env
+EnvironmentFile=-/opt/cctv/notify.env
+# per-camera overrides (HIDE_LOGO, MOTION_*), optional
+EnvironmentFile=-/opt/cctv/cams/%i.env
+Environment=CAM_ID=%i
+ExecStart=/usr/bin/python3 /opt/cctv/motion.py
+Restart=always
+RestartSec=10
+User=root
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cctv-motion-%i
+
+[Install]
+WantedBy=multi-user.target

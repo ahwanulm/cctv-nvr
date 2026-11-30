@@ -16,7 +16,11 @@ import os
 import socket
 import sys
 
-SOCK = os.environ.get("PTZ_SOCK", "/run/cctv-ptz/ptzd.sock")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cams  # noqa: E402
+
+# CAM_ID=v380 ptz.py left  -> that camera's daemon; default the first camera
+SOCK = os.environ.get("PTZ_SOCK") or cams.get()["ptz_sock"]
 
 # home can take a while: it moves, waits for the motor, measures, repeats
 SLOW = ("home",)

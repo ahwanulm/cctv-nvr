@@ -1,5 +1,5 @@
 [Unit]
-Description=CCTV recorder (Ezviz H6C -> HDD)
+Description=CCTV recorder (all cameras -> HDD)
 After=network-online.target go2rtc.service
 Wants=network-online.target
 Requires=go2rtc.service

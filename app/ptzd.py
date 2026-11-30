@@ -54,9 +54,15 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cams  # noqa: E402
 import ptz_onvif  # noqa: E402
 
-SOCK = os.environ.get("PTZ_SOCK", "/run/cctv-ptz/ptzd.sock")
+# One daemon per camera: $CAM_ID (cctv-ptzd@<id>), else the first camera --
+# the original cctv-ptzd. Its socket, saved "front", tracking switch and
+# frame source all follow from it (cams.py).
+CAM = cams.get()
+STATE_DIR = CAM["state_dir"]
+SOCK = os.environ.get("PTZ_SOCK", CAM["ptz_sock"])
 SPEED_MAX = 7.0
 # A hold is force-stopped after this even if the release never arrives.
 HOLD_MAX_MS = 60000
@@ -79,10 +85,9 @@ RECONNECT_SECS = 5.0
 # rejected, GetStatus without Position), and neither GotoHomePosition nor
 # GotoPreset actually lands. "Look forward" is therefore done by measuring the
 # picture and steering on it, which needs these knobs.
-HOME_FILE = os.environ.get("PTZ_HOME_FILE", "/opt/cctv/ptz_home.json")
-HOME_CURRENT = os.environ.get("PTZ_HOME_CURRENT", os.path.join(
-    os.environ.get("HDD_MOUNT", "/mnt/hdd"), "cctv/motion/.latest.jpg"))
-HOME_TMP = os.environ.get("PTZ_HOME_TMP", "/tmp/.ptz_home_cur.jpg")
+HOME_FILE = os.environ.get("PTZ_HOME_FILE", os.path.join(STATE_DIR, "ptz_home.json"))
+HOME_CURRENT = os.environ.get("PTZ_HOME_CURRENT", os.path.join(CAM["motion_dir"], ".latest.jpg"))
+HOME_TMP = os.environ.get("PTZ_HOME_TMP", f"/tmp/.ptz_home_cur-{CAM['id']}.jpg")
 HOME_W, HOME_H = 160, 90
 HOME_DELTA = 18          # pixel counts as changed above this grey difference
 # Fraction of pixels allowed to differ while still counting as "on target".
@@ -138,24 +143,27 @@ class Aborted(Exception):
 #   * one frame width of pan is ~3400 ms at speed 5 (0.093 px/ms on 320 px).
 # Each step re-centres the person by a fraction (GAIN < 1) so a moving person
 # is not overshot, and the next step waits for the picture to show the move.
-TRACK_FILE = os.environ.get("PTZ_TRACK_FILE", "/opt/cctv/ptz_track.json")
+TRACK_FILE = os.environ.get("PTZ_TRACK_FILE", os.path.join(STATE_DIR, "ptz_track.json"))
 SEEN_FILE = os.environ.get("PTZ_SEEN_FILE", os.path.join(os.path.dirname(SOCK), "person_seen"))
-TRACK_TMP = "/tmp/.ptz_track.jpg"
+TRACK_TMP = f"/tmp/.ptz_track-{CAM['id']}.jpg"
 # The evidence JPEG trails the motor by 1.2-3.6 s, but a dedicated
 # low-latency reader on the same relay sees a move after ~0.6 s (measured),
 # so the tracker reads its own frames (FrameReader) and waits only this long
 # after a move: dead time + reader lag + a margin for the motor to stop.
 TRACK_LAG = 1.3
-TRACK_SRC = os.environ.get("PTZ_TRACK_SRC", "rtsp://127.0.0.1:8554/h6c_mse")
-TRACK_W, TRACK_H = 416, 234      # the 768x432 substream scaled to the model
+TRACK_SRC = os.environ.get("PTZ_TRACK_SRC", f"rtsp://127.0.0.1:8554/{CAM['streams']['sd']}")
+TRACK_W, TRACK_H = 416, 234      # the 16:9 substream scaled to the model
 TRACK_FPS = 5
 READER_LINGER = 90               # s to keep the reader open after a session
-TRACK_FULL_PAN_MS = 3400   # ms of pan for one frame width
-TRACK_FULL_TILT_MS = 1900  # assumed: same angular rate, 16:9 frame
+# Motor speed differs per camera model, so these are per-camera settings
+# (PTZ_TRACK_FULL_PAN_MS etc. in the camera's env file). Defaults: the H6C.
+TRACK_FULL_PAN_MS = int(os.environ.get("PTZ_TRACK_FULL_PAN_MS", "3400"))   # ms for one frame width
+TRACK_FULL_TILT_MS = int(os.environ.get("PTZ_TRACK_FULL_TILT_MS", "1900"))  # same rate, 16:9
 TRACK_GAIN = 0.7
 TRACK_DEAD_X = 0.15        # |offset| from centre that needs no move (of width)
 TRACK_DEAD_Y = 0.25
-TRACK_MIN_MS, TRACK_MAX_MS = 200, 1500   # <~130 ms is dead time (README #20/#23)
+TRACK_MIN_MS = 200                                   # <~130 ms is dead time (README #20/#23)
+TRACK_MAX_MS = int(os.environ.get("PTZ_TRACK_MAX_MS", "1500"))
 TRACK_LOST_S = 6.0         # s without a person end a session
 TRACK_CONF = float(os.environ.get("PTZ_TRACK_CONF", "0.40"))   # to MOVE the camera
 TRACK_MAX_AREA = 0.5       # a "person" covering half the frame is not one to follow
@@ -1408,9 +1416,10 @@ class Server(socketserver.ThreadingUnixStreamServer):
 
 
 def main():
-    d = os.path.dirname(SOCK)
-    if d:
-        os.makedirs(d, exist_ok=True)
+    for d in (os.path.dirname(SOCK), os.path.dirname(HOME_FILE), os.path.dirname(TRACK_FILE)):
+        if d:
+            os.makedirs(d, exist_ok=True)
+    log(f"kamera {CAM['id']} ({CAM['name']}), ONVIF {ptz_onvif.CAM_IP}:{ptz_onvif.CAM_ONVIF_PORT}")
     try:
         os.unlink(SOCK)
     except FileNotFoundError:

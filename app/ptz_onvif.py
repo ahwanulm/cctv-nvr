@@ -57,6 +57,8 @@ import urllib.request
 CAM_IP = os.environ.get("CAM_IP", "")
 CAM_USER = os.environ.get("CAM_USER", "admin")
 CAM_PASS = os.environ.get("CAM_PASS", "")
+# The Ezviz answers ONVIF on port 80; a V380 (macro-video firmware) on 8899.
+CAM_ONVIF_PORT = int(os.environ.get("CAM_ONVIF_PORT", "80") or 80)
 TIMEOUT = float(os.environ.get("ONVIF_TIMEOUT", "6"))
 
 GENERIC = "http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace"
@@ -123,7 +125,7 @@ class OnvifError(Exception):
 
 
 class Onvif:
-    def __init__(self, ip=None, user=None, password=None):
+    def __init__(self, ip=None, user=None, password=None, port=None):
         self.ip = ip or CAM_IP
         if not self.ip:
             raise OnvifError(
@@ -131,7 +133,9 @@ class Onvif:
                 "atau set CAM_IP di environment")
         self.user = user or CAM_USER
         self.password = CAM_PASS if password is None else password
-        self.device_url = f"http://{self.ip}/onvif/device_service"
+        port = int(port or CAM_ONVIF_PORT)
+        self.host = self.ip if port == 80 else f"{self.ip}:{port}"
+        self.device_url = f"http://{self.host}/onvif/device_service"
         self.ptz_url = None
         self.profile = None
         self.config = None
@@ -174,7 +178,7 @@ class Onvif:
 
         murl = re.search(r"<tt:Media[^>]*>\s*<tt:XAddr>([^<]+)</tt:XAddr>", caps)
         media_url = (murl.group(1).strip() if murl
-                     else f"http://{self.ip}/onvif/media_service")
+                     else f"http://{self.host}/onvif/media_service")
         profiles = self.soap(media_url, "<trt:GetProfiles/>")
         pm = re.search(r'<trt:Profiles[^>]*token="([^"]+)"', profiles)
         if not pm:

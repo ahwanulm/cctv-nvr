@@ -50,18 +50,27 @@ import threading
 import time
 import urllib.request
 
-RTSP = os.environ.get("MOTION_RTSP", "rtsp://127.0.0.1:8554/h6c_sub")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cams  # noqa: E402
+
+# Which camera this process watches: $CAM_ID (the cctv-motion@<id> instance),
+# else the first one -- the original cctv-motion service. Every path and
+# stream below follows from it; see cams.py.
+CAM = cams.get()
+_ST = CAM["streams"]
+RTSP = os.environ.get("MOTION_RTSP", f"rtsp://127.0.0.1:8554/{_ST['sub']}")
 SNAP_URL = os.environ.get("MOTION_SNAP_URL",
-                          "http://127.0.0.1:1984/api/frame.jpeg?src=h6c_mse")
+                          f"http://127.0.0.1:1984/api/frame.jpeg?src={_ST['sd']}")
 # Fallback for the evidence photo. Both sources return the same 768x432 MJPEG
 # frame (measured MAD 0.0014 between them), but h6c_mse answers in ~0.8 s while
 # h6c_sub takes ~4.0 s because it has to start a consumer on the camera. Since
 # the snapshot no longer blocks frame reading (it runs in a worker thread) this
 # is a fallback only.
 SNAP_URL_FALLBACK = os.environ.get("MOTION_SNAP_URL_FALLBACK",
-                                   "http://127.0.0.1:1984/api/frame.jpeg?src=h6c_sub")
-_HDD = os.environ.get("HDD_MOUNT", "/mnt/hdd")
-OUTDIR = os.path.join(_HDD, "cctv/motion")
+                                   f"http://127.0.0.1:1984/api/frame.jpeg?src={_ST['sub']}")
+OUTDIR = os.environ.get("MOTION_OUTDIR", CAM["motion_dir"])
+# "V380: Orang terdeteksi ..." once there is more than one camera
+CAM_LABEL = cams.label(CAM)
 EVENTS = os.path.join(OUTDIR, "events.jsonl")
 
 # --- analysis resolution ---------------------------------------------------
@@ -149,7 +158,8 @@ EVIDENCE_JPEG = os.path.join(OUTDIR, ".latest.jpg")
 EVIDENCE_MAX_AGE = 3.0        # older than this -> fall back to a live snapshot
 # The "EZVIZ" logo the camera burns into its picture: x, y, w, h as
 # fractions of the frame (measured x 1.6-15 %, y 4-9.6 %, with a margin).
-HIDE_LOGO = os.environ.get("HIDE_LOGO", "1") == "1"
+# Only the Ezviz has it; another camera's corner would be blurred for nothing.
+HIDE_LOGO = os.environ.get("HIDE_LOGO", "1" if CAM["hide_logo"] else "0") == "1"
 LOGO = (0.008, 0.025, 0.155, 0.095)
 
 STALL_SECS = 10       # no frame for this long -> restart the decoder
@@ -167,8 +177,9 @@ DEBUG = os.environ.get("MOTION_DEBUG") == "1"
 # as "motion" (README trap 14). ptzd writes the moment until which the picture
 # is still moving into this file -- motor time plus the ~2.4 s the image lags
 # behind the motor -- and the detector ignores frames until then.
-PTZ_BUSY = os.environ.get("PTZ_BUSY_FILE", "/run/cctv-ptz/busy_until")
-PTZ_SEEN = os.environ.get("PTZ_SEEN_FILE", "/run/cctv-ptz/person_seen")
+_PTZ_RUN = os.path.dirname(CAM["ptz_sock"])     # this camera's ptzd
+PTZ_BUSY = os.environ.get("PTZ_BUSY_FILE", os.path.join(_PTZ_RUN, "busy_until"))
+PTZ_SEEN = os.environ.get("PTZ_SEEN_FILE", os.path.join(_PTZ_RUN, "person_seen"))
 
 # --- notification (optional) -------------------------------------------------
 # Off unless both are set, e.g. in /opt/cctv/notify.env. Sends the evidence
@@ -187,7 +198,6 @@ except ImportError:      # pragma: no cover - plain-python fallback
 # YOLOX-nano on each event photo (see person.py). Without onnxruntime or the
 # model the detector works exactly as before, just without the label.
 # Notifications go out for people only, unless NOTIFY_ON=all.
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import person
     if not person.available():
@@ -208,7 +218,7 @@ _person_lock = threading.Lock()   # one inference at a time on this box
 # Ratios stay relative to the WHOLE frame, so TRIG/MIN_FILL keep their
 # calibrated meaning: a person is the same number of pixels with or without a
 # zone elsewhere. The file is re-read when it changes; no restart needed.
-ZONES_FILE = os.environ.get("MOTION_ZONES", "/opt/cctv/motion_zones.json")
+ZONES_FILE = os.environ.get("MOTION_ZONES", CAM["zones"])
 
 
 def load_zones(path=ZONES_FILE):
@@ -789,9 +799,9 @@ class Detector:
             self.last_good = path
         is_person = pscore is not None and pscore >= person.CONF
         if is_person:
-            notify(path, f"Orang terdeteksi {ev['time']}")
+            notify(path, f"{CAM_LABEL}Orang terdeteksi {ev['time']}")
         elif NOTIFY_ON == "all" or pscore is None:
-            notify(path, f"Gerakan terdeteksi {ev['time']}")
+            notify(path, f"{CAM_LABEL}Gerakan terdeteksi {ev['time']}")
 
     # ------------------------------------------------------------------ run
     def run_once(self):
@@ -855,7 +865,7 @@ class Detector:
 
     def loop(self):
         os.makedirs(OUTDIR, exist_ok=True)
-        log(f"detector starting: {RTSP} {W}x{H}@{FPS}fps "
+        log(f"detector starting [{CAM['id']}]: {RTSP} {W}x{H}@{FPS}fps "
             f"trig={TRIG} confirm={CONFIRM_FRAMES} cooldown={COOLDOWN}s")
         log("deteksi orang: " + (f"aktif ({os.path.basename(person.MODEL)}, ambang {person.CONF}, "
                                  f"{PERSON_FRAMES} foto)" if person else "nonaktif (onnxruntime/model tidak ada)"))
