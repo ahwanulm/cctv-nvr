@@ -227,6 +227,9 @@ input{flex:1;min-width:0;border:0;background:transparent;color:var(--ink);font:i
 button.go{width:100%;margin-top:18px;border:0;border-radius:12px;background:var(--accent);color:#111316;font:inherit;font-weight:800;padding:13px;cursor:pointer}
 .err{margin:12px 0 0;padding:10px 12px;border-radius:10px;background:color-mix(in srgb,var(--rec) 18%,transparent);color:var(--ink);font-size:13px}
 .alt{display:block;text-align:center;margin-top:14px;color:var(--muted);font-size:13px}
+.by{display:flex;align-items:center;justify-content:center;gap:6px;margin-top:18px;padding-top:14px;
+  border-top:1px solid var(--line);color:var(--muted);font-size:12px;text-decoration:none}
+.by:hover{color:var(--ink)}
 </style></head><body>
 <form method="post" action="/login" autocomplete="on">
   <h1>BRAND</h1>
@@ -240,6 +243,9 @@ button.go{width:100%;margin-top:18px;border:0;border-radius:12px;background:var(
     <button type="button" class="eye" onclick="var p=document.getElementById('p');p.type=p.type==='password'?'text':'password';this.textContent=p.type==='password'?'Lihat':'Sembunyi'">Lihat</button></div>
   <button class="go" type="submit">Masuk</button>
   {{guest}}
+  <a class="by" href="https://github.com/ahwanulm/cctv-nvr" target="_blank" rel="noopener">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5A11.5 11.5 0 0 0 8.36 22.9c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.18-3.1-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.18 1.84 1.18 3.1 0 4.43-2.7 5.4-5.27 5.69.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5z"/></svg>
+    by ahwanulm · cctv-nvr</a>
 </form>
 </body></html>
 """
@@ -1318,7 +1324,7 @@ class Handler(BaseHTTPRequestHandler):
         Basic-auth box was the "asks for the password again and again" (the
         page and nginx's WebSocket check each prompted, measured 30 Nov: 56
         WebSocket 401s and 7 "password mismatch" in one evening). A page
-        goes to /login instead, an API call gets a 401 the panel handles.
+        shows its login popup instead, an API call gets a 401 it handles.
         """
         self.role = self._role()
         if self.role == "admin" or (need == "guest" and self.role == "guest"):
@@ -1326,13 +1332,6 @@ class Handler(BaseHTTPRequestHandler):
         if not PASSWORD and not NO_AUTH:
             self._send(503, json.dumps({
                 "error": "CCTV_PASS belum diset di /opt/cctv/web.env"}))
-            return False
-        path = urllib.parse.urlparse(self.path).path
-        if path == "/" and self.command in ("GET", "HEAD"):
-            self.send_response(303)
-            self.send_header("Location", "/login")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
             return False
         self._send(401 if self.role is None else 403,
                    json.dumps({"error": "perlu login", "login": True}))
@@ -1355,12 +1354,21 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(code, html, "text/html; charset=utf-8")
 
     def _do_login(self):
+        # The panel's login popup posts with Accept: application/json and gets
+        # {"ok": ...} back (no page change); the plain /login form gets pages.
+        as_json = "application/json" in self.headers.get("Accept", "")
+
+        def fail(text, code):
+            if as_json:
+                return self._send(code, json.dumps({"ok": False, "error": text}))
+            return self._login_page(text, code)
+
         ip = self._client_ip()
         if not self._same_origin():
-            return self._login_page("permintaan lintas situs ditolak", 403)
+            return fail("permintaan lintas situs ditolak", 403)
         wait = login_blocked(ip)
         if wait:
-            return self._login_page(f"terlalu banyak percobaan, coba lagi dalam {wait // 60 + 1} menit", 429)
+            return fail(f"terlalu banyak percobaan, coba lagi dalam {wait // 60 + 1} menit", 429)
         n = int(self.headers.get("Content-Length") or 0)
         form = urllib.parse.parse_qs(self.rfile.read(min(n, 4096)).decode("utf-8", "replace"))
         user = (form.get("user") or [""])[0].strip()
@@ -1368,10 +1376,12 @@ class Handler(BaseHTTPRequestHandler):
         nxt = _safe_next((form.get("next") or ["/"])[0])
         if not check_password(user, pw):
             login_failed(ip)
-            return self._login_page("nama pengguna atau kata sandi salah", 401)
+            return fail("nama pengguna atau kata sandi salah", 401)
         login_ok(ip)
         cookie = (f"{SESSION_COOKIE}={make_session(USER)}; Path=/; Max-Age={SESSION_DAYS * 86400}; "
                   "HttpOnly; SameSite=Lax" + ("; Secure" if self._https() else ""))
+        if as_json:
+            return self._send(200, json.dumps({"ok": True}), extra={"Set-Cookie": cookie})
         self.send_response(303)
         self.send_header("Location", nxt)
         self.send_header("Set-Cookie", cookie)
@@ -1702,19 +1712,24 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/auth/ws":
             return self._ws_auth()
 
+        if path == "/":
+            # The panel page holds no data, only code: without a login it
+            # shows its own login popup over a blurred, empty panel, and asks
+            # for nothing else (every data endpoint below is gated).
+            if not PASSWORD and not NO_AUTH:
+                return self._send(503, json.dumps({"error": "CCTV_PASS belum diset di /opt/cctv/web.env"}))
+            return self._send(200, panel_html(), "text/html; charset=utf-8")
+
         # What a guest (public view-only, see public_view()) may fetch: the
-        # panel, the camera list without PTZ/talk, a reduced status, the
-        # live picture (HLS fallback, and the poster shown until the first
-        # frame). Recordings, events and photos, PTZ, talk and every
-        # setting stay behind the login.
-        guest_ok = (path in ("/", "/api/cameras", "/api/status", "/api/me")
+        # camera list without PTZ/talk, a reduced status, the live picture
+        # (HLS fallback, and the poster shown until the first frame).
+        # Recordings, events and photos, PTZ, talk and every setting stay
+        # behind the login.
+        guest_ok = (path in ("/api/cameras", "/api/status", "/api/me")
                     or path.startswith("/hls/") or path == "/motion/.latest.jpg")
         if not self._gate("guest" if guest_ok else "admin"):
             return
         guest = self.role != "admin"
-
-        if path == "/":
-            return self._send(200, panel_html(), "text/html; charset=utf-8")
 
         if path == "/api/me":
             return self._send(200, json.dumps({"role": self.role, "public_view": public_view(),

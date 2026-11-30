@@ -51,7 +51,7 @@ open source, semua rekaman tetap di HDD lokal.
 | Fitur | Cara kerja |
 |---|---|
 | **Live view** | go2rtc **MSE over WebSocket**, H.264 kamera di-relay tanpa transcode. **HD** 2304×1296 / **SD** 768×432. Latensi ~0.1 s. |
-| **Banyak kamera + split cam** | Pemilih kamera di bilah atas (lihat "Kamera tambahan"). Tombol **Semua kamera** menampilkan semua kamera live sekaligus dalam grid (SD, hemat kuota; satu kolom di HP); klik satu petak untuk membukanya dengan PTZ, HD dan rekaman. Timeline dan daftar gerakan di bawah grid mengikuti kamera yang dipilih. Pilihan grid diingat per perangkat. |
+| **Banyak kamera + split cam** | Pemilih kamera di bilah atas (lihat "Kamera tambahan"). Tombol **Semua kamera** menampilkan semua kamera live sekaligus dalam grid (SD, hemat kuota; satu kolom di HP); klik satu petak untuk membukanya dengan PTZ, HD dan rekaman. Timeline dan daftar gerakan di bawah grid mengikuti kamera yang dipilih. Tampilan awal adalah **Semua kamera**; pilihan grid atau satu kamera diingat per perangkat. |
 | **Rekam ke HDD** | Segmentasi 2 menit, `-c:v copy` (nol transcode, H.264 asli kamera). Retensi 14 hari, hapus darurat kalau sisa disk < 15 GB. |
 | **Putar ulang** | Rekaman diputar **langsung** di browser (tanpa konversi, bisa di-seek), dan klip berikutnya dimuat di elemen video kedua sehingga satu hari berjalan **tanpa jeda** seperti NVR. Klip HEVC lama masih dikonversi sekali (cache 8 GB). |
 | **PTZ** | **ONVIF langsung di LAN** lewat daemon socket (`/api/ptz/{dir}`), ~60 ms per perintah. Tekan-tahan untuk bergerak. "Depan" bisa dibatalkan, catatan gerakannya tersimpan di disk. |
@@ -384,6 +384,11 @@ ditutup — "selalu minta login padahal sandi benar" (terukur 30 Nov: 56 penolak
 401 di `/go2rtc/api/ws` dan 7 "password mismatch" dalam satu malam, semuanya di
 WebSocket). Sekarang:
 
+- Login ada di **popup di atas panel** (panel di belakangnya diblur): tombol
+  Masuk untuk tamu, atau popup yang tidak bisa ditutup kalau akses publik mati
+  (panel kosong). Popup mengirim ke `/login` dengan `Accept: application/json`
+  dan mendapat `{"ok": ...}`, jadi sandi salah tertulis di popup. Halaman
+  `/login` tetap ada sebagai cadangan tanpa JavaScript.
 - `/login` memasang cookie `cctv_s` (HttpOnly, SameSite=Lax, Secure lewat HTTPS)
   yang ditandatangani HMAC dengan kunci acak di `/opt/cctv/session.key` **dan**
   sandi panel — mengganti `CCTV_PASS` mengeluarkan semua perangkat.
