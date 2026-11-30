@@ -160,6 +160,25 @@ button.chip{cursor:pointer;min-height:28px}
 .chip.talk .lvl{width:26px;height:6px;border-radius:3px;background:rgba(255,255,255,.3);overflow:hidden}
 .chip.talk .lvl i{display:block;height:100%;width:0;background:#fff;transition:width .08s linear}
 
+/* ---- guest: the public view-only mode ----------------------------------------
+ * Not logged in, with "Akses publik" on: watch, HD/SD, full screen, split and
+ * the crop -- nothing that moves the camera, opens a mic or a speaker,
+ * changes a setting or shows the past. The server refuses all of that to a
+ * guest anyway; this only keeps the buttons away. */
+#history{display:flex;flex-direction:column;gap:14px}
+.locked{position:relative}
+a.pill{text-decoration:none;display:inline-flex;align-items:center}
+body:not(.guest) .guest-only{display:none!important}
+body.guest .lock{display:flex}
+body.guest .owner,body.guest #ptz,body.guest #ptzBtn,body.guest #talkBtn,body.guest #listenBtn,
+body.guest #recBtn,body.guest #rotBtn,body.guest #dlBtn,body.guest #talkChip,body.guest #warnChip,
+body.guest #tabAll,body.guest #tabMot,body.guest #tabPer{display:none!important}
+body.guest .locked > :not(.lock){filter:blur(7px);opacity:.5;pointer-events:none;user-select:none}
+.lock{position:absolute;inset:0;z-index:3;flex-direction:column;align-items:center;justify-content:center;gap:4px;text-align:center;padding:16px}
+.lock b{font-size:16px}
+.lock span{color:var(--muted);font-size:13px}
+.lock .pill{margin-top:10px}
+
 /* ---- full screen ------------------------------------------------------------
  * #viewer (the stage + the split grid) goes full screen: the real one where
  * the browser has it, else (iPhone) it simply covers the window. body.fs is
@@ -330,9 +349,9 @@ dialog.wide{width:min(900px,96vw)}
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11 12 4l9 7v9H3z"/></svg></a>
     <a class="ic" href="#feed" aria-label="Gerakan" title="Gerakan">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16V11a6 6 0 1 1 12 0v5l2 2H4z"/><path d="M10 21h4"/></svg></a>
-    <button class="ic" type="button" aria-label="Zona deteksi gerak" title="Zona deteksi gerak" onclick="openZones()">
+    <button class="ic owner" type="button" aria-label="Zona deteksi gerak" title="Zona deteksi gerak" onclick="openZones()">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="9" width="6" height="6" stroke-dasharray="2 2"/></svg></button>
-    <button class="ic" type="button" aria-label="Sistem dan penyimpanan" title="Sistem" onclick="openSys()">
+    <button class="ic owner" type="button" aria-label="Sistem dan penyimpanan" title="Sistem" onclick="openSys()">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="6" rx="1.5"/><rect x="3" y="13" width="18" height="6" rx="1.5"/><path d="M7 8h.01M7 16h.01"/></svg></button>
     <div class="spacer"></div>
   </nav>
@@ -350,6 +369,7 @@ dialog.wide{width:min(900px,96vw)}
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>Semua kamera</button>
       <span class="pill light" id="camChip"><span class="dot" id="camDot"></span><span id="camTxt">memuat…</span></span>
       <button type="button" class="pill light" id="liveBtn" onclick="goLive()" hidden><span class="dot red"></span>Kembali ke Live</button>
+      <a class="pill on guest-only" id="loginBtn" href="/login">Masuk</a>
     </div>
 
     <!-- the stage and the split grid share one box: that box is what goes
@@ -378,7 +398,7 @@ dialog.wide{width:min(900px,96vw)}
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg></button>
         <button type="button" class="ovb" id="dlBtn" onclick="downloadClip()" aria-label="Unduh klip" title="unduh klip asli (HEVC)" hidden>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg></button>
-        <button type="button" class="ovb" onclick="snap()" aria-label="Ambil foto" title="snapshot">
+        <button type="button" class="ovb owner" id="snapBtn" onclick="snap()" aria-label="Ambil foto" title="snapshot">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button>
         <button type="button" class="ovb on" id="ptzBtn" onclick="togglePtz()" aria-label="Tampilkan kontrol PTZ" title="kontrol arah kamera">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m12 7-2 2h4zM12 17l-2-2h4zM7 12l2-2v4zM17 12l-2-2v4z"/></svg></button>
@@ -442,6 +462,11 @@ dialog.wide{width:min(900px,96vw)}
     </div>
     </div>
 
+    <!-- recordings and events: behind the login. A guest (public view-only)
+         sees them blurred, with a way to log in -->
+    <div class="locked" id="history">
+    <div class="lock guest-only"><b>Rekaman dan riwayat gerakan</b><span>hanya untuk pemilik</span>
+      <a class="pill on" href="/login">Masuk untuk melihat</a></div>
     <div class="dayrow">
       <b id="dayTitle">Hari ini</b>
       <span class="muted" id="dayCount"></span>
@@ -474,9 +499,12 @@ dialog.wide{width:min(900px,96vw)}
       <button type="button" class="zb" onclick="zoom(1)" aria-label="Perbesar timeline"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M11 8v6M20 20l-4-4"/></svg></button>
       <span class="ml" id="msg"></span>
     </div>
+    </div>
   </main>
 
-  <aside class="feed" id="feed">
+  <aside class="feed locked" id="feed">
+    <div class="lock guest-only"><b>Riwayat gerakan</b><span>hanya untuk pemilik</span>
+      <a class="pill on" href="/login">Masuk</a></div>
     <div style="display:flex;align-items:center"><h2>Gerakan</h2><span class="muted ml" id="feedCount"></span></div>
     <div class="days" id="days"></div>
     <div class="list" id="evts"><div class="empty">memuat…</div></div>
@@ -496,6 +524,8 @@ dialog.wide{width:min(900px,96vw)}
     <button type="button" class="pill light" style="border:1px solid var(--line)" onclick="homeSave()">Simpan posisi sekarang</button>
   </div>
   <button type="button" class="pill light" style="margin-top:12px;width:100%;border:1px solid var(--line)" onclick="document.getElementById('sys').close();openZones()">Atur zona deteksi gerak…</button>
+  <label class="st" style="cursor:pointer;margin-top:12px"><span>Akses publik (lihat saja)<br><span class="muted" style="font-weight:400">siapa pun yang tahu alamatnya bisa menonton live tanpa login; PTZ, mikrofon, suara, rekaman dan pengaturan tetap perlu login</span></span><input type="checkbox" id="publicChk" onchange="togglePublic(this.checked)" style="width:20px;height:20px"></label>
+  <form method="post" action="/logout" style="margin:12px 0 0"><button type="submit" class="pill light" style="width:100%;border:1px solid var(--line)">Keluar dari perangkat ini</button></form>
   <button type="button" class="dbtn" onclick="document.getElementById('sys').close()">Tutup</button>
 </dialog>
 
@@ -525,7 +555,40 @@ let CAMS = [], CAM = null;
 function camUrl(p){ return CAM ? p + (p.indexOf('?') >= 0 ? '&' : '?') + 'cam=' + encodeURIComponent(CAM.id) : p; }
 const camPtz = () => !CAM || CAM.ptz;
 const camTitle = () => CAM ? CAM.name : 'BRAND';
-async function api(p, opt){ const r = await fetch(camUrl(p), opt); return r.json().catch(()=>({})); }
+// Who is watching, from /api/me: 'admin' (logged in) or 'guest' (public
+// view-only, see web.py public_view()). A guest's panel asks only for what a
+// guest may have; the server refuses the rest anyway.
+let ME = {role: 'admin', public_view: false};
+const isGuest = () => ME.role === 'guest';
+const GUEST_API = ['/api/status', '/api/cameras', '/api/me'];
+async function api(p, opt){
+  if(isGuest() && !GUEST_API.some(g => p.startsWith(g))) return {};
+  const r = await fetch(camUrl(p), opt);
+  const j = await r.json().catch(()=>({}));
+  // the login ran out (60 days, or the password was changed): start over,
+  // which lands on /login or, with public view on, on the guest panel
+  if((r.status === 401 || r.status === 403) && j && j.login && !isGuest()) location.reload();
+  return j;
+}
+// what a guest sees under the blur: the shape of a day, not its content
+function renderGuestHistory(){
+  $('#dayCount').textContent = 'terkunci';
+  $('#tlBar').innerHTML = '';
+  $('#tlBar').style.background = 'repeating-linear-gradient(90deg,var(--track) 0 46px,transparent 46px 54px)';
+  $('#strip').innerHTML = Array.from({length: 8}, () =>
+    '<div style="flex:none;width:150px;aspect-ratio:16/9;border-radius:12px;background:var(--track)"></div>').join('');
+  $('#clips').innerHTML = '';
+  $('#days').innerHTML = '';
+  $('#evts').innerHTML = Array.from({length: 7}, () =>
+    '<div style="height:58px;border-radius:12px;background:var(--track);margin-bottom:8px"></div>').join('');
+  $('#feedCount').textContent = '';
+}
+async function togglePublic(on){
+  const j = await api('/api/public', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                      body: JSON.stringify({enabled: on})});
+  if(j && j.ok){ ME.public_view = j.public_view; msg(on ? 'akses publik (lihat saja) AKTIF' : 'akses publik dimatikan — hanya dengan login'); }
+  else { $('#publicChk').checked = !on; msg('gagal mengubah akses publik'); }
+}
 const pad2 = n => String(n).padStart(2, '0');
 function ymd(d){ return d.getFullYear() + '-' + pad2(d.getMonth()+1) + '-' + pad2(d.getDate()); }
 function hms(sec){ sec = Math.max(0, Math.floor(sec)); return pad2(Math.floor(sec/3600)) + ':' + pad2(Math.floor(sec%3600/60)) + ':' + pad2(sec%60); }
@@ -577,6 +640,7 @@ async function status(){
   }
   $('#camDot').className = 'dot ' + (s.camera ? 'ok' : 'red');
   $('#camTxt').textContent = s.camera ? 'Kamera online' : 'Kamera offline';
+  if(s.guest){ renderCams(s.cameras); $('#warnChip').hidden = true; return; }   // no health details for a guest
   // Problems worth interrupting the viewer for, most serious first. A CCTV
   // that silently stopped recording is the failure that matters most.
   const d = s.disk || {}, w = [];
@@ -621,6 +685,7 @@ function openSys(){
   $('#sysTitle').textContent = CAMS.length > 1 ? 'Sistem · ' + camTitle() : 'Sistem';
   $('#logoRow').hidden = !(CAM && CAM.hide_logo);
   $('#logoChk').checked = hideLogo; $('#boxChk').checked = showBoxes;
+  $('#publicChk').checked = !!ME.public_view;
   $('#sys').showModal(); status();
 }
 
@@ -688,6 +753,7 @@ async function zonesSave(){
 // Day data
 // ---------------------------------------------------------------------------
 async function loadDays(){
+  if(isGuest()) return renderGuestHistory();
   const cam = CAM;
   const j = await api('/api/days');
   if(cam !== CAM) return;
@@ -710,6 +776,7 @@ function renderDays(){
   $('#days').innerHTML = out.join('');
 }
 async function loadDay(){
+  if(isGuest()) return renderGuestHistory();
   const day = S.day, cam = CAM;
   let r = {}, e = {};
   try{
@@ -2410,6 +2477,13 @@ async function installApp(){
 // The camera list first (every request names a camera), then "today" from
 // the box clock, then the day.
 (async ()=>{
+  try{
+    const r = await fetch('/api/me');
+    if(r.status === 401){ location.href = '/login'; return; }
+    ME = await r.json();
+  }catch(e){}
+  document.body.classList.toggle('guest', isGuest());
+  if(isGuest()) renderGuestHistory();
   try{
     const j = await fetch('/api/cameras').then(r => r.json());
     CAMS = j.items || [];

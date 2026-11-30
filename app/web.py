@@ -78,6 +78,173 @@ def load_env():
 load_env()
 
 
+# ----------------------------------------------------------------------------
+# Login: a session cookie instead of HTTP Basic.
+#
+# Basic auth was checked twice -- by web.py for the panel and by nginx (its
+# own htpasswd) for the video WebSocket -- and a phone's browser asked again
+# for the WebSocket and forgot it all on every restart: "asks for the password
+# although it is right". Now /login sets a signed cookie (SESSION_DAYS), web.py
+# is the only checker, and nginx asks it (auth_request -> /api/auth/ws).
+#
+# The cookie is HMAC-signed with a random key kept on the box AND the panel
+# password, so changing CCTV_PASS logs every device out.
+# ----------------------------------------------------------------------------
+SESSION_COOKIE = "cctv_s"
+SESSION_DAYS = 60
+SESSION_KEY_FILE = os.environ.get("CCTV_SESSION_KEY", os.path.join(cams.STATE_ROOT, "session.key"))
+PUBLIC_FILE = os.environ.get("CCTV_PUBLIC_FILE", os.path.join(cams.STATE_ROOT, "public_view.json"))
+_session_key = None
+
+
+def _key():
+    global _session_key
+    if _session_key is None:
+        try:
+            with open(SESSION_KEY_FILE, "rb") as fh:
+                k = fh.read()
+            if len(k) < 32:
+                raise OSError
+        except OSError:
+            k = secrets.token_bytes(32)
+            try:
+                fd = os.open(SESSION_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(k)
+            except OSError:
+                pass            # sessions then last until web.py restarts
+        _session_key = k
+    return _session_key + PASSWORD.encode()
+
+
+def check_password(user, pw):
+    if not PASSWORD:
+        return False
+    ok_u = hmac.compare_digest(user.encode(), USER.encode())
+    ok_p = hmac.compare_digest(pw.encode(), PASSWORD.encode())
+    return ok_u and ok_p
+
+
+def make_session(user):
+    body = base64.urlsafe_b64encode(json.dumps(
+        {"u": user, "e": int(time.time()) + SESSION_DAYS * 86400}).encode()).decode().rstrip("=")
+    sig = hmac.new(_key(), body.encode(), hashlib.sha256).hexdigest()
+    return body + "." + sig
+
+
+def check_session(tok):
+    if not tok or "." not in tok or not PASSWORD:
+        return False
+    body, _, sig = tok.rpartition(".")
+    want = hmac.new(_key(), body.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, want):
+        return False
+    try:
+        d = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    except (ValueError, TypeError):
+        return False
+    return d.get("u") == USER and int(d.get("e", 0)) > time.time()
+
+
+def public_view():
+    """Anyone may WATCH the live picture (no PTZ, mic, history, settings)."""
+    env = os.environ.get("CCTV_PUBLIC_VIEW")
+    if env in ("0", "1"):
+        return env == "1"
+    try:
+        with open(PUBLIC_FILE, "r", encoding="utf-8") as fh:
+            return bool(json.load(fh).get("enabled"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def set_public_view(on):
+    tmp = PUBLIC_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"enabled": bool(on)}, fh)
+    os.replace(tmp, PUBLIC_FILE)
+    return bool(on)
+
+
+# Login attempts: LOGIN_MAX_FAIL wrong passwords from one address in
+# LOGIN_WINDOW seconds lock that address out for the rest of the window.
+LOGIN_MAX_FAIL, LOGIN_WINDOW = 8, 600
+_login_fail = {}
+_login_lock = threading.Lock()
+
+
+def login_blocked(ip):
+    now = time.time()
+    with _login_lock:
+        ts = [t for t in _login_fail.get(ip, []) if now - t < LOGIN_WINDOW]
+        _login_fail[ip] = ts
+        return int(LOGIN_WINDOW - (now - ts[0])) if len(ts) >= LOGIN_MAX_FAIL else 0
+
+
+def login_failed(ip):
+    with _login_lock:
+        _login_fail.setdefault(ip, []).append(time.time())
+        if len(_login_fail) > 5000:
+            _login_fail.clear()
+
+
+def login_ok(ip):
+    with _login_lock:
+        _login_fail.pop(ip, None)
+
+
+def _safe_next(nxt):
+    """Only a path on this site: no //host, no scheme."""
+    return nxt if nxt.startswith("/") and not nxt.startswith("//") and "\\" not in nxt else "/"
+
+
+def _html_esc(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))
+
+
+LOGIN_HTML = """<!doctype html>
+<html lang="id"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Masuk · BRAND</title>
+<meta name="theme-color" content="#0E1013">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<style>
+:root{--bg:#FFFFFF;--panel:#F1F2F4;--card:#FFFFFF;--ink:#111316;--muted:#5A606A;--line:#D9DCE1;--accent:#F5A524;--rec:#E5484D}
+@media (prefers-color-scheme: dark){:root{--bg:#0E1013;--panel:#171A1F;--card:#1D2127;--ink:#E8EAED;--muted:#9AA1AB;--line:#2A2F37}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;
+  background:var(--bg);color:var(--ink);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:16px}
+form{width:100%;max-width:360px;background:var(--panel);border-radius:20px;padding:26px 22px}
+h1{margin:0 0 4px;font-size:22px}
+p.sub{margin:0 0 18px;color:var(--muted);font-size:13px}
+label{display:block;font-size:13px;font-weight:600;margin:12px 0 6px}
+.f{display:flex;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px}
+.f:focus-within{border-color:var(--accent)}
+input{flex:1;min-width:0;border:0;background:transparent;color:var(--ink);font:inherit;font-size:16px;padding:12px 14px;outline:0}
+.eye{border:0;background:transparent;color:var(--muted);font:inherit;font-size:13px;font-weight:600;padding:0 14px;cursor:pointer}
+button.go{width:100%;margin-top:18px;border:0;border-radius:12px;background:var(--accent);color:#111316;font:inherit;font-weight:800;padding:13px;cursor:pointer}
+.err{margin:12px 0 0;padding:10px 12px;border-radius:10px;background:color-mix(in srgb,var(--rec) 18%,transparent);color:var(--ink);font-size:13px}
+.alt{display:block;text-align:center;margin-top:14px;color:var(--muted);font-size:13px}
+</style></head><body>
+<form method="post" action="/login" autocomplete="on">
+  <h1>BRAND</h1>
+  <p class="sub">Masuk untuk PTZ, mikrofon, rekaman, dan pengaturan. Perangkat ini diingat 60 hari.</p>
+  {{error}}
+  <input type="hidden" name="next" value="{{next}}">
+  <label for="u">Nama pengguna</label>
+  <div class="f"><input id="u" name="user" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" required></div>
+  <label for="p">Kata sandi</label>
+  <div class="f"><input id="p" name="pass" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+    <button type="button" class="eye" onclick="var p=document.getElementById('p');p.type=p.type==='password'?'text':'password';this.textContent=p.type==='password'?'Lihat':'Sembunyi'">Lihat</button></div>
+  <button class="go" type="submit">Masuk</button>
+  {{guest}}
+</form>
+</body></html>
+"""
+
+
 def http_get(url, timeout=8, headers=None):
     req = urllib.request.Request(url, headers=headers or {})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -1104,34 +1271,141 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _auth_ok(self):
-        # Fail closed. This panel is published through the tunnel, so a missing
-        # web.env or an empty CCTV_PASS must lock it, not open it to everyone.
-        # Local development opts out explicitly with CCTV_NO_AUTH=1.
-        if not PASSWORD:
-            return NO_AUTH
+    def _basic_ok(self):
+        """HTTP Basic, for scripts and tools only (curl, tools/*.py).
+
+        A browser is never let in this way any more, even with a valid
+        header: it sends cached Basic credentials until it is closed, so
+        "Keluar" could not work, and a browser is recognised by the
+        Sec-Fetch-* headers every current one sends.
+        """
         hdr = self.headers.get("Authorization", "")
-        if not hdr.startswith("Basic "):
+        if not hdr.startswith("Basic ") or self.headers.get("Sec-Fetch-Site"):
             return False
         try:
             raw = base64.b64decode(hdr[6:]).decode()
         except Exception:
             return False
         u, _, p = raw.partition(":")
-        ok_u = hmac.compare_digest(u.encode(), USER.encode())
-        ok_p = hmac.compare_digest(p.encode(), PASSWORD.encode())
-        return ok_u and ok_p
+        return check_password(u, p)
 
-    def _gate(self):
-        """True when the request may proceed; otherwise the reply is sent."""
-        if self._auth_ok():
+    def _cookie(self, name):
+        # Split by hand: http.cookies.SimpleCookie stops at the first cookie
+        # it finds illegal and drops everything after it -- a JSON-valued
+        # cookie of another app on the same host (seen: g_state={"i_l":0})
+        # hid the session cookie, and a correct login looked like no login.
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v.strip().strip('"')
+        return ""
+
+    def _role(self):
+        """'admin', 'guest' (public view-only, if switched on) or None."""
+        # Fail closed. This panel is published through the tunnel, so a missing
+        # web.env or an empty CCTV_PASS must lock it, not open it to everyone.
+        # Local development opts out explicitly with CCTV_NO_AUTH=1.
+        if not PASSWORD:
+            return "admin" if NO_AUTH else None
+        if check_session(self._cookie(SESSION_COOKIE)) or self._basic_ok():
+            return "admin"
+        return "guest" if public_view() else None
+
+    def _gate(self, need="admin"):
+        """True when the request may proceed; otherwise the reply is sent.
+
+        No WWW-Authenticate challenge is sent any more: the browser's own
+        Basic-auth box was the "asks for the password again and again" (the
+        page and nginx's WebSocket check each prompted, measured 30 Nov: 56
+        WebSocket 401s and 7 "password mismatch" in one evening). A page
+        goes to /login instead, an API call gets a 401 the panel handles.
+        """
+        self.role = self._role()
+        if self.role == "admin" or (need == "guest" and self.role == "guest"):
             return True
         if not PASSWORD and not NO_AUTH:
             self._send(503, json.dumps({
                 "error": "CCTV_PASS belum diset di /opt/cctv/web.env"}))
             return False
-        self._need_auth()
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/" and self.command in ("GET", "HEAD"):
+            self.send_response(303)
+            self.send_header("Location", "/login")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+        self._send(401 if self.role is None else 403,
+                   json.dumps({"error": "perlu login", "login": True}))
         return False
+
+    def _https(self):
+        return (self.headers.get("X-Forwarded-Proto", "") == "https"
+                or '"https"' in self.headers.get("CF-Visitor", ""))
+
+    def _client_ip(self):
+        return (self.headers.get("CF-Connecting-IP") or self.headers.get("X-Real-IP")
+                or self.client_address[0])
+
+    def _login_page(self, error="", code=200):
+        nxt = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("next", ["/"])[0]
+        html = (LOGIN_HTML.replace("BRAND", BRAND)
+                .replace("{{error}}", f'<p class="err" role="alert">{_html_esc(error)}</p>' if error else "")
+                .replace("{{next}}", _html_esc(_safe_next(nxt)))
+                .replace("{{guest}}", '<a class="alt" href="/">Lihat tanpa login</a>' if public_view() else ""))
+        return self._send(code, html, "text/html; charset=utf-8")
+
+    def _do_login(self):
+        ip = self._client_ip()
+        if not self._same_origin():
+            return self._login_page("permintaan lintas situs ditolak", 403)
+        wait = login_blocked(ip)
+        if wait:
+            return self._login_page(f"terlalu banyak percobaan, coba lagi dalam {wait // 60 + 1} menit", 429)
+        n = int(self.headers.get("Content-Length") or 0)
+        form = urllib.parse.parse_qs(self.rfile.read(min(n, 4096)).decode("utf-8", "replace"))
+        user = (form.get("user") or [""])[0].strip()
+        pw = (form.get("pass") or [""])[0]
+        nxt = _safe_next((form.get("next") or ["/"])[0])
+        if not check_password(user, pw):
+            login_failed(ip)
+            return self._login_page("nama pengguna atau kata sandi salah", 401)
+        login_ok(ip)
+        cookie = (f"{SESSION_COOKIE}={make_session(USER)}; Path=/; Max-Age={SESSION_DAYS * 86400}; "
+                  "HttpOnly; SameSite=Lax" + ("; Secure" if self._https() else ""))
+        self.send_response(303)
+        self.send_header("Location", nxt)
+        self.send_header("Set-Cookie", cookie)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _do_logout(self):
+        if not self._same_origin():
+            return self._send(403, json.dumps({"error": "permintaan lintas situs ditolak"}))
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header("Set-Cookie", f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+                         + ("; Secure" if self._https() else ""))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _ws_auth(self):
+        """nginx auth_request for /go2rtc/api/ws: may this viewer play `src`?
+
+        Replaces nginx's own Basic auth on the WebSocket, which checked a
+        password file of its own, separately from the panel. Only the
+        browser streams of configured cameras are allowed, for anyone: an
+        arbitrary src would let go2rtc open a source of the caller's choice.
+        """
+        role = self._role()
+        uri = self.headers.get("X-Original-URI", "")
+        src = (urllib.parse.parse_qs(urllib.parse.urlparse(uri).query).get("src") or [""])[0]
+        allowed = {c["streams"][k] for c in CAMS for k in ("sd", "hd")}
+        if role is None:
+            return self._send(401, b"")
+        if src not in allowed:
+            return self._send(403, b"")
+        return self._send(204, b"")
 
     def _same_origin(self):
         """Reject cross-site POSTs (CSRF).
@@ -1162,12 +1436,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
-
-    def _need_auth(self):
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="CCTV"')
-        self.send_header("Content-Length", "0")
-        self.end_headers()
 
     def _serve_file(self, path, ctype=None):
         if not os.path.isfile(path):
@@ -1426,11 +1694,31 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/talk/feed/"):
             return self._talk_feed(path[len("/talk/feed/"):])
 
-        if not self._gate():
+        if path == "/login":
+            if self._role() == "admin":
+                return self._send(303, b"", extra={"Location": "/"})
+            return self._login_page()
+
+        if path == "/api/auth/ws":
+            return self._ws_auth()
+
+        # What a guest (public view-only, see public_view()) may fetch: the
+        # panel, the camera list without PTZ/talk, a reduced status, the
+        # live picture (HLS fallback, and the poster shown until the first
+        # frame). Recordings, events and photos, PTZ, talk and every
+        # setting stay behind the login.
+        guest_ok = (path in ("/", "/api/cameras", "/api/status", "/api/me")
+                    or path.startswith("/hls/") or path == "/motion/.latest.jpg")
+        if not self._gate("guest" if guest_ok else "admin"):
             return
+        guest = self.role != "admin"
 
         if path == "/":
             return self._send(200, panel_html(), "text/html; charset=utf-8")
+
+        if path == "/api/me":
+            return self._send(200, json.dumps({"role": self.role, "public_view": public_view(),
+                                               "user": USER if not guest else None}))
 
         qs = urllib.parse.parse_qs(u.query)
         cam = cam_from(qs)
@@ -1439,7 +1727,21 @@ class Handler(BaseHTTPRequestHandler):
                                                "cameras": [c["id"] for c in CAMS]}))
 
         if path == "/api/cameras":
-            return self._send(200, json.dumps({"items": [public_cam(c) for c in CAMS]}))
+            items = [public_cam(c) for c in CAMS]
+            if guest:
+                for c in items:
+                    c["ptz"] = c["talk"] = False
+            return self._send(200, json.dumps({"items": items}))
+
+        if path == "/api/status" and guest:
+            streams = go2rtc_streams()
+            return self._send(200, json.dumps({
+                "guest": True, "cam": cam["id"],
+                "now": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "camera": bool(streams.get(cam["streams"]["main"])),
+                "cameras": [{"id": c["id"], "name": c["name"],
+                             "camera": bool(streams.get(c["streams"]["main"]))} for c in CAMS],
+            }))
 
         if path == "/api/status":
             streams = go2rtc_streams()
@@ -1582,16 +1884,29 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, json.dumps({"error": "not found", "path": path}))
 
     def do_POST(self):
-        if not self._gate():
+        u = urllib.parse.urlparse(self.path)
+        path = u.path
+        if path == "/login":
+            return self._do_login()
+        if path == "/logout":
+            return self._do_logout()
+        # everything else that changes something is for the owner only
+        if not self._gate("admin"):
             return
         if not self._same_origin():
             return self._send(403, json.dumps({"error": "permintaan lintas situs ditolak"}))
-        u = urllib.parse.urlparse(self.path)
-        path = u.path
         qs = urllib.parse.parse_qs(u.query)
         cam = cam_from(qs)
         if cam is None:
             return self._send(404, json.dumps({"error": "kamera tidak dikenal"}))
+
+        if path == "/api/public":
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                want = bool(json.loads(self.rfile.read(min(n, 1024)) or b"{}").get("enabled"))
+                return self._send(200, json.dumps({"ok": True, "public_view": set_public_view(want)}))
+            except (ValueError, OSError) as e:
+                return self._send(400, json.dumps({"error": str(e)[:120]}))
 
         if path.startswith("/api/ptz/"):
             d = path[len("/api/ptz/"):].strip("/")

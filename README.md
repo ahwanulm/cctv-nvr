@@ -65,7 +65,7 @@ open source, semua rekaman tetap di HDD lokal.
 | **Bicara ke kamera** | Tombol mikrofon: suara mikrofon HP/laptop keluar dari speaker kamera lewat backchannel audio go2rtc, tanpa sesi RTSP tambahan. Klik untuk mulai, klik lagi untuk berhenti; satu perangkat per kamera. Butuh HTTPS. Lihat "Bicara ke kamera". |
 | **Dengar suara kamera** | Tombol speaker: live dibuka ulang dengan audio mikrofon kamera (H6C: AAC 16 kHz) dan tidak lagi dibisukan. Mati secara default — live yang dibisukan tetap stream video saja. Kamera tanpa audio di RTSP (V380) menampilkan tombolnya redup. Lihat "Dengar suara kamera". |
 | **Tanpa layar hitam** | Video live baru memakai foto terbaru kamera (`.latest.jpg`, 2× per detik) sebagai poster sampai keyframe pertama tiba, dan `cctv-warm@h6c_hd` menjaga stream HD H6C tetap menyala (pembuka pertama 4,4 s → 0,5–2 s, diukur dengan `tools/first_frame.py`). |
-| **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Panel di balik HTTP Basic auth. |
+| **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Login lewat halaman `/login`, diingat 60 hari per perangkat. Opsional **lihat saja tanpa login** (Sistem → "Akses publik"): live, HD/SD, layar penuh, split dan potong; PTZ, mikrofon, suara, rekaman, riwayat dan pengaturan tetap perlu login (riwayat tampil buram dengan tombol Masuk). Lihat "Login dan akses publik". |
 | **Kesehatan** | Panel memperingatkan kalau rekaman berhenti ditulis > 5 menit, HDD tidak ter-mount / hampir penuh, kamera offline, atau deteksi mati. |
 
 ## Codec kamera: H.264, bukan H.265
@@ -354,7 +354,10 @@ Syarat dan batasan:
 
 | Path | Keterangan |
 |---|---|
-| `/` | Panel web (Basic auth) |
+| `/` | Panel web (login, atau tamu kalau akses publik menyala) |
+| `/login` | Halaman login; POST `user`, `pass` → cookie sesi 60 hari. POST `/logout` menghapusnya |
+| `/api/me` | `{"role": "admin" \| "guest", "public_view": bool}` |
+| `/api/public` | POST `{"enabled": true\|false}`: akses publik lihat-saja (admin) |
 | `/api/cameras` | Daftar kamera (id, nama, stream live) |
 | `/api/status` | Status sistem, kamera, motion |
 | `/api/ptz/<arah>` | `up` `down` `left` `right` `center` `stop`, `?ms=2000&speed=6` |
@@ -370,7 +373,35 @@ Syarat dan batasan:
 | `/hls/stream.m3u8` | Fallback HLS (on-demand) |
 | `/api/talk` | WebSocket: PCM 16 kHz mono s16le dari mikrofon ke speaker kamera (lihat "Bicara ke kamera") |
 | `/api/talk/status` | Apakah kamera bisa diajak bicara, dan codec backchannel-nya |
-| `/go2rtc/api/ws?src=h6c_mse` | WebSocket MSE (Basic auth, hanya dari origin panel) |
+| `/go2rtc/api/ws?src=h6c_mse` | WebSocket MSE (izin dari web.py lewat `auth_request`, hanya stream browser kamera yang terdaftar, hanya dari origin panel) |
+
+## Login dan akses publik
+
+Dulu panel memakai HTTP Basic auth yang diperiksa **dua kali**: oleh `web.py`
+untuk halaman dan oleh nginx (`cctv.htpasswd` sendiri) untuk WebSocket video.
+Di HP, browser meminta lagi untuk WebSocket dan melupakan semuanya setiap kali
+ditutup — "selalu minta login padahal sandi benar" (terukur 30 Nov: 56 penolakan
+401 di `/go2rtc/api/ws` dan 7 "password mismatch" dalam satu malam, semuanya di
+WebSocket). Sekarang:
+
+- `/login` memasang cookie `cctv_s` (HttpOnly, SameSite=Lax, Secure lewat HTTPS)
+  yang ditandatangani HMAC dengan kunci acak di `/opt/cctv/session.key` **dan**
+  sandi panel — mengganti `CCTV_PASS` mengeluarkan semua perangkat.
+- `web.py` satu-satunya pemeriksa; nginx bertanya padanya untuk WebSocket video
+  (`auth_request /_cctv_ws_auth` → `/api/auth/ws`), dan hanya stream browser
+  kamera terdaftar yang diizinkan (sumber `src` sembarang ditolak).
+- Tidak ada lagi kotak login bawaan browser. 8 sandi salah dari satu alamat
+  dalam 10 menit → alamat itu ditahan sampai 10 menit lewat.
+- Basic auth masih diterima untuk skrip (`curl -u`, `tools/*.py`), tapi tidak
+  dari browser (dikenali dari header `Sec-Fetch-*`), supaya "Keluar" bekerja.
+
+**Akses publik (lihat saja)**: Sistem → "Akses publik" (disimpan di
+`/opt/cctv/public_view.json`, atau paksa dengan `CCTV_PUBLIC_VIEW=0/1` di
+`web.env`). Tanpa login, server hanya memberi panel, daftar kamera (tanpa PTZ
+dan bicara), status ringkas, live (MSE/HLS) dan foto terbaru untuk poster;
+rekaman, kejadian, foto gerakan, PTZ, bicara, suara dan semua pengaturan dijawab
+403. Panel menyembunyikan tombolnya dan menampilkan riwayat buram dengan tombol
+Masuk.
 
 Hanya WebSocket go2rtc yang dibuka lewat nginx; path `/go2rtc/` lainnya 404.
 API go2rtc lengkap memberi password RTSP kamera (`/api/config`) dan menerima
