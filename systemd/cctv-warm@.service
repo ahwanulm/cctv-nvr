@@ -1,0 +1,30 @@
+# Keep one go2rtc browser stream running with nobody watching: cctv-warm@<stream>.
+#
+# go2rtc starts an ffmpeg: source only when its first viewer arrives, and
+# that viewer then waits for ffmpeg to start and for the next keyframe:
+# measured 4.3-4.5 s of black for h6c_hd (the panel's default) against
+# 0.3-0.5 s for h6c_mse, which other consumers keep running
+# (tools/first_frame.py, 30 Nov). go2rtc 1.9.15 has no "preload", so this
+# is the viewer that never leaves. It reads go2rtc's own relay, never the
+# camera (no extra RTSP session), and costs the copy ffmpeg (~1-2 % of one
+# core) plus a curl.
+#
+#   systemctl enable --now cctv-warm@h6c_hd
+[Unit]
+Description=CCTV keep go2rtc stream %i warm
+After=go2rtc.service
+Requires=go2rtc.service
+PartOf=go2rtc.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/curl -sSN --no-buffer -o /dev/null http://127.0.0.1:1984/api/stream.mp4?src=%i
+Restart=always
+RestartSec=5
+DynamicUser=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cctv-warm-%i
+
+[Install]
+WantedBy=multi-user.target

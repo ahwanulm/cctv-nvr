@@ -163,6 +163,9 @@ for s in go2rtc cctv-web cctv-recorder cctv-motion cctv-ptzd; do
   systemctl restart "$s"
 done
 systemctl disable --now cctv-hls >/dev/null 2>&1 || true
+# HD live (the panel's default) otherwise starts from nothing for every first
+# viewer: 4+ s of black. See systemd/cctv-warm@.service
+systemctl enable --now cctv-warm@h6c_hd >/dev/null 2>&1 || true
 
 # ------------------------------------------------------------- check -------
 sleep 3

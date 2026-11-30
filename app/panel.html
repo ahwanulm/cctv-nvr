@@ -1167,7 +1167,7 @@ function startGrid(){
 }
 function playTile(t){
   if(S.view !== 'grid' || tiles.indexOf(t) < 0 && tiles.length) return;
-  t.player = startMse({holder: t.holder, src: encodeURIComponent(t.cam.sd), restart: (delay)=>{
+  t.player = startMse({holder: t.holder, cam: t.cam, src: encodeURIComponent(t.cam.sd), restart: (delay)=>{
     try{ if(t.player) t.player.close(); }catch(e){}
     t.player = null;
     setTimeout(()=>{ if(S.view === 'grid' && tiles.indexOf(t) >= 0) playTile(t); }, delay);
@@ -1798,6 +1798,15 @@ let livePlayer = null;
 // ("split cam"): startMse() is the single view (it owns livePlayer, the crop
 // and the status line); startMse({holder, src, restart}) plays `src` into
 // `holder` quietly and leaves restarting to the caller.
+// Until the first live frame (the next keyframe: 0.3-2 s, measured with
+// tools/first_frame.py) a new <video> is black. The motion detector rewrites
+// the camera's .latest.jpg twice a second, so that is shown meanwhile: the
+// viewer sees the place at once instead of a black box. It is a poster, so
+// the crop and the 180° turn apply to it like to the video.
+function posterAttr(c){
+  if(!c) return '';
+  return ` poster="${esc('/motion/.latest.jpg?cam=' + encodeURIComponent(c.id) + '&t=' + Date.now())}"`;
+}
 function startMse(opts){
   const tile = !!(opts && opts.holder);
   const holder = tile ? opts.holder : document.getElementById('vwrap');
@@ -1812,10 +1821,11 @@ function startMse(opts){
     setTimeout(()=>{ if(!livePlayer && S.mode === 'live' && S.view !== 'grid') startMse(); }, delay);
   };
 
+  const poster = posterAttr(tile ? opts.cam : CAM);
   if(tile){
-    holder.innerHTML = '<video autoplay muted playsinline></video>';
+    holder.innerHTML = `<video autoplay muted playsinline${poster}></video>`;
   }else{
-    holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div><div id="lboxes"></div></div>';
+    holder.innerHTML = `<div id="vclip"><video id="v" autoplay muted playsinline${poster}></video><div class="logo-mask"></div><div id="lboxes"></div></div>`;
     applyCrop();
   }
   const v = holder.querySelector('video');
@@ -2124,7 +2134,7 @@ function closeMse(){
 function startHls(){
   closeMse();
   const holder = document.getElementById('vwrap');
-  holder.innerHTML = '<div id="vclip"><video id="v" autoplay muted playsinline></video><div class="logo-mask"></div><div id="lboxes"></div></div>';
+  holder.innerHTML = `<div id="vclip"><video id="v" autoplay muted playsinline${posterAttr(CAM)}></video><div class="logo-mask"></div><div id="lboxes"></div></div>`;
   applyCrop();
   const vid = $('#v');
   const url = camUrl('/hls/stream.m3u8');
