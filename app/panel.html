@@ -711,13 +711,24 @@ function renderDays(){
 }
 async function loadDay(){
   const day = S.day, cam = CAM;
-  const [r, e] = await Promise.all([
-    api('/api/recordings?day=' + day),
-    api('/api/events?limit=2000&day=' + day),
-  ]);
+  let r = {}, e = {};
+  try{
+    [r, e] = await Promise.all([
+      api('/api/recordings?day=' + day),
+      api('/api/events?limit=2000&day=' + day),
+    ]);
+  }catch(err){}                              // network error: handled below
   if(day !== S.day || cam !== CAM) return;   // another day/camera picked meanwhile
-  S.clips = r.items || [];
-  S.events = e.items || [];
+  if(!r || !e || !Array.isArray(r.items) || !Array.isArray(e.items)){
+    // a failed request (tunnel hiccup, box busy) is not "no recordings":
+    // keep what is shown and ask again
+    if(!S.loaded) msg('rekaman belum termuat, mencoba lagi…');
+    setTimeout(()=>{ if(day === S.day && cam === CAM) loadDay(); }, 3000);
+    return;
+  }
+  S.loaded = true;
+  S.clips = r.items;
+  S.events = e.items;
   S.clips.forEach(c => { c.s = sod(c.start); c.motion = 0; c.person = 0; });
   const perMin = {};
   S.clips.forEach(c => { const k = c.start.slice(0, 5); perMin[k] = (perMin[k] || 0) + 1; });
@@ -736,13 +747,17 @@ function shownEvents(){ return S.filter === 'person' ? S.events.filter(ev => ev.
 function selectDay(k){
   if(k === S.day) return;
   S.day = k; S.hour = null; S.center = null; S.evSel = null;
+  S.clips = []; S.events = []; S.persons = 0; S.loaded = false;
+  renderDayHeader(); renderTimeline(); renderStrip(); renderClips(); renderEvents();
   renderDays(); loadDay();
 }
 function renderDayHeader(){
   const [y, mo, d] = S.day.split('-').map(Number);
   const dt = new Date(y, mo - 1, d);
   $('#dayTitle').textContent = (isToday() ? 'Hari ini, ' : HARI[dt.getDay()] + ', ') + d + ' ' + BULAN[mo - 1];
-  $('#dayCount').textContent = `${S.clips.length} klip · ${S.events.length} gerakan · ${S.persons || 0} dengan orang`;
+  // until the day has loaded, say so: "0 klip" read as "nothing recorded"
+  $('#dayCount').textContent = S.loaded
+    ? `${S.clips.length} klip · ${S.events.length} gerakan · ${S.persons || 0} dengan orang` : 'memuat…';
   const n = shownEvents().length;
   $('#feedCount').textContent = n ? n + (S.filter === 'person' ? ' orang' : ' kejadian') : '';
 }
@@ -889,7 +904,7 @@ function renderStrip(){
   }
   const list = Object.values(hours).sort((a, b) => b.h - a.h);
   const none = {all: 'belum ada rekaman', motion: 'tidak ada klip dengan gerakan', person: 'tidak ada klip dengan orang'};
-  if(!list.length){ el.innerHTML = '<div class="empty">' + none[S.filter] + '</div>'; return; }
+  if(!list.length){ el.innerHTML = '<div class="empty">' + (S.loaded ? none[S.filter] : 'memuat rekaman…') + '</div>'; return; }
   el.innerHTML = list.map(g => { const ev = g.ppic || g.pic; return `
     <button type="button" class="grp${S.hour === g.h ? ' on' : ''}" onclick="selectHour(${g.h})">
       <span class="thumb">${ev ? `<img loading="lazy" src="${esc(ev.pic)}" alt="">` + boxesHtml(ev) : PH}<span class="t">${pad2(g.h)}:00</span></span>
@@ -932,7 +947,7 @@ function evTitle(ev){
 function renderEvents(){
   const el = $('#evts');
   const evs = shownEvents();
-  if(!evs.length){ el.innerHTML = '<div class="empty">' + (S.filter === 'person' ? 'belum ada orang terdeteksi' : 'belum ada gerakan terdeteksi') + '</div>'; return; }
+  if(!evs.length){ el.innerHTML = '<div class="empty">' + (!S.loaded ? 'memuat…' : S.filter === 'person' ? 'belum ada orang terdeteksi' : 'belum ada gerakan terdeteksi') + '</div>'; return; }
   el.innerHTML = evs.slice(0, 300).map(ev => { const i = S.events.indexOf(ev); return `
     <button type="button" class="ev${S.evSel === i ? ' on' : ''}${ev.is_person ? ' person' : ''}" onclick="playEvent(${i})">
       <span class="thumb"><img loading="lazy" src="${esc(ev.pic)}" alt="">${boxesHtml(ev)}</span>
@@ -1193,6 +1208,7 @@ function selectCam(id){
   resetVideo(PV());
   closeMse();
   S.cur = -1; S.hour = null; S.evSel = null; S.clips = []; S.events = []; S.days = {};
+  S.persons = 0; S.loaded = false;
   track = {}; drawLiveBoxes([]); setHome('');
   applyCam();
   $('#smsg').textContent = '';

@@ -460,34 +460,62 @@ def rec_day(cam, day):
     The recorder names each segment after the moment it began
     (``%Y%m%d-%H%M%S.mp4``), while mtime is when it was last written, i.e. its
     end. The timeline needs the start, so it comes from the name.
+
+    Fast path: a segment that is finished (closed, or given up on as broken)
+    never changes again, so its entry is kept in _SEG_DONE and the file is not
+    even stat()ed on the next call. Measured on the box with 708 segments in
+    a day: stat() on this HDD costs ~0.6 ms per file, and the whole call took
+    0.7-0.8 s with the moov cache warm (1.8 s cold) -- 1.4 s through the
+    tunnel, every 30 s per open panel, and the panel showed "belum ada
+    rekaman" until it answered. Now only new and still-growing files are
+    looked at.
     """
     items = []
+    now = time.time()
+    rec_dir = cam["rec_dir"]
     for p in _day_files(cam, day):
-        m = _SEG_RE.fullmatch(os.path.basename(p))
+        done = _SEG_DONE.get(p)
+        if done is not None:
+            items.append(done)
+            continue
+        name = os.path.basename(p)
         try:
             st = os.stat(p)
         except OSError:
             continue
         if st.st_size < 1024:
             continue
-        start = datetime.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S")
+        s = name[:15]                              # YYYYMMDD-HHMMSS
+        start_ts = int(time.mktime((int(s[0:4]), int(s[4:6]), int(s[6:8]),
+                                    int(s[9:11]), int(s[11:13]), int(s[13:15]), 0, 0, -1)))
         closed = mp4_closed(p, st.st_size, int(st.st_mtime))
         # An unclosed file is "being recorded" only while ffmpeg still writes
         # it. One that stopped growing minutes ago lost its trailer (power cut,
         # killed ffmpeg) and will never become playable -- say so instead of
         # showing "sedang direkam" forever.
-        live = not closed and time.time() - st.st_mtime < STALE_SECS
-        items.append({
-            "file": os.path.relpath(p, cam["rec_dir"]),
+        live = not closed and now - st.st_mtime < STALE_SECS
+        item = {
+            "file": os.path.basename(os.path.dirname(p)) + "/" + name,
             "size": st.st_size,
-            "start": start.strftime("%H:%M:%S"),
-            "start_ts": int(start.timestamp()),
+            "start": f"{s[9:11]}:{s[11:13]}:{s[13:15]}",
+            "start_ts": start_ts,
             "end_ts": int(st.st_mtime),
             "active": live,
             "broken": not closed and not live,
-        })
+        }
+        if os.path.dirname(os.path.dirname(p)) != rec_dir.rstrip("/"):
+            item["file"] = os.path.relpath(p, rec_dir)          # not <day>/<name>
+        if not live:
+            if len(_SEG_DONE) > 40000:      # 2 cameras x 14 days is ~14 000
+                _SEG_DONE.clear()
+            _SEG_DONE[p] = item
+        items.append(item)
     items.sort(key=lambda x: x["start_ts"])
     return items
+
+
+# path -> rec_day() entry of a segment that will not change any more
+_SEG_DONE = {}
 
 
 STALE_SECS = 180   # a segment is 120 s; no write for longer means ffmpeg is gone
@@ -1678,11 +1706,24 @@ def _hls_janitor():
         time.sleep(30)
 
 
+def _warm_rec_cache():
+    """Fill _SEG_DONE for today and yesterday right after a (re)start, so the
+    first panel to ask does not pay the ~1 s of stat() per camera."""
+    today = datetime.date.today()
+    for c in CAMS:
+        for d in (today, today - datetime.timedelta(days=1)):
+            try:
+                rec_day(c, d.isoformat())
+            except Exception:
+                pass
+
+
 def main():
     port = int(os.environ.get("CCTV_PORT", "8090"))
     threading.Thread(target=_cache_janitor, daemon=True).start()
     threading.Thread(target=_hls_janitor, daemon=True).start()
     threading.Thread(target=_play_reaper, daemon=True).start()
+    threading.Thread(target=_warm_rec_cache, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(f"cctv web server on 127.0.0.1:{port}", flush=True)
     srv.serve_forever()
