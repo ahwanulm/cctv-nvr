@@ -1504,12 +1504,17 @@ function gridFit(){
   g.style.width = Math.floor(best.w * best.cols + gap * (best.cols - 1)) + 'px';
   gridTileW = best.w;
 }
-// The split plays HD once a tile is shown wider than this (CSS px): the SD
-// stream is 768 px, so a ~1000 px tile was an enlarged, soft picture. A phone
-// never gets there (its tiles are ~375 px) and keeps SD -- data volume.
+// The split plays HD once a tile is shown wider than this in SCREEN pixels:
+// the SD stream is 768 px, so a ~1000 px tile was an enlarged, soft picture.
+// Screen, not CSS, pixels: Windows at 125-150 % display scaling made a
+// 1000-pixel tile ~700 CSS px, and it stayed on SD. Phones and tablets (a
+// touch screen) keep SD whatever their pixel density -- mobile data.
 const GRID_HD_PX = 800;
 let gridTileW = 0;
-function gridHd(){ return gridTileW > GRID_HD_PX; }
+function gridHd(){
+  if(!matchMedia('(pointer: fine)').matches) return false;
+  return gridTileW * (window.devicePixelRatio || 1) > GRID_HD_PX;
+}
 let gridResizeT = 0;
 addEventListener('resize', ()=>{
   const was = gridHd();
@@ -2320,6 +2325,12 @@ function startMse(opts){
   // The camera drops its RTSP session a few times an hour; the socket can stay
   // open with no data. Without this the picture would sit frozen forever.
   const STALL_MS = 8000;
+  // Before the FIRST picture, wait longer: a stream go2rtc has to start from
+  // nothing took 4.9-5.7 s to its first frame through the tunnel (measured
+  // 1 Dec), more on a phone's mobile data. Giving up at 8 s closed the socket,
+  // go2rtc then stopped the stream again, and the retry started from nothing
+  // too: an iPhone stayed black through five reconnects of 742 bytes each.
+  const FIRST_MS = 15000;
   let reconnects = 0;
   const wd = setInterval(()=>{
     if(closed) return;
@@ -2328,8 +2339,9 @@ function startMse(opts){
       lastPos = v.currentTime;
       lastAdv = now;
     }
-    const noData = now - lastData > STALL_MS;
-    const stuck = now - lastAdv > STALL_MS;
+    const limit = v.currentTime > 0 ? STALL_MS : FIRST_MS;
+    const noData = now - lastData > limit;
+    const stuck = now - lastAdv > limit;
     if(noData || stuck){
       // A stuck clock in front of buffered data is not a dead socket: the
       // playhead is stranded in a hole. Rescue it in place; reconnecting throws

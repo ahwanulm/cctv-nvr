@@ -166,6 +166,9 @@ systemctl disable --now cctv-hls >/dev/null 2>&1 || true
 # HD live (the panel's default) otherwise starts from nothing for every first
 # viewer: 4+ s of black. See systemd/cctv-warm@.service
 systemctl enable --now cctv-warm@h6c_hd >/dev/null 2>&1 || true
+# the SD stream too: nobody else holds it, and a cold start through the tunnel
+# took 5 s -- long enough for phones to give up and retry from cold again
+systemctl enable --now cctv-warm@h6c_mse >/dev/null 2>&1 || true
 
 # ------------------------------------------------------------- check -------
 sleep 3
