@@ -21,12 +21,16 @@ Auth: HTTP Basic, user/pass from /opt/cctv/web.env
 import base64
 import datetime
 import glob
+import hashlib
 import hmac
 import json
 import os
+import queue
 import re
+import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -838,6 +842,157 @@ def write_zones(cam, rects):
     return out
 
 
+# ----------------------------------------------------------------------------
+# Talk: the viewer's microphone to the camera's speaker ("Bicara").
+#
+#   browser mic --WebSocket /api/talk (PCM s16le 16 kHz)--> web.py
+#     --streaming WAV /talk/feed/<token>--> ffmpeg (spawned by go2rtc)
+#     --> go2rtc --> the camera's two-way audio backchannel
+#
+# go2rtc "plays" a source into a stream that has a backchannel when asked
+# POST /api/streams?dst=<stream>&src=<source>, and stops on an empty src. The
+# backchannel rides on the RTSP session go2rtc already holds (<id>_main), so
+# no third session is opened to the camera. WebRTC is not used: the panel is
+# reached through a Cloudflare tunnel that carries HTTP/WebSocket only.
+# A camera whose RTSP has no backchannel can name another go2rtc stream that
+# has one (e.g. isapi://) as "talk_stream" in cameras.json.
+# ----------------------------------------------------------------------------
+TALK_RATE = 16000
+TALK_CHUNKS = 15              # ~0.6 s of 40 ms chunks; older ones are dropped
+_talk_sessions = {}           # token -> TalkSession
+_talk_busy = {}               # camera id -> TalkSession
+_talk_lock = threading.Lock()
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def talk_stream(cam):
+    return cam.get("talk_stream") or cam["streams"]["main"]
+
+
+def _talk_codec_arg(codec):
+    """go2rtc's ``#audio=`` value for a backchannel codec like PCMA/8000."""
+    parts = codec.split("/")
+    name = parts[0].upper()
+    try:
+        rate = int(parts[1]) if len(parts) > 1 else 8000
+    except ValueError:
+        rate = 8000
+    if name in ("PCMA", "PCMU"):
+        n = name.lower()
+        return n if rate == 8000 else f"{n}/{rate}" if rate in (16000, 48000) else None
+    if name == "L16":
+        return f"pcm/{rate}" if rate in (8000, 16000, 48000) else None
+    if name in ("MPEG4-GENERIC", "AAC"):
+        return "aac"
+    if name == "OPUS":
+        return "opus"
+    return None
+
+
+def talk_info(cam):
+    """{"ok": True, "codec": ..} when the camera can be spoken to, else a reason."""
+    if not cam.get("talk", True):
+        return {"ok": False, "reason": "bicara dimatikan untuk kamera ini (cameras.json)"}
+    name = talk_stream(cam)
+    try:
+        _, body, _ = http_get(GO2RTC + "/api/streams?src=" + urllib.parse.quote(name), timeout=4)
+        info = json.loads(body.decode() or "{}")
+    except Exception:
+        return {"ok": False, "reason": "go2rtc tidak menjawab"}
+    seen = []
+    for p in (info or {}).get("producers") or []:
+        for m in p.get("medias") or []:
+            parts = [s.strip() for s in str(m).split(",")]
+            if len(parts) < 3 or parts[0] != "audio" or parts[1] != "sendonly":
+                continue
+            for codec in parts[2:]:
+                arg = _talk_codec_arg(codec)
+                if arg:
+                    return {"ok": True, "codec": codec, "arg": arg, "stream": name}
+                seen.append(codec)
+    if seen:
+        return {"ok": False, "reason": "codec audio kamera belum didukung: " + ", ".join(seen)}
+    if not (info or {}).get("producers"):
+        return {"ok": False, "reason": f"stream {name} tidak aktif di go2rtc"}
+    return {"ok": False, "reason": "kamera tidak menawarkan audio dua arah (backchannel) "
+                                   f"di stream {name}"}
+
+
+def _go2rtc_play(stream, src, timeout):
+    q = urllib.parse.urlencode({"dst": stream, "src": src})
+    req = urllib.request.Request(GO2RTC + "/api/streams?" + q, data=b"", method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status
+
+
+class TalkSession:
+    def __init__(self, cam, info):
+        self.cam, self.info = cam, info
+        self.token = secrets.token_urlsafe(18)
+        self.q = queue.Queue(maxsize=TALK_CHUNKS)
+        self.closed = threading.Event()
+        self.fed = threading.Event()        # ffmpeg is pulling the feed
+
+    def push(self, data):
+        # Never let a backlog build up: late speech is worse than lost speech.
+        while True:
+            try:
+                self.q.put_nowait(data)
+                return
+            except queue.Full:
+                try:
+                    self.q.get_nowait()
+                except queue.Empty:
+                    pass
+
+    def close(self):
+        self.closed.set()
+        try:
+            self.q.put_nowait(None)
+        except queue.Full:
+            pass
+
+
+def _wav_header(rate):
+    # Lengths of 0xFFFFFFFF: a live stream, ffmpeg reads it until EOF.
+    return (b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt " +
+            struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16) +
+            b"data" + struct.pack("<I", 0xFFFFFFFF))
+
+
+def _ws_frame(op, payload):
+    n = len(payload)
+    if n < 126:
+        head = bytes([0x80 | op, n])
+    elif n < 65536:
+        head = bytes([0x80 | op, 126]) + struct.pack(">H", n)
+    else:
+        head = bytes([0x80 | op, 127]) + struct.pack(">Q", n)
+    return head + payload
+
+
+def _ws_read(rf):
+    """One frame from a browser: (opcode, payload), or None when it hung up."""
+    h = rf.read(2)
+    if len(h) < 2:
+        return None
+    op, n = h[0] & 0x0F, h[1] & 0x7F
+    if n == 126:
+        n = struct.unpack(">H", rf.read(2))[0]
+    elif n == 127:
+        n = struct.unpack(">Q", rf.read(8))[0]
+    if n > 1 << 20:
+        raise ValueError("frame terlalu besar")
+    mask = rf.read(4) if h[1] & 0x80 else b""
+    data = rf.read(n)
+    if len(data) < n:
+        return None
+    if mask and n:
+        m = (mask * (n // 4 + 1))[:n]
+        data = (int.from_bytes(data, "big") ^ int.from_bytes(m, "big")).to_bytes(n, "big")
+    return op, data
+
+
 def cam_from(qs):
     """The camera a request is about: ?cam=<id>, default the first one.
 
@@ -853,6 +1008,7 @@ def cam_from(qs):
 def public_cam(c):
     """What the panel needs to know about a camera. No paths, no secrets."""
     return {"id": c["id"], "name": c["name"], "ptz": bool(c.get("ptz")),
+            "talk": bool(c.get("talk", True)),
             "hide_logo": bool(c.get("hide_logo")), "rotate": cams.rotation(c),
             "sd": c["streams"]["sd"], "hd": c["streams"]["hd"],
             "sd_label": c.get("sd_label") or "", "hd_label": c.get("hd_label") or ""}
@@ -1043,6 +1199,148 @@ class Handler(BaseHTTPRequestHandler):
         }), extra={"Retry-After": "3", "X-Play-State": state,
                    "X-Play-Progress": str(info)})
 
+    # ---- talk ----------------------------------------------------------
+    def _talk_feed(self, token):
+        """The live WAV go2rtc's ffmpeg pulls. Loopback only, no login.
+
+        ffmpeg has no panel password, so this path is open -- but only to a
+        direct connection from this box (anything through nginx carries
+        X-Real-IP, and nginx also 404s /talk/), and only with the random
+        token of a session that is talking right now.
+        """
+        with _talk_lock:
+            s = _talk_sessions.get(token)
+        direct = (self.client_address[0] in ("127.0.0.1", "::1")
+                  and not self.headers.get("X-Real-IP")
+                  and not self.headers.get("X-Forwarded-For"))
+        if not s or not direct or s.closed.is_set():
+            return self._send(404, json.dumps({"error": "not found"}))
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        # drop what queued up while go2rtc was starting ffmpeg
+        while True:
+            try:
+                if s.q.get_nowait() is None:
+                    return
+            except queue.Empty:
+                break
+        s.fed.set()
+        try:
+            self.wfile.write(_wav_header(TALK_RATE))
+            while not s.closed.is_set():
+                try:
+                    chunk = s.q.get(timeout=1.0)
+                except queue.Empty:
+                    continue
+                if chunk is None:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _talk_ws(self, cam):
+        if self.headers.get("Upgrade", "").lower() != "websocket" or not self.headers.get("Sec-WebSocket-Key"):
+            return self._send(400, json.dumps({"error": "butuh WebSocket"}))
+        if not self._same_origin():
+            return self._send(403, json.dumps({"error": "permintaan lintas situs ditolak"}))
+        key = self.headers["Sec-WebSocket-Key"].strip()
+        accept = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+        self.close_connection = True
+        # Written by hand: BaseHTTPRequestHandler would answer "HTTP/1.0 101".
+        self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                          "Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n").encode())
+        wlock = threading.Lock()
+
+        def say(obj):
+            try:
+                with wlock:
+                    self.wfile.write(_ws_frame(1, json.dumps(obj).encode()))
+            except OSError:
+                pass
+
+        info = talk_info(cam)
+        if not info["ok"]:
+            say({"type": "error", "error": info["reason"]})
+            with wlock:
+                try:
+                    self.wfile.write(_ws_frame(8, struct.pack(">H", 1000)))
+                except OSError:
+                    pass
+            return
+        with _talk_lock:
+            if cam["id"] in _talk_busy:
+                busy = True
+            else:
+                busy = False
+                s = TalkSession(cam, info)
+                _talk_sessions[s.token] = s
+                _talk_busy[cam["id"]] = s
+        if busy:
+            say({"type": "error", "error": "perangkat lain sedang bicara ke kamera ini"})
+            return
+
+        port = self.server.server_address[1]
+        src = (f"ffmpeg:http://127.0.0.1:{port}/talk/feed/{s.token}"
+               f"#audio={info['arg']}")
+
+        def start():
+            err = None
+            try:
+                _go2rtc_play(info["stream"], src, timeout=15)
+            except urllib.error.HTTPError as e:
+                err = f"go2rtc menolak ({e.code}): " + e.read().decode(errors="replace").strip()[:200]
+            except Exception as e:  # noqa: BLE001 -- a timeout may still be playing
+                if not s.fed.wait(1.0):
+                    err = f"go2rtc tidak memulai audio ({e})"
+            if err:
+                say({"type": "error", "error": err})
+                s.close()
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            if s.fed.wait(8.0):
+                say({"type": "ready", "codec": info["codec"]})
+            elif not s.closed.is_set():
+                say({"type": "error", "error": "go2rtc tidak mengambil audio dari panel"})
+
+        threading.Thread(target=start, daemon=True).start()
+        say({"type": "starting", "codec": info["codec"]})
+        try:
+            # the panel streams continuously; 15 s of nothing = it is gone
+            self.connection.settimeout(15)
+            while not s.closed.is_set():
+                fr = _ws_read(self.rfile)
+                if fr is None:
+                    break
+                op, data = fr
+                if op in (0, 2) and data:
+                    s.push(data)
+                elif op == 8:
+                    with wlock:
+                        self.wfile.write(_ws_frame(8, data[:2]))
+                    break
+                elif op == 9:
+                    with wlock:
+                        self.wfile.write(_ws_frame(10, data))
+        except (OSError, ValueError):
+            pass
+        finally:
+            s.close()
+            try:
+                # stop the playback on the camera (an empty src)
+                _go2rtc_play(info["stream"], "", timeout=4)
+            except Exception:
+                pass
+            with _talk_lock:
+                _talk_sessions.pop(s.token, None)
+                if _talk_busy.get(cam["id"]) is s:
+                    del _talk_busy[cam["id"]]
+
     def do_HEAD(self):
         self.do_GET()
 
@@ -1072,6 +1370,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 self.wfile.write(data)
             return
+
+        if path.startswith("/talk/feed/"):
+            return self._talk_feed(path[len("/talk/feed/"):])
 
         if not self._gate():
             return
@@ -1108,6 +1409,13 @@ class Handler(BaseHTTPRequestHandler):
                 "manual_record": os.path.exists(MANUAL_MARK),
                 "cameras": others,
             }))
+
+        if path == "/api/talk":
+            return self._talk_ws(cam)
+
+        if path == "/api/talk/status":
+            info = talk_info(cam)
+            return self._send(200, json.dumps({k: info[k] for k in ("ok", "reason", "codec") if k in info}))
 
         if path == "/api/ptz/home/status":
             return self._send(200, json.dumps(

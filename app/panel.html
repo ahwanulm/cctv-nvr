@@ -153,6 +153,25 @@ button.chip{cursor:pointer;min-height:28px}
 .ptz .save,.ptz .follow{grid-column:1/4;width:auto;height:32px;font-size:12px;font-weight:700}
 .ptz .follow.on{background:var(--accent);color:#111316}
 .chip.follow{background:var(--accent);color:#111316}
+/* talking to the camera's speaker */
+.ovb.talkon{background:var(--rec);color:#fff}
+.ovb.talkoff{opacity:.55}
+.chip.talk{background:var(--rec);display:inline-flex;align-items:center;gap:6px}
+.chip.talk .lvl{width:26px;height:6px;border-radius:3px;background:rgba(255,255,255,.3);overflow:hidden}
+.chip.talk .lvl i{display:block;height:100%;width:0;background:#fff;transition:width .08s linear}
+
+/* full screen: the real one where the browser has it, else (iPhone) the
+ * stage simply covers the window */
+.stage:fullscreen{border-radius:0;aspect-ratio:auto;width:100%;height:100%}
+.stage:-webkit-full-screen{border-radius:0;aspect-ratio:auto;width:100%;height:100%}
+body.fakefs{overflow:hidden}
+body.fakefs .stage{position:fixed;inset:0;z-index:1000;border-radius:0;aspect-ratio:auto;width:100vw;height:100vh;height:100dvh}
+/* (kept apart from :fullscreen: a selector an old Safari does not know would
+ * drop the whole rule, and old Safari is where the fake one is used) */
+body.fakefs .stage .tr-ov{top:calc(10px + env(safe-area-inset-top));right:calc(12px + env(safe-area-inset-right))}
+body.fakefs .stage .tl-ov{top:calc(12px + env(safe-area-inset-top));left:calc(14px + env(safe-area-inset-left))}
+body.fakefs .stage .ptz{right:calc(14px + env(safe-area-inset-right));bottom:calc(14px + env(safe-area-inset-bottom))}
+body.fakefs .stage .bottom{left:calc(16px + env(safe-area-inset-left));bottom:calc(12px + env(safe-area-inset-bottom))}
 .ptz-state{grid-column:1/4;font-size:11px;text-align:center;opacity:.9;min-height:16px}
 
 /* ---- day row + timeline --------------------------------------------------- */
@@ -268,6 +287,20 @@ dialog.wide{width:min(900px,96vw)}
   .tr-ov .ovb{width:36px;height:36px}
   .pc .t,.pc .end{min-width:0}
 }
+/* A phone held upright: the picture is ~190 px tall and the icon row no
+ * longer fits beside the LIVE/HD/MSE chips. The icons get the whole top row,
+ * the chips go above the camera name (in live only; playback has fewer
+ * icons and its controls at the bottom), and the pad shrinks to fit below
+ * the icons. */
+@media (max-width: 600px){
+  .tr-ov{top:8px;left:10px;right:10px;justify-content:flex-end;gap:4px}
+  .tr-ov .ovb{width:32px;height:32px}
+  .stage:not(.playing) .tl-ov{top:auto;bottom:56px;left:12px}
+  body.fakefs .stage:not(.playing) .tl-ov{top:auto;bottom:calc(56px + env(safe-area-inset-bottom))}
+  .ptz{grid-template-columns:repeat(3,30px);gap:3px;padding:5px}
+  .ptz button{width:30px;height:30px;border-radius:9px}
+  .ptz .follow{height:24px;font-size:10px;white-space:nowrap;padding:0 2px}
+}
 </style></head>
 <body>
 <div class="app">
@@ -309,6 +342,7 @@ dialog.wide{width:min(900px,96vw)}
       <div class="ov tl-ov">
         <span class="chip live" id="modeChip">LIVE</span>
         <span class="chip follow" id="followChip" hidden>MENGIKUTI ORANG</span>
+        <span class="chip talk" id="talkChip" hidden><span class="lvl"><i id="talkLvl"></i></span><span id="talkTxt">BICARA</span></span>
         <button type="button" class="chip" id="qChip" onclick="toggleQuality()" title="HD = 2304×1296 (±1,5 Mbit/s), SD = 768×432 (hemat kuota)">HD</button>
         <button type="button" class="chip" id="kindChip" onclick="toggleKind()" title="ganti mode stream (HLS kalau video tidak muncul)">MSE</button>
       </div>
@@ -325,6 +359,10 @@ dialog.wide{width:min(900px,96vw)}
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button>
         <button type="button" class="ovb on" id="ptzBtn" onclick="togglePtz()" aria-label="Tampilkan kontrol PTZ" title="kontrol arah kamera">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m12 7-2 2h4zM12 17l-2-2h4zM7 12l2-2v4zM17 12l-2-2v4z"/></svg></button>
+        <button type="button" class="ovb" id="talkBtn" onclick="toggleTalk()" aria-label="Bicara lewat speaker kamera" aria-pressed="false" title="bicara: suara mikrofon perangkat ini keluar dari speaker kamera" hidden>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+        <button type="button" class="ovb" id="fsBtn" onclick="fullscreen()" aria-label="Layar penuh" title="layar penuh (klik dua kali pada gambar)">
+          <svg id="fsIco" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
       </div>
 
       <div class="center-msg" id="smsg"></div>
@@ -971,6 +1009,9 @@ function setMode(m){
   $('#qChip').hidden = play || (livePlayer && livePlayer.kind === 'hls');
   $('#dlBtn').hidden = !play;
   $('#liveBtn').hidden = !play;
+  $('#stage').classList.toggle('playing', play);
+  if(play && TALK.state !== 'off') talkStop();
+  talkUi();
   const mc = $('#modeChip');
   mc.textContent = play ? 'PUTAR ULANG' : 'LIVE';
   mc.className = 'chip ' + (play ? 'play' : 'live');
@@ -1066,6 +1107,8 @@ function setView(v){
     }
     closeMse();
     drawLiveBoxes([]);
+    talkStop();
+    if(isFs()) fullscreen();
     startGrid();
     msg('semua kamera (SD) — klik satu untuk membukanya');
   }else{
@@ -1150,6 +1193,8 @@ function applyCam(){
   $('#ptz').hidden = !ptzShown || S.mode === 'play' || !camPtz();
   $('#ptzBtn').hidden = S.mode === 'play' || !camPtz();
   document.body.classList.toggle('hide-logo', hideLogo && !!(CAM && CAM.hide_logo));
+  if(TALK.state !== 'off' && TALK.cam !== CAM) talkStop();
+  if(TALK.infoCam !== CAM){ TALK.infoCam = CAM; talkCheck(); }
   applyRot();
   cropPct = 0;
   try{
@@ -1214,7 +1259,176 @@ function stepClip(d){
 const RATES = [1, 2, 4];
 let rateI = 0;
 function cycleRate(){ rateI = (rateI + 1) % RATES.length; PV().playbackRate = RATES[rateI]; $('#rateBtn').textContent = RATES[rateI] + '×'; }
-function fullscreen(){ const st = $('#stage'); (document.fullscreenElement ? document.exitFullscreen() : (st.requestFullscreen || st.webkitRequestFullscreen).call(st)); }
+// ---- full screen -------------------------------------------------------------
+// The whole stage goes full screen, so PTZ, the talk button and the playback
+// controls stay on the picture. A browser without element full screen
+// (iPhone Safari) gets body.fakefs: the stage covers the window instead.
+const FS_IN = '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>';
+const FS_OUT = '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>';
+function fsEl(){ return document.fullscreenElement || document.webkitFullscreenElement || null; }
+function isFs(){ return !!fsEl() || document.body.classList.contains('fakefs'); }
+function fsChanged(){
+  if(fsEl()) document.body.classList.remove('fakefs');
+  const on = isFs();
+  $('#fsIco').innerHTML = on ? FS_OUT : FS_IN;
+  $('#fsBtn').setAttribute('aria-label', on ? 'Keluar dari layar penuh' : 'Layar penuh');
+  if(!on){ try{ screen.orientation.unlock(); }catch(e){} }
+}
+function fakeFs(on){ document.body.classList.toggle('fakefs', on); fsChanged(); }
+function fullscreen(){
+  if(document.body.classList.contains('fakefs')) return fakeFs(false);
+  if(fsEl()){ (document.exitFullscreen || document.webkitExitFullscreen).call(document); return; }
+  const st = $('#stage');
+  const req = st.requestFullscreen || st.webkitRequestFullscreen;
+  if(!req) return fakeFs(true);
+  let p;
+  try{ p = req.call(st, {navigationUI: 'hide'}); }catch(e){ return fakeFs(true); }
+  // some embedded web views never settle the promise: fall back after a moment
+  setTimeout(()=>{ if(!fsEl() && !document.body.classList.contains('fakefs')) fakeFs(true); }, 1500);
+  Promise.resolve(p).then(()=>{
+    // a phone turns sideways for a 16:9 picture (only allowed in full screen)
+    try{ const o = screen.orientation; if(o && o.lock && matchMedia('(pointer:coarse)').matches) o.lock('landscape').catch(()=>{}); }catch(e){}
+  }).catch(()=> fakeFs(true));
+}
+document.addEventListener('fullscreenchange', fsChanged);
+document.addEventListener('webkitfullscreenchange', fsChanged);
+document.addEventListener('keydown', e => {
+  if(e.key === 'Escape' && document.body.classList.contains('fakefs')) fakeFs(false);
+});
+$('#stage').addEventListener('dblclick', e => {
+  if(e.target.closest('button,input,.ptz,.pc')) return;
+  fullscreen();
+});
+
+// ---- talk: this device's microphone -> the camera's speaker -----------------
+// The mic is resampled to 16 kHz mono 16-bit here and sent over a WebSocket
+// to web.py, which hands it to go2rtc for the camera's two-way audio
+// backchannel (README "Bicara ke kamera"). One device at a time per camera.
+const TALK = {state: 'off', ws: null, ctx: null, stream: null, cam: null, info: null, lvlT: 0};
+// Runs in the AudioWorklet (and in the ScriptProcessor fallback): box-filter
+// down to 16 kHz, 640-sample (40 ms) Int16 chunks plus the chunk's peak.
+function TalkDown(rate, out){
+  const step = rate / 16000, buf = new Int16Array(640);
+  let pos = 0, acc = 0, cnt = 0, n = 0, peak = 0;
+  return function(ch){
+    for(let i = 0; i < ch.length; i++){
+      acc += ch[i]; cnt++; pos += 1;
+      if(pos >= step){
+        pos -= step;
+        const v = Math.max(-1, Math.min(1, acc / cnt));
+        acc = 0; cnt = 0;
+        const a = v < 0 ? -v : v; if(a > peak) peak = a;
+        buf[n++] = v < 0 ? v * 0x8000 : v * 0x7FFF;
+        if(n === buf.length){ out(buf.slice(0).buffer, peak); n = 0; peak = 0; }
+      }
+    }
+  };
+}
+const TALK_WORKLET = `const TalkDown = ${TalkDown.toString()};
+class TalkProc extends AudioWorkletProcessor{
+  constructor(){ super(); this.f = TalkDown(sampleRate, (b, p) => this.port.postMessage({b, p}, [b])); }
+  process(ins){ const ch = ins[0] && ins[0][0]; if(ch) this.f(ch); return true; }
+}
+registerProcessor('talk-proc', TalkProc);`;
+function camTalk(){ return !!(CAM && CAM.talk !== false); }
+function talkUi(){
+  const b = $('#talkBtn'), st = TALK.state;
+  b.hidden = !camTalk() || S.mode === 'play';
+  b.classList.toggle('talkon', st !== 'off');
+  b.classList.toggle('talkoff', st === 'off' && !!TALK.info && !TALK.info.ok);
+  b.setAttribute('aria-pressed', st !== 'off' ? 'true' : 'false');
+  b.title = st !== 'off' ? 'berhenti bicara'
+    : (TALK.info && !TALK.info.ok ? 'bicara tidak tersedia: ' + TALK.info.reason
+       : 'bicara: suara mikrofon perangkat ini keluar dari speaker kamera');
+  $('#talkChip').hidden = st === 'off' || S.mode === 'play';
+  $('#talkTxt').textContent = st === 'on' ? 'BICARA' : 'MENYAMBUNG…';
+  if(st === 'off') $('#talkLvl').style.width = '0';
+}
+async function talkCheck(){
+  TALK.info = null;
+  if(!camTalk()){ talkUi(); return; }
+  const cam = CAM;
+  const j = await api('/api/talk/status');
+  if(cam !== CAM) return;
+  TALK.info = j && typeof j.ok === 'boolean' ? j : null;
+  talkUi();
+}
+function toggleTalk(){ if(TALK.state !== 'off') talkStop(); else talkStart(); }
+async function talkStart(){
+  if(TALK.state !== 'off' || !camTalk()) return;
+  if(!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    msg('mikrofon hanya bisa dipakai lewat HTTPS (buka panel lewat alamat https://)');
+    return;
+  }
+  if(TALK.info && !TALK.info.ok){ msg('bicara tidak tersedia: ' + TALK.info.reason); talkCheck(); return; }
+  TALK.state = 'starting'; TALK.cam = CAM; talkUi();
+  // made inside the click, before any await: Safari only lets a context
+  // created by a gesture start
+  const AC = window.AudioContext || window.webkitAudioContext;
+  let ctx;
+  try{ ctx = new AC(); }catch(e){ msg('browser ini tidak bisa merekam audio'); return talkStop(); }
+  TALK.ctx = ctx;
+  try{
+    TALK.stream = await navigator.mediaDevices.getUserMedia({audio: {
+      channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
+  }catch(e){
+    msg(e && e.name === 'NotAllowedError' ? 'izin mikrofon ditolak — izinkan mikrofon untuk situs ini di pengaturan browser'
+                                         : 'mikrofon tidak bisa dibuka: ' + (e && e.message || e));
+    return talkStop();
+  }
+  if(TALK.state === 'off') return talkStop();
+  const send = (b, p) => {
+    const ws = TALK.ws;
+    if(ws && ws.readyState === 1 && ws.bufferedAmount < 64000) ws.send(b);
+    const now = performance.now();
+    if(now - TALK.lvlT > 80){ TALK.lvlT = now; $('#talkLvl').style.width = Math.min(100, Math.round(p * 160)) + '%'; }
+  };
+  try{
+    await ctx.resume();
+    const src = ctx.createMediaStreamSource(TALK.stream);
+    const mute = ctx.createGain(); mute.gain.value = 0; mute.connect(ctx.destination);
+    if(ctx.audioWorklet && window.AudioWorkletNode){
+      const url = URL.createObjectURL(new Blob([TALK_WORKLET], {type: 'application/javascript'}));
+      await ctx.audioWorklet.addModule(url);
+      URL.revokeObjectURL(url);
+      const node = new AudioWorkletNode(ctx, 'talk-proc');
+      node.port.onmessage = e => send(e.data.b, e.data.p);
+      src.connect(node); node.connect(mute);
+    }else{
+      const node = ctx.createScriptProcessor(2048, 1, 1), f = TalkDown(ctx.sampleRate, send);
+      node.onaudioprocess = e => f(e.inputBuffer.getChannelData(0));
+      src.connect(node); node.connect(mute);
+    }
+  }catch(e){ msg('audio tidak bisa diproses: ' + (e && e.message || e)); return talkStop(); }
+  if(TALK.state === 'off') return talkStop();
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + camUrl('/api/talk'));
+  ws.binaryType = 'arraybuffer';
+  TALK.ws = ws;
+  let said = false;
+  ws.onmessage = e => {
+    if(typeof e.data !== 'string') return;
+    let j = {}; try{ j = JSON.parse(e.data); }catch(_){}
+    if(j.type === 'ready'){ TALK.state = 'on'; talkUi(); msg('bicara aktif — suara keluar dari speaker kamera (' + (j.codec || 'audio') + ')'); }
+    else if(j.type === 'error'){ said = true; msg('bicara gagal: ' + j.error); talkStop(); talkCheck(); }
+  };
+  ws.onclose = () => {
+    if(TALK.ws !== ws) return;
+    if(!said) msg(TALK.state === 'on' ? 'bicara terputus' : 'bicara gagal: tidak tersambung ke server');
+    talkStop();
+  };
+}
+function talkStop(){
+  const was = TALK.state;
+  TALK.state = 'off';
+  const ws = TALK.ws; TALK.ws = null;
+  if(ws){ try{ ws.close(); }catch(e){} }
+  if(TALK.stream){ TALK.stream.getTracks().forEach(t => t.stop()); TALK.stream = null; }
+  if(TALK.ctx){ try{ TALK.ctx.close(); }catch(e){} TALK.ctx = null; }
+  talkUi();
+  if(was === 'on') msg('bicara berhenti');
+}
+// a phone that locks or switches app must not keep its mic open
+document.addEventListener('visibilitychange', ()=>{ if(document.hidden && TALK.state !== 'off') talkStop(); });
 function downloadClip(){ const c = S.clips[S.cur]; if(c) window.open(camUrl('/rec/' + c.file), '_blank'); }
 function ppIcon(on){
   $('#ppIco').innerHTML = on

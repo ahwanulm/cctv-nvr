@@ -22,6 +22,10 @@ Everything not given is derived from the id:
   /opt/cctv/cams/<id>/, and the template instances cctv-motion@<id> /
   cctv-ptzd@<id> / cctv-hls@<id>.
 
+"talk": false hides the panel's "Bicara" button for a camera; "talk_stream"
+names the go2rtc stream that carries its two-way audio backchannel (default
+the <id>_main stream, i.e. the camera's own RTSP session).
+
 go2rtc stream names default to <id>_main, <id>_sub (both from the camera)
 and <id>_mse / <id>_hd (what the browser plays). A camera whose SDP carries
 its SPS can play <id>_sub / <id>_main directly; see go2rtc.yaml.

@@ -61,6 +61,8 @@ open source, semua rekaman tetap di HDD lokal.
 | **Kotak orang di live** | Selama live ditonton, ptzd mendeteksi orang pada pembaca frame low-latency 1× per detik dan panel menggambar kotaknya di atas video (Sistem → "Tampilkan kotak orang di live"). ±80% satu core hanya selama ditonton; berhenti 6 detik setelah panel ditutup. |
 | **Ikuti orang** | Tombol di pad PTZ. Saat ada kejadian berisi orang, ptzd memutar kamera ke arah orang itu, reaksi pertama ±2 detik, lalu satu koreksi tiap ±2–3 detik, sampai orangnya tidak terlihat 6 detik; 120 detik tanpa orang → kembali ke "Depan". Tombol apa pun yang ditekan orang menjeda pelacakan 45 detik. |
 | **Kamera terbalik** | Tombol putar (ikon panah melingkar) di pojok kanan atas gambar memutar tampilan 180°, per kamera, tersimpan di box (`view.json` di folder state kamera) sehingga berlaku di semua perangkat. Kamera H6C tidak punya Rotate di ONVIF, jadi stream dan rekaman tetap apa adanya: panel memutar live, putar ulang, foto, grid, dan zona; tombol PTZ ikut dibalik; deteksi orang memutar frame sebelum YOLOX (model ini gagal mengenali orang terbalik) lalu mengembalikan kotaknya ke koordinat stream; snapshot dan foto Telegram diputar. Klip MP4 yang diunduh tetap terbalik. |
+| **Layar penuh** | Tombol di pojok kanan atas gambar (atau klik dua kali pada gambar) membuat seluruh panggung layar penuh, live maupun putar ulang, dengan PTZ dan tombol tetap di atas gambar. HP diputar ke landscape otomatis bila browser mengizinkan. Browser tanpa layar penuh elemen (Safari iPhone) memakai mode cadangan: gambar menutupi seluruh jendela, Esc / tombol yang sama untuk keluar. |
+| **Bicara ke kamera** | Tombol mikrofon: suara mikrofon HP/laptop keluar dari speaker kamera lewat backchannel audio go2rtc, tanpa sesi RTSP tambahan. Klik untuk mulai, klik lagi untuk berhenti; satu perangkat per kamera. Butuh HTTPS. Lihat "Bicara ke kamera". |
 | **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Panel di balik HTTP Basic auth. |
 | **Kesehatan** | Panel memperingatkan kalau rekaman berhenti ditulis > 5 menit, HDD tidak ter-mount / hampir penuh, kamera offline, atau deteksi mati. |
 
@@ -262,6 +264,48 @@ dan 5 sama cepat). Karena itu `cams/v380.env` memakai
 `PTZ_HOLD_KEEPALIVE_S=0.25` dan `PTZ_TIMED_KEEPALIVE=1` (gerak berwaktu,
 langkah pelacak dan putar-balik "Depan" ikut mengirim ulang).
 
+## Bicara ke kamera
+
+```
+mic browser ──WebSocket /api/talk──▶ web.py ──WAV /talk/feed/<token>──▶ ffmpeg (dari go2rtc)
+  PCM 16 kHz mono                       ──▶ go2rtc ──backchannel RTSP──▶ speaker kamera
+```
+
+Panel mengambil mikrofon (echo cancellation + noise suppression browser),
+menurunkannya ke PCM 16 kHz mono 16-bit di AudioWorklet, dan mengirim potongan
+40 ms lewat WebSocket ke `web.py`. `web.py` meminta go2rtc
+`POST /api/streams?dst=<stream>&src=ffmpeg:http://127.0.0.1:8090/talk/feed/<token>#audio=<codec>`;
+go2rtc menjalankan ffmpeg yang menarik audio itu, meng-encode ke codec
+backchannel kamera (dibaca dari `/api/streams`: PCMA/PCMU/L16/AAC/Opus), dan
+mengirimnya lewat sesi RTSP yang **sudah** dipegang `<id>_main` — tidak ada
+sesi ketiga ke kamera. Saat berhenti, `src` kosong dikirim untuk mematikannya.
+
+Kenapa bukan WebRTC go2rtc: panel dibuka lewat Cloudflare Tunnel yang hanya
+membawa HTTP/WebSocket, jadi media WebRTC (UDP/TCP 8555) tidak sampai.
+Antrean di server dibatasi ±0,6 detik (yang lama dibuang), jadi suara tidak
+makin tertinggal kalau koneksi tersendat.
+
+Syarat dan batasan:
+
+- **Kamera harus menawarkan backchannel.** `GET /api/talk/status?cam=<id>`
+  menjawab `{"ok": true, "codec": "PCMA/8000"}` atau alasan kenapa tidak bisa;
+  tombol mikrofon tampil redup dengan alasan itu di tooltip. go2rtc meminta
+  backchannel ONVIF (`Require: www.onvif.org/ver20/backchannel`) secara default
+  pada sumber RTSP; kalau kamera tidak mendukungnya, buat stream lain yang
+  mendukung dua arah (mis. `h6c_talk: isapi://user:pass@CAM_IP:80/` untuk
+  kamera berbasis Hikvision — tanpa memakai sesi RTSP) lalu set
+  `"talk_stream": "h6c_talk"` di `cameras.json`. `"talk": false` menyembunyikan
+  tombolnya.
+- **Butuh HTTPS** (browser hanya memberi mikrofon di konteks aman). Lewat
+  tunnel sudah HTTPS; lewat `http://<ip-lan>` tombolnya menjelaskan hal ini.
+- Satu perangkat per kamera; perangkat kedua mendapat pesan "sedang dipakai".
+  Mikrofon ditutup saat tab disembunyikan/HP dikunci, saat pindah kamera,
+  grid, atau putar ulang.
+- nginx: `location = /api/talk` meneruskan upgrade WebSocket (login dan cek
+  origin di `web.py`); `/talk/` (feed untuk ffmpeg) 404 dari luar, dan
+  `web.py` hanya melayaninya untuk koneksi loopback langsung dengan token sesi
+  yang sedang aktif.
+
 ## Endpoint
 
 | Path | Keterangan |
@@ -280,6 +324,8 @@ langkah pelacak dan putar-balik "Depan" ikut mengirim ulang).
 | `/rec/<file>` | File rekaman langsung (Range) |
 | `/play/<file>` | Playback hasil transcode |
 | `/hls/stream.m3u8` | Fallback HLS (on-demand) |
+| `/api/talk` | WebSocket: PCM 16 kHz mono s16le dari mikrofon ke speaker kamera (lihat "Bicara ke kamera") |
+| `/api/talk/status` | Apakah kamera bisa diajak bicara, dan codec backchannel-nya |
 | `/go2rtc/api/ws?src=h6c_mse` | WebSocket MSE (Basic auth, hanya dari origin panel) |
 
 Hanya WebSocket go2rtc yang dibuka lewat nginx; path `/go2rtc/` lainnya 404.
