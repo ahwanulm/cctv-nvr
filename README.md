@@ -107,8 +107,29 @@ kini menampilkannya selebar ±1000 px. Sekarang:
 Beban box hampir tidak berubah: stream utama hanya **disalin** (rekaman,
 go2rtc), yang di-decode box hanya substream untuk deteksi gerak, dan fps-nya
 sengaja tetap 10 (15 fps = ±11% satu core lagi). Split memakai **HD** begitu
-tiap petak lebih lebar dari 800 px CSS (di HP tetap SD, hemat kuota); decode-nya
-di browser, box hanya meneruskan.
+tiap petak lebih lebar dari 800 px layar; decode-nya di browser, box hanya
+meneruskan.
+
+**Maksimal (1 Des sore).** Dengan VBR kamera tetap hemat: terukur ±840 kbit/s
+siang dan ±1,15 Mbit/s sore, jauh di bawah batas 1536 — gambar 2304×1296 jadi
+lembek (tekstur bata hilang). Bitrate 1536 adalah batas atas H.264 *dan* H.265
+kamera ini, jadi yang tersisa adalah memakai semuanya:
+
+| Utama `VideoEncoderToken_1` | Sebelumnya | Sekarang |
+|---|---|---|
+| kontrol bitrate | VBR, rata-rata ±0,8–1,15 Mbit/s | **CBR 1536 kbit/s** (terukur 1,41–1,57) |
+| fps | 20 (sore turun sendiri ke ±15) | **15**, GOP 30 (tetap 2 s) |
+| bit per frame | ±42–76 kbit | **±100 kbit** |
+| sharpness (Imaging) | 50 | **60** (noise reduction tetap 0,5) |
+
+    python3 tools/onvif_codec.py tune VideoEncoderToken_1 cbr=1 bitrate=1536 fps=15 gop_s=2
+    python3 tools/onvif_codec.py imaging sharpness=60          # tanpa argumen: tampilkan saja
+
+Panel kini mulai di **HD di semua layar**, termasuk HP dan split (iPhone 390
+px CSS = ±1170 px layar, SD 768 px tampak buram); chip HD/SD tetap bisa memilih
+SD dan pilihan itu diingat. Ongkosnya disk: H6C ±16,5 GB/hari, 14 hari ±230 GB.
+Kalau HDD hampir penuh, recorder menghapus rekaman tertua lebih dulu
+(`MIN_FREE_GB`), jadi retensi bisa sedikit di bawah 14 hari.
 
 ## Kenapa arsitekturnya begini
 

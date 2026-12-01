@@ -405,7 +405,7 @@ body.nologin .app{filter:blur(10px);pointer-events:none;user-select:none}
         <span class="chip live" id="modeChip">LIVE</span>
         <span class="chip follow" id="followChip" hidden>MENGIKUTI ORANG</span>
         <span class="chip talk" id="talkChip" hidden><span class="lvl"><i id="talkLvl"></i></span><span id="talkTxt">BICARA</span></span>
-        <button type="button" class="chip" id="qChip" onclick="toggleQuality()" title="HD = 2304×1296 (±1,5 Mbit/s), SD = 768×432 (hemat kuota)">HD</button>
+        <button type="button" class="chip" id="qChip" onclick="toggleQuality()" title="HD = 2304×1296 (1,5 Mbit/s), SD = 768×432 (hemat kuota)">HD</button>
         <button type="button" class="chip" id="kindChip" onclick="toggleKind()" title="ganti mode stream (HLS kalau video tidak muncul)">MSE</button>
       </div>
       <div class="ov tr-ov">
@@ -471,7 +471,7 @@ body.nologin .app{filter:blur(10px);pointer-events:none;user-select:none}
       </div>
     </div>
 
-    <!-- split cam: every camera live (SD), click one to open it -->
+    <!-- split cam: every camera live (HD unless SD was chosen), click one to open it -->
     <div class="grid" id="grid" hidden></div>
     <div class="ov gbar" id="gbar" hidden>
       <button type="button" class="ovb" id="singleBtn" onclick="setView('single')" aria-label="Kembali ke satu kamera" title="satu kamera">
@@ -1275,7 +1275,7 @@ function goLive(){
 }
 
 // ---------------------------------------------------------------------------
-// Split cam: every camera live at once, SD to spare bandwidth. A tile opens
+// Split cam: every camera live at once (HD, see gridHd). A tile opens
 // that camera in the single view (PTZ, crop, HD). The timeline and feed
 // below keep showing the selected camera, highlighted in the grid.
 // ---------------------------------------------------------------------------
@@ -1507,12 +1507,13 @@ function gridFit(){
 // The split plays HD once a tile is shown wider than this in SCREEN pixels:
 // the SD stream is 768 px, so a ~1000 px tile was an enlarged, soft picture.
 // Screen, not CSS, pixels: Windows at 125-150 % display scaling made a
-// 1000-pixel tile ~700 CSS px, and it stayed on SD. Phones and tablets (a
-// touch screen) keep SD whatever their pixel density -- mobile data.
+// 1000-pixel tile ~700 CSS px, and it stayed on SD. Phones count too: a
+// 390-CSS-px iPhone tile is ~1170 screen px, and on SD it looked soft. Only
+// someone who chose SD with the quality chip (cctv.q) gets SD here.
 const GRID_HD_PX = 800;
 let gridTileW = 0;
 function gridHd(){
-  if(!matchMedia('(pointer: fine)').matches) return false;
+  try{ if(localStorage.getItem('cctv.q') === 'sd') return false; }catch(e){}
   return gridTileW * (window.devicePixelRatio || 1) > GRID_HD_PX;
 }
 let gridResizeT = 0;
@@ -2448,9 +2449,10 @@ function startLive(){
 }
 function setKind(k){ $('#kindChip').textContent = k; $('#qChip').hidden = k !== 'MSE' || S.mode === 'play'; listenUi(); }
 // Live quality. Both are the camera's own H.264 relayed by go2rtc with no
-// transcode, so HD costs bandwidth, not CPU on the box. Phones default to SD.
+// transcode, so HD costs bandwidth (~1.5 Mbit/s), not CPU on the box. Every
+// screen starts on HD; the chip switches to SD and remembers it.
 let liveQ = 'hd';
-try{ liveQ = localStorage.getItem('cctv.q') || (matchMedia('(min-width: 901px)').matches ? 'hd' : 'sd'); }catch(e){}
+try{ liveQ = localStorage.getItem('cctv.q') || 'hd'; }catch(e){}
 // The go2rtc stream per camera and quality comes from /api/cameras. For the
 // H6C they are h6c_hd / h6c_mse, which go through ffmpeg copy in go2rtc so
 // the init segment carries the real SPS (its SDP has none; see go2rtc.yaml).

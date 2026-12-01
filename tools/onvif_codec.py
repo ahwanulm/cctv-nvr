@@ -8,6 +8,8 @@ Run on the box (it reads CAM_IP/CAM_USER/CAM_PASS from the environment):
     python3 onvif_codec.py restore         # put the backed-up XML back
     python3 onvif_codec.py gop 2           # keyframe every 2 s on both encoders
     python3 onvif_codec.py tune VideoEncoderToken_1 quality=5 fps=20   # one encoder
+    python3 onvif_codec.py tune VideoEncoderToken_1 cbr=1 bitrate=1536 # constant bitrate
+    python3 onvif_codec.py imaging sharpness=60 nr=0.5                 # sensor picture
     python3 onvif_codec.py restore /opt/cctv/backup/encoder-config-<ts>.xml
 
 ``set`` changes only Encoding (and the H.264 profile); size, rate, bitrate and
@@ -150,7 +152,10 @@ elif cmd == "tune":
             setel("Quality", kv["quality"])
         if "bitrate" in kv:
             setel("BitrateLimit", int(kv["bitrate"]))
-        fps = float(kv.get("fps", old_fps))
+        if "cbr" in kv:
+            cbr = "true" if kv["cbr"] in ("1", "true", "on") else "false"
+            nb = re.sub(r'ConstantBitRate="[^"]*"', f'ConstantBitRate="{cbr}"', nb)
+        fps =float(kv.get("fps", old_fps))
         if "fps" in kv:
             setel("FrameRateLimit", int(fps))
         secs = float(kv.get("gop_s", old_gov / old_fps))
@@ -161,7 +166,37 @@ elif cmd == "tune":
         raise SystemExit(f"tidak ada encoder {tok}")
     for b in configs():
         print("now", re.search(r'token="([^"]+)"', b).group(1), summary(b),
-              "quality=" + (re.search(r"<tt:Quality>([\d.]+)", b) or [None, "?"])[1])
+              "quality=" + (re.search(r"<tt:Quality>([\d.]+)", b) or [None, "?"])[1],
+              "cbr=" + (re.search(r'ConstantBitRate="([^"]+)"', b) or [None, "?"])[1])
+elif cmd == "imaging":
+    # imaging [sharpness=0..100] [nr=0..1]   (no values: just print)
+    # The sensor's picture before the encoder. Sharpness and noise reduction
+    # are shared by both streams (one VideoSource).
+    IMG = f"http://{o.ip}/onvif/Imaging"
+    NI = 'xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl"'
+    SRC = "VideoSource_1"
+    kv = dict(a.split("=", 1) for a in sys.argv[2:])
+    cur = o.soap(IMG, f"<timg:GetImagingSettings {NI}><timg:VideoSourceToken>{SRC}"
+                      f"</timg:VideoSourceToken></timg:GetImagingSettings>")
+    st = re.search(r"<timg:ImagingSettings>(.*?)</timg:ImagingSettings>", cur, re.S).group(1)
+    if kv:
+        path = time.strftime("/opt/cctv/backup/imaging-%Y%m%d-%H%M%S.xml")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(st)
+        print("backup ->", path)
+        if "sharpness" in kv:
+            st = re.sub(r"<tt:Sharpness>[^<]*", f"<tt:Sharpness>{int(kv['sharpness'])}", st)
+        if "nr" in kv:
+            st = re.sub(r"(<tt:NoiseReduction>\s*<tt:Level>)[^<]*", rf"\g<1>{float(kv['nr']):f}", st)
+        o.soap(IMG, f"<timg:SetImagingSettings {NI}><timg:VideoSourceToken>{SRC}</timg:VideoSourceToken>"
+                    f"<timg:ImagingSettings>{st}</timg:ImagingSettings>"
+                    f"<timg:ForcePersistence>true</timg:ForcePersistence></timg:SetImagingSettings>")
+        cur = o.soap(IMG, f"<timg:GetImagingSettings {NI}><timg:VideoSourceToken>{SRC}"
+                          f"</timg:VideoSourceToken></timg:GetImagingSettings>")
+    sh = re.search(r"<tt:Sharpness>([^<]+)", cur)
+    nr = re.search(r"<tt:NoiseReduction>\s*<tt:Level>([^<]+)", cur)
+    print("sharpness=" + (sh.group(1) if sh else "?"), "nr=" + (nr.group(1) if nr else "?"))
 elif cmd == "restore":
     src = sys.argv[2] if len(sys.argv) > 2 else BACKUP
     for b in open(src).read().split("\n<!--split-->\n"):
