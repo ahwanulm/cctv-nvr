@@ -46,6 +46,7 @@ into its end stop and sit there.
 """
 import base64
 import json
+import math
 import os
 import shutil
 import socketserver
@@ -99,22 +100,36 @@ HOME_CURRENT = os.environ.get("PTZ_HOME_CURRENT", os.path.join(CAM["motion_dir"]
 HOME_TMP = os.environ.get("PTZ_HOME_TMP", f"/tmp/.ptz_home_cur-{CAM['id']}.jpg")
 HOME_W, HOME_H = 160, 90
 HOME_DELTA = 18          # pixel counts as changed above this grey difference
-# Fraction of pixels allowed to differ while still counting as "on target".
-# Calibrated on this camera: identical frame 0.000, one 125 ms nudge 0.28, one
-# 250 ms nudge 0.57, a full pan 0.84. So 0.10 is "visually the same view" and
-# the ratio only behaves as a gradient below roughly 0.5.
-HOME_TOL = float(os.environ.get("PTZ_HOME_TOL", "0.15"))
-# A polish step must improve the ratio by at least this much to be kept.
-HOME_GAIN = float(os.environ.get("PTZ_HOME_GAIN", "0.03"))
-# The polish starts LARGE and halves. A large step gives an unambiguous "worse"
-# when it goes the wrong way; a 125 ms step is under the motor's ~130 ms dead
-# time and often produces no detectable change at all, which stalls the search.
-HOME_STEP_START = int(os.environ.get("PTZ_HOME_STEP_START", "700"))
+# "Where is front" is measured as a SHIFT of the whole picture against the
+# saved reference (phase correlation, _shift_psr), not as the fraction of
+# pixels that differ. The fraction was the old measure and it failed every
+# day: sunlight moving across the scene alone kept it at 0.55-0.83 with the
+# camera exactly on front (1 Dec, both cameras), far above its 0.15
+# tolerance, so the polish always ran its full 24 rounds on noise and walked
+# the camera off -- H6C from 5 px to 9 px off, the V380 out of the frame.
+# A shift ignores brightness and comes with a confidence (PSR, peak against
+# the rest of the correlation surface). Measured on 1 Dec: same view, other
+# light 11-13; same view, same light 40-150; a different view 4.7-6.6.
+HOME_PSR_MIN = float(os.environ.get("PTZ_HOME_PSR_MIN", "8"))
+# On front when the picture is within this many pixels (of 160x90) of it.
+HOME_SHIFT_TOL = int(os.environ.get("PTZ_HOME_SHIFT_TOL", "2"))
+# A steering step must bring the picture this much closer (px) to be kept;
+# smaller "gains" are an overshoot to the other side of the same error.
+HOME_SHIFT_GAIN = 1.0
+# Shortest steering move; a 125 ms move is under the motor's ~130 ms dead time.
 HOME_MIN_STEP = int(os.environ.get("PTZ_HOME_MIN_STEP", "150"))
 HOME_SPEED = float(os.environ.get("PTZ_HOME_SPEED", "5"))
 # The ring image lags the motor by ~2.4 s (measured), so never sample faster.
 HOME_SETTLE = float(os.environ.get("PTZ_HOME_SETTLE", "2.7"))
-HOME_MAX_ITER = int(os.environ.get("PTZ_HOME_MAX_ITER", "24"))
+# A look is only believed when a second one this much later agrees: a ring
+# photo that has not caught up with the motor yet is steady too.
+HOME_CONFIRM_S = float(os.environ.get("PTZ_HOME_CONFIRM_S", "1.5"))
+HOME_MAX_ITER = int(os.environ.get("PTZ_HOME_MAX_ITER", "12"))
+# "Simpan depan" waits this long after the last move before taking the
+# reference: the ring photo trails the motor. Saved at once, the reference
+# showed the view from BEFORE the last press (1 Dec: H6C 5 px, V380 18 px --
+# one tilt burst -- off its own "front" from the moment it was saved).
+HOME_SAVE_WAIT = float(os.environ.get("PTZ_HOME_SAVE_WAIT", "6.0"))
 
 # The motion detector reads this to ignore frames while the camera itself
 # turns (a pan moves the whole picture and used to be saved as "motion"). The
@@ -247,6 +262,28 @@ def _track_ms(err, axis):
         return ms if abs(err - travel) < err else None
     full = TRACK_FULL_PAN_MS if axis == 0 else TRACK_FULL_TILT_MS
     return int(min(TRACK_MAX_MS, max(TRACK_MIN_MS, err * full * TRACK_GAIN)))
+
+
+HOME_DEAD_MS = int(os.environ.get("PTZ_HOME_DEAD_MS", "130"))   # motor start-up, no travel
+
+
+def _home_ms(err_px, axis, rate):
+    """Motor ms to take the picture `err_px` back toward front, or None.
+
+    `rate` is picture px per ms beyond the motor's dead time (learned by
+    _steer). Aimed a little short: an undershoot is progress and is kept,
+    an overshoot is undone. A table motor (V380) uses its measured steps.
+    """
+    steps = TRACK_PAN_STEPS if axis == 0 else TRACK_TILT_STEPS
+    if steps:
+        # Only a step that removes a good part of the error: one that merely
+        # lands as far off on the other side is rejected and mirrored back,
+        # and on a burst motor each mirror is off by ~15 % (simulated: 9 px
+        # off front grew to 14 px through such rejected tries).
+        err = err_px / (HOME_W if axis == 0 else HOME_H)
+        ms, travel = min(steps, key=lambda s: abs(err - s[1]))
+        return ms if abs(err - travel) < err * 0.6 else None
+    return int(min(TRACK_MAX_MS, max(HOME_MIN_STEP, HOME_DEAD_MS + 0.8 * err_px / rate)))
 # "step": turn a computed amount, stop, look again (fast motor: the H6C).
 # "continuous": keep turning while re-detecting, stop when centred (slow
 # motor: the V380). See _track_follow.
@@ -506,8 +543,23 @@ class Ptz:
     @staticmethod
     def _shift(a, b):
         """(dx, dy) pixels the scene moved from a to b (phase correlation)."""
+        dx, dy, _ = Ptz._shift_psr(a, b)
+        return dx, dy
+
+    @staticmethod
+    def _shift_psr(a, b):
+        """(dx, dy, psr): the scene's shift from a to b, and how sure that is.
+
+        dx > 0: the scene sits further right in b (b looks further left);
+        dy > 0: further down (b looks further up). psr is the correlation
+        peak against the rest of the surface, in standard deviations; below
+        HOME_PSR_MIN the two pictures do not show the same view (or not
+        enough of it) and dx/dy mean nothing.
+        """
         if np is None:
-            return (0, 0) if Ptz._ratio(a, b) < 0.03 else (99, 99)
+            return ((0, 0, 99.0) if Ptz._ratio(a, b) < 0.03 else (99, 99, 0.0))
+        if not a or not b:
+            return 0, 0, 0.0
         A = np.frombuffer(a, np.uint8).reshape(HOME_H, HOME_W).astype(np.float32)
         B = np.frombuffer(b, np.uint8).reshape(HOME_H, HOME_W).astype(np.float32)
         win = np.outer(np.hanning(HOME_H), np.hanning(HOME_W))
@@ -517,9 +569,14 @@ class Ptz:
         r /= np.abs(r) + 1e-9
         c = np.real(np.fft.ifft2(r))
         y, x = np.unravel_index(int(np.argmax(c)), c.shape)
+        side = np.ones(c.shape, bool)
+        side[np.ix_([(y + k) % HOME_H for k in range(-2, 3)],
+                    [(x + k) % HOME_W for k in range(-2, 3)])] = False
+        rest = c[side]
+        psr = float((c[y, x] - rest.mean()) / (rest.std() + 1e-9))
         dy = y - HOME_H if y > HOME_H // 2 else y
         dx = x - HOME_W if x > HOME_W // 2 else x
-        return int(dx), int(dy)
+        return int(dx), int(dy), round(psr, 1)
 
     def _grab_before(self, box):
         # The "before" picture is only trustworthy if the previous move has
@@ -691,7 +748,18 @@ class Ptz:
 
     def home_save(self):
         """Store the current view as the 'depan' reference (for this mode)."""
-        img = self._grab_gray()
+        if self.homing:
+            return {"ok": False, "error": "sedang menuju depan, tunggu selesai"}
+        # the ring photo trails the motor: wait for it to show where the
+        # camera is NOW, then for two photos that agree
+        wait = self.last_move_end + HOME_SAVE_WAIT - time.time()
+        if wait > 0:
+            time.sleep(min(wait, HOME_SAVE_WAIT))
+        self._wait_motor(max_s=8)
+        try:
+            img = self._settled_gray(min_s=0.0, max_s=4.0)
+        except Aborted:
+            img = None
         if img is None:
             return {"ok": False, "error": "tidak bisa membaca gambar kamera"}
         mode = self.picture_mode()
@@ -758,9 +826,26 @@ class Ptz:
                     "ratio": None, "at_home": None,
                     "note": f"acuan {'malam' if mode == 'night' else 'siang'} belum ada"}
         cur = self._grab_gray()
-        r = self._ratio(img, cur)
+        if cur is None:
+            return {"ok": True, "saved": True, "saved_at": saved, "mode": mode,
+                    "ratio": None, "at_home": None, "note": "gambar kamera belum terbaca"}
+        dx, dy, psr = self._shift_psr(img, cur)
+        if psr < HOME_PSR_MIN:
+            return {"ok": True, "saved": True, "saved_at": saved, "mode": mode,
+                    "ratio": None, "at_home": False, "psr": psr,
+                    "note": "jauh dari depan (gambar tidak cocok dengan acuan)"}
         return {"ok": True, "saved": True, "saved_at": saved, "mode": mode,
-                "ratio": round(r, 4), "at_home": r < HOME_TOL}
+                "ratio": self._offset(dx, dy), "at_home": self._on_front(dx, dy),
+                "shift": [dx, dy], "psr": psr}
+
+    @staticmethod
+    def _offset(dx, dy):
+        """Distance from front as a fraction of the frame (0 = on it)."""
+        return round(math.hypot(dx / HOME_W, dy / HOME_H), 3)
+
+    @staticmethod
+    def _on_front(dx, dy):
+        return abs(dx) <= HOME_SHIFT_TOL and abs(dy) <= HOME_SHIFT_TOL
 
     @staticmethod
     def _ledger_load():
@@ -967,104 +1052,190 @@ class Ptz:
             self.direction = None
             learned = self._learn_ref(mode) if not self.ledger else False
             return {"ok": True, "saved_at": saved_at, "mode": mode, "used": [f"undo {n} langkah"],
-                    "reached": None, "tolerance": HOME_TOL,
+                    "reached": None, "tolerance": round(HOME_SHIFT_TOL / HOME_H, 3),
                     "note": "hanya memutar balik catatan (acuan mode ini belum ada)"
                             + ("; acuan dipelajari" if learned else "")}
 
         self._keepalive_stop()
         self.measuring = True
-        start = self._settled_gray(min_s=HOME_SETTLE)
-        start_ratio = self._ratio(ref, start)
         self.direction = "home"
-        used = []
-        trace = []
+        used, trace = [], []
 
-        if start_ratio < HOME_TOL:
-            self.direction = None
-            self.measuring = False
-            return {"ok": True, "saved_at": saved_at, "already": True,
-                    "reached": round(start_ratio, 4),
-                    "tolerance": HOME_TOL, "used": []}
+        start = self._look(ref)
+        self._trace(trace, "awal", start)
+        if self._sure(start) and self._on_front(start[0], start[1]):
+            # the picture is the truth: whatever the ledger says, we are there
+            if self.ledger:
+                log(f"home: gambar sudah di depan, {len(self.ledger)} catatan gerak dibuang")
+                self._ledger_reset()
+            return self._home_result(saved_at, start, start, used, trace, "sudah")
 
         # ---- stage 1: exact inverse of everything since 'front' was saved
-        pending = len(self.ledger)
-        if pending:
+        look = start
+        if self.ledger:
             n = self._replay_inverse()
             if n:
                 used.append(f"undo {n} langkah")
-            cur = self._settled_gray(min_s=HOME_SETTLE + 0.6)
-            trace.append({"i": 0, "ratio": round(self._ratio(ref, cur), 4),
-                          "stage": "replay"})
+            look = self._look(ref)
+            self._trace(trace, "replay", look)
 
-        # ---- stage 2: greedy polish, shrinking the step on failure
-        #
-        # The step starts LARGE on purpose. A small step produces a change
-        # smaller than the measurement noise (a 125 ms move is under the motor's
-        # ~130 ms dead time and may not move at all), so the loop cannot tell
-        # which way is better. A 700 ms step always produces an unmistakable
-        # "worse" if it is the wrong way, which is all the direction search
-        # needs; the step then halves until it is refining rather than searching.
-        #
-        # A rejected probe MUST be undone through the ledger, not by a
-        # hand-written opposite move. Measured: "+step, -2step, +step" leaves
-        # the camera about 0.2 away instead of back where it started, so a
-        # sequence of failed probes walked the view from 0.26 to 0.47 while
-        # accepting zero moves. Mirroring the recorded moves is the only
-        # cancellation that measured clean.
-        step = HOME_STEP_START
-        ratio = self._ratio(ref, self._settled_gray(min_s=HOME_SETTLE))
-        best_ratio = ratio
-        trace.append({"i": 1, "ratio": round(ratio, 4), "stage": "polish"})
-        for i in range(max_iter):
-            if ratio < HOME_TOL:
+        # ---- stage 2: steer on the measured shift
+        # Only moves that bring the picture measurably closer are kept; any
+        # other is mirrored straight back. Its moves are corrections TOWARD
+        # front, so they are taken out of the ledger afterwards -- replaying
+        # them at the next "Depan" (as the old polish's leftovers were) would
+        # push the camera off again.
+        mark = len(self.ledger)
+        look, kept, why = self._steer(ref, look, max_iter, trace)
+        if kept:
+            used.append(f"koreksi gambar {kept} langkah")
+        if len(self.ledger) > mark:
+            del self.ledger[mark:]
+            self._ledger_save()
+        if self._sure(look) and self._on_front(look[0], look[1]) and self.ledger:
+            self._ledger_reset()
+        return self._home_result(saved_at, start, look, used, trace, why)
+
+    @staticmethod
+    def _sure(look):
+        return bool(look) and look[2] >= HOME_PSR_MIN
+
+    @staticmethod
+    def _trace(trace, stage, look):
+        if look:
+            trace.append({"stage": stage, "shift": [look[0], look[1]], "psr": look[2]})
+
+    def _look(self, ref):
+        """(dx, dy, psr) of the settled picture against `ref`, or None.
+
+        Believed only when a second photo HOME_CONFIRM_S later agrees within
+        a pixel: a photo that has not caught up with the motor is steady too.
+        """
+        prev = None
+        for _ in range(4):
+            cur = self._settled_gray(min_s=HOME_SETTLE if prev is None else HOME_CONFIRM_S)
+            if cur is None:
+                return prev
+            m = self._shift_psr(ref, cur)
+            if prev is not None:
+                if not self._sure(m) and not self._sure(prev):
+                    return m                     # consistently not front
+                if abs(m[0] - prev[0]) <= 1 and abs(m[1] - prev[1]) <= 1:
+                    return m
+            prev = m
+        return prev
+
+    def _steer(self, ref, look, max_iter, trace):
+        """Turn toward front by the measured shift. (look, kept, why).
+
+        One try per round, on the axis furthest off. A step that does not
+        bring the picture HOME_SHIFT_GAIN px closer is undone by mirroring it.
+
+        The step size is LEARNED from every try: the calibration is only a
+        start. On the H6C (1 Dec) 411 ms of pan moved the picture 19 px where
+        PTZ_TRACK_FULL_PAN_MS predicted 9, and 214 ms of tilt 17 px instead
+        of 4 -- so the first try overshoots, and the next one is sized from
+        what that try actually did. A table motor (the V380, which moves in
+        bursts) keeps its measured steps.
+
+        An axis is taken as mounted reversed only when the picture moved the
+        WRONG way; a big overshoot past front is not that (it was misread so
+        on the H6C, which then tried the opposite way for nothing).
+        """
+        opposite = {"left": "right", "right": "left", "up": "down", "down": "up"}
+        # picture px per motor ms beyond the dead time, per axis
+        rate = [HOME_W / TRACK_FULL_PAN_MS, HOME_H / TRACK_FULL_TILT_MS]
+        table = [bool(TRACK_PAN_STEPS), bool(TRACK_TILT_STEPS)]
+        flip = [False, False]
+        tried = set()
+        kept = fails = 0
+        why = "batas langkah"
+        for _ in range(max_iter):
+            if not self._sure(look):
+                why = "gambar tidak cocok"
                 break
-            improved = False
-            for plus, minus in (("left", "right"), ("up", "down")):
-                before = ratio
-                mark = len(self.ledger)
-                if not self._nudge(plus, step):
+            dx, dy, _ = look
+            if self._on_front(dx, dy):
+                why = "di depan"
+                break
+            todo = []
+            for axis, e, n in ((0, dx, HOME_W), (1, dy, HOME_H)):
+                if abs(e) <= HOME_SHIFT_TOL:
                     continue
-                r_plus = self._ratio(ref, self._settled_gray(min_s=HOME_SETTLE))
-                if r_plus < before - HOME_GAIN:
-                    ratio, improved = r_plus, True
-                    break
-                # wrong way: undo exactly, then try the other way
-                self._undo_since(mark)
-                mark = len(self.ledger)
-                if not self._nudge(minus, step):
-                    self._undo_since(mark)
-                    break
-                r_minus = self._ratio(ref, self._settled_gray(min_s=HOME_SETTLE))
-                if r_minus < before - HOME_GAIN:
-                    ratio, improved = r_minus, True
-                    break
-                self._undo_since(mark)
-                ratio = before
-            best_ratio = min(best_ratio, ratio)
-            trace.append({"i": i + 2, "ratio": round(ratio, 4), "step": step,
-                          "stage": "polish"})
-            if not improved:
-                if step <= HOME_MIN_STEP:
-                    break
-                step = max(HOME_MIN_STEP, step // 2)
+                if axis == 0:
+                    way = "right" if e > 0 else "left"
+                else:
+                    way = "down" if e > 0 else "up"
+                if flip[axis]:
+                    way = opposite[way]
+                ms = _home_ms(abs(e), axis, rate[axis])
+                if ms and (way, ms) not in tried:
+                    todo.append((abs(e) / n, axis, way, ms))
+            if not todo:
+                why = "terdekat"                # no step size lands closer
+                break
+            _, axis, d, ms = max(todo)
+            before = math.hypot(dx, dy)
+            mark = len(self.ledger)
+            if not self._nudge(d, ms):
+                why = "motor tidak menjawab"
+                break
+            new = self._look(ref)
+            log(f"home: coba {d} {ms} ms: geser {dx},{dy} -> "
+                f"{(new[0], new[1], new[2]) if new else '-'}")
+            if self._sure(new):
+                change = new[axis] - look[axis]
+                # turning right/down moves the scene left/up: the shift drops
+                expect = (-1 if d in ("right", "down") else 1) * (-1 if flip[axis] else 1)
+                if abs(change) > 2 and change * expect < 0:
+                    flip[axis] = not flip[axis]
+                    log(f"home: sumbu {'pan' if axis == 0 else 'tilt'} terbalik")
+                elif not table[axis]:
+                    if abs(change) > 2:
+                        rate[axis] = abs(change) / max(ms - HOME_DEAD_MS, 30)
+                    else:
+                        rate[axis] /= 1.6       # barely moved: longer next time
+                if math.hypot(new[0], new[1]) <= before - HOME_SHIFT_GAIN:
+                    look = new
+                    kept += 1
+                    self._trace(trace, f"{d} {ms}", new)
+                    continue
+            tried.add((d, ms))
+            self._undo_since(mark)
+            look = self._look(ref) or look
+            fails += 1
+            if fails >= 4:
+                why = "terdekat"
+                break
+        return look, kept, why
 
-        self.direction = None
-        self.measuring = False
-        final = self._ratio(ref, self._settled_gray(min_s=HOME_SETTLE))
-        # Report the best state actually seen, and be honest when the polish
-        # wandered: this camera can be brought to within roughly one minimum
-        # move of front, but not to zero, so a small residual is the expected
-        # outcome and not a failure of the command.
-        best = min(final, best_ratio)
-        ok = best < HOME_TOL
-        res = {"ok": ok, "saved_at": saved_at,
-               "reached": round(best, 4), "start": round(start_ratio, 4),
-               "tolerance": HOME_TOL, "used": used,
-               "trace": trace if not ok else trace[-3:]}
-        if not ok:
-            res["hint"] = ("kamera ini tidak punya posisi absolut yang bisa "
-                           "dibaca, jadi sisa selisih sekitar satu langkah "
-                           "motor itu wajar. Tekan Simpan ulang bila sudah pas.")
+    def _home_result(self, saved_at, start, look, used, trace, why):
+        res = {"saved_at": saved_at, "used": used, "trace": trace[-8:],
+               "tolerance": round(HOME_SHIFT_TOL / HOME_H, 3)}
+        if self._sure(start):
+            res["start"] = self._offset(start[0], start[1])
+        if not self._sure(look):
+            res.update(ok=False, reached=None,
+                       error="gambar tidak cocok dengan acuan depan",
+                       hint="kamera terlalu jauh dari depan atau acuannya sudah tidak "
+                            "sesuai: arahkan ke depan dengan tombol, lalu Simpan depan")
+            log(f"home: gagal, gambar tidak cocok dengan acuan (psr {look[2] if look else '-'})"
+                f"{', ' + ', '.join(used) if used else ''}")
+            return res
+        dx, dy, psr = look
+        on = self._on_front(dx, dy)
+        res.update(ok=on or why == "terdekat", reached=self._offset(dx, dy),
+                   shift=[dx, dy], psr=psr)
+        if why == "sudah":
+            res["already"] = True
+        if not on:
+            if res["ok"]:
+                res["note"] = f"sisa {dx},{dy} px, lebih kecil dari satu langkah motor"
+            else:
+                res["hint"] = "belum sampai depan; coba lagi atau Simpan ulang bila sudah pas"
+        log(f"home: {'di depan' if on else ('terdekat' if res['ok'] else 'belum sampai')}"
+            f" (geser {dx},{dy} px, psr {psr}, {why})"
+            f"{', ' + ', '.join(used) if used else ''}")
         return res
 
     def _nudge(self, direction, ms):
@@ -1470,14 +1641,19 @@ def track_loop(p):
         if idle or hint <= last_hint:
             # gone for a while after following: look forward again
             ra = float(cfg.get("return_after") or 0)
-            if (not idle and ra and p.track_moved and p.ledger
+            if (not idle and ra and p.track_moved
                     and time.time() - max(p.track_last_person, last_hint) > ra):
                 p.track_moved = False
                 log("ikuti: tidak ada orang, kembali ke depan")
                 try:
-                    p.home()
+                    r = p.home()
                 except Exception as e:
-                    log(f"ikuti: kembali ke depan gagal ({str(e)[:80]})")
+                    # e.g. the ONVIF session dropped mid-way: try again after
+                    # the next quiet period instead of staying turned away
+                    p.track_moved = True
+                    r = {"ok": False, "error": str(e)[:80]}
+                if not r.get("ok"):
+                    log(f"ikuti: kembali ke depan tidak tuntas ({r.get('error') or r.get('hint') or '-'})")
             if hint > last_hint and idle:
                 last_hint = hint
             continue
