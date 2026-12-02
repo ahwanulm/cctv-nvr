@@ -18,7 +18,10 @@ PartOf=go2rtc.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/curl -sSN --no-buffer -o /dev/null http://127.0.0.1:1984/api/stream.mp4?src=%i
+# warm.py is that viewer (curl) plus a check that the source still carries
+# video: a relay that reconnected with audio only is let go so go2rtc
+# restarts it (see app/warm.py)
+ExecStart=/usr/bin/python3 /opt/cctv/warm.py %i
 Restart=always
 RestartSec=5
 DynamicUser=yes

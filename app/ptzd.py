@@ -1351,6 +1351,12 @@ class FrameReader:
     Open only while following someone (plus READER_LINGER), so an idle box
     does not pay for a second decoder. Same flags that measured 0.6 s behind
     the motor: -probesize 32 -analyzeduration 0 -threads 1.
+
+    The video is mapped by name (-map 0:v:0), not left to ffmpeg's pick: once
+    the H6C's microphone was turned on its relay lists AAC audio first, and
+    with probing this short ffmpeg chose only the audio, -an dropped it, and
+    it quit at once ("Output file does not contain any stream") -- reopened
+    every second, never a frame, so no live boxes and no following.
     """
 
     def __init__(self):
@@ -1370,7 +1376,7 @@ class FrameReader:
         import subprocess
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
                "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32",
-               "-analyzeduration", "0", "-threads", "1", "-i", TRACK_SRC, "-an",
+               "-analyzeduration", "0", "-threads", "1", "-i", TRACK_SRC, "-map", "0:v:0", "-an",
                "-vf", f"fps={TRACK_FPS},scale={TRACK_W}:{TRACK_H}",
                "-pix_fmt", "bgr24", "-f", "rawvideo", "-"]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)

@@ -67,7 +67,7 @@ log "restarting"
 # cctv-motion@<id> / cctv-ptzd@<id> are the extra cameras (app/cams.py); the
 # globs restart only instances that are loaded, i.e. cameras actually set up.
 ssh "${SSH_OPTS[@]}" "$HOST" \
-  "systemctl restart cctv-web cctv-recorder cctv-motion cctv-ptzd 'cctv-motion@*' 'cctv-ptzd@*'; sleep 3;
+  "systemctl restart cctv-web cctv-recorder cctv-motion cctv-ptzd 'cctv-motion@*' 'cctv-ptzd@*' 'cctv-warm@*'; sleep 3;
    extra=\$(systemctl list-units --plain --no-legend 'cctv-motion@*' 'cctv-ptzd@*' 'cctv-warm@*' | awk '{print \$1}');
    for s in go2rtc cctv-web cctv-recorder cctv-motion cctv-ptzd \$extra nginx; do
      printf '  %-24s %s\n' \$s \$(systemctl is-active \$s);
