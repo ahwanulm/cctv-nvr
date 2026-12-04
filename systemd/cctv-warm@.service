@@ -18,13 +18,20 @@ PartOf=go2rtc.service
 
 [Service]
 Type=simple
-# warm.py is that viewer (curl) plus a check that the source still carries
-# video: a relay that reconnected with audio only is let go so go2rtc
-# restarts it (see app/warm.py)
+# warm.py is that viewer (curl) plus a check that the relay carries every
+# track its source has: one that came back with only video (no sound for
+# "Dengar") or only audio (no picture) has its ffmpeg stopped so go2rtc
+# starts it afresh (see app/warm.py). go2rtc runs as root and so does its
+# ffmpeg, hence root here too, but with nothing beyond signalling it:
+# no capability but CAP_KILL, a read-only system, no home.
 ExecStart=/usr/bin/python3 /opt/cctv/warm.py %i
 Restart=always
 RestartSec=5
-DynamicUser=yes
+CapabilityBoundingSet=CAP_KILL
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=cctv-warm-%i

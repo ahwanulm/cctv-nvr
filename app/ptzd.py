@@ -223,8 +223,15 @@ READER_LINGER = 90               # s to keep the reader open after a session
 TRACK_FULL_PAN_MS = int(os.environ.get("PTZ_TRACK_FULL_PAN_MS", "5000"))   # ms for one frame width
 TRACK_FULL_TILT_MS = int(os.environ.get("PTZ_TRACK_FULL_TILT_MS", "1900"))  # same rate, 16:9
 TRACK_GAIN = 0.7
-TRACK_DEAD_X = 0.15        # |offset| from centre that needs no move (of width)
-TRACK_DEAD_Y = 0.25
+# |offset| from centre that needs no move (of width / height). Every move is
+# a motor whirr in the room, and the return to front ~2 min later is one to
+# three more. With 0.15/0.25 nearly every person seen turned the camera --
+# 74 of 75 moves in 48 h (4 Dec), most for someone at x 0.2-0.35 who was in
+# full view anyway -- and the H6C "kept making noise". 0.30/0.35 moves only
+# for a person in the outer fifth of the width or sixth of the height: 25
+# of those same 75 moves.
+TRACK_DEAD_X = float(os.environ.get("PTZ_TRACK_DEAD_X", "0.30"))
+TRACK_DEAD_Y = float(os.environ.get("PTZ_TRACK_DEAD_Y", "0.35"))
 TRACK_MIN_MS = 200                                   # <~130 ms is dead time (README #20/#23)
 TRACK_MAX_MS = int(os.environ.get("PTZ_TRACK_MAX_MS", "1500"))
 
@@ -316,8 +323,10 @@ TRACK_SETTLE_S = 0.8       # continuous: let the picture catch up after a stop
 TRACK_LEAD_S = float(os.environ.get("PTZ_TRACK_LEAD_S", "1.5"))
 TRACK_VIS_S = 0.7          # continuous: a run's first picture change shows after this
 TRACK_REVERSE_S = 8.0      # continuous: after a stop, turning back...
-TRACK_REVERSE_X = 0.28     # ...needs the person this far off-centre (damping)
-TRACK_REVERSE_Y = 0.34
+# ...needs the person this far off-centre (damping): never less than a fresh
+# start needs
+TRACK_REVERSE_X = max(0.28, TRACK_DEAD_X + 0.05)
+TRACK_REVERSE_Y = max(0.34, TRACK_DEAD_Y + 0.05)
 TRACK_LOST_S = 6.0         # s without a person end a session
 TRACK_CONF = float(os.environ.get("PTZ_TRACK_CONF", "0.40"))   # to MOVE the camera
 TRACK_MAX_AREA = 0.5       # a "person" covering half the frame is not one to follow
