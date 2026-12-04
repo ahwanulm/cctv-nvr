@@ -113,6 +113,9 @@ HOME_DELTA = 18          # pixel counts as changed above this grey difference
 HOME_PSR_MIN = float(os.environ.get("PTZ_HOME_PSR_MIN", "8"))
 # On front when the picture is within this many pixels (of 160x90) of it.
 HOME_SHIFT_TOL = int(os.environ.get("PTZ_HOME_SHIFT_TOL", "2"))
+# A reference for the other mode (day/night) is learned only where the
+# picture matches the saved one within this many pixels (see _learn_ref).
+HOME_LEARN_SHIFT = int(os.environ.get("PTZ_HOME_LEARN_SHIFT", "12"))
 # A steering step must bring the picture this much closer (px) to be kept;
 # smaller "gains" are an overshoot to the other side of the same error.
 HOME_SHIFT_GAIN = 1.0
@@ -528,12 +531,17 @@ class Ptz:
         # the room changed 7.6 % of the pixels during a down-press at the
         # limit (measured), which a ratio test reads as "it moved". A motor
         # move shifts everything; a person does not shift the scene.
-        dx, dy = self._shift(before, after)
+        dx, dy, psr = self._shift_psr(before, after)
         # either axis: on this mount a tilt also shifts the picture sideways
         # (measured: up -> dx=-9 dy=6, back down -> dx=8 dy=0)
         moved = max(abs(dx), abs(dy))
-        log(f"ledger: cek {entry}: geser dx={dx} dy={dy}")
-        if moved <= NO_EFFECT_PX and idx < len(self.ledger) and self.ledger[idx] == entry:
+        log(f"ledger: cek {entry}: geser dx={dx} dy={dy} psr={psr}")
+        # "did nothing" only on a SURE match: below HOME_PSR_MIN the shift is
+        # noise and can read 0,0. A wrong "nothing" set the V380's tilt floor
+        # at front, after which every real down move was clipped out of the
+        # ledger and the camera drifted to the floor for good.
+        if (moved <= NO_EFFECT_PX and psr >= HOME_PSR_MIN
+                and idx < len(self.ledger) and self.ledger[idx] == entry):
             del self.ledger[idx]
             self._ledger_save()
             log(f"ledger: {entry} tidak mengubah gambar (batas motor), tidak dicatat")
@@ -804,12 +812,28 @@ class Ptz:
         return img, d.get("saved_at"), mode, bool(refs)
 
     def _learn_ref(self, mode):
-        """After a replay landed on 'front', keep this picture for `mode`."""
+        """After a replay landed on 'front', keep this picture for `mode`.
+
+        Only when the picture agrees with the other mode's reference. The
+        replay is dead reckoning, and learning wherever it stopped is how the
+        V380's "day front" became a photo of the floor (3 Dec, ~05:55: the
+        ledger had lost its down moves to a wrong tilt floor). From then on
+        every daytime "Depan" steered precisely onto the floor -- psr 50-66,
+        "di depan" -- and the camera never looked at the gate again.
+        """
         img = self._settled_gray(min_s=HOME_SETTLE)
         if img is None:
             return False
         d = self._home_data()
         refs = d.get("refs") or ({"day": d["image"]} if d.get("image") else {})
+        others = [m for m in refs if m != mode]
+        if others:
+            other, _, _, _ = self._home_ref(others[0])
+            m = self._shift_psr(other, img) if other else (0, 0, 0.0)
+            if m[2] < HOME_PSR_MIN or max(abs(m[0]), abs(m[1])) > HOME_LEARN_SHIFT:
+                log(f"home: acuan {mode} TIDAK dipelajari: gambar tidak cocok dengan "
+                    f"acuan {others[0]} (geser {m[0]},{m[1]}, psr {m[2]})")
+                return False
         refs[mode] = base64.b64encode(img).decode("ascii")
         d["refs"] = refs
         self._home_write(d)
@@ -1595,11 +1619,21 @@ def _track_step(p, boxes=None):
         delta = (cx, cy)[i] - lm["before"][i]
         if abs(delta) < TRACK_NO_EFFECT:
             p.track_blocked.add(lm["dir"])
-            if len(p.ledger) == lm["ledger_len"] and p.ledger:
+            # The person staying put is not proof: someone walking the same
+            # way as the turn stays put too. Only a scene that did not shift
+            # (with a sure match) takes the move out of the ledger -- dropping
+            # a move that DID happen leaves the camera off front for good.
+            after = _reader_gray()
+            m = (p._shift_psr(lm["img"], after) if lm.get("img") and after
+                 else (0, 0, 0.0))
+            still = max(abs(m[0]), abs(m[1])) <= NO_EFFECT_PX and m[2] >= HOME_PSR_MIN
+            if still and len(p.ledger) == lm["ledger_len"] and p.ledger:
                 p.ledger.pop()
                 p._ledger_save()
-            log(f"ikuti: {lm['dir']} tidak mengubah gambar (batas motor?), arah ini dihentikan")
-            if lm["dir"] == "down":
+            log(f"ikuti: {lm['dir']} tidak menggeser orang"
+                f" ({'gambar diam, batas motor' if still else f'gambar geser {m[0]},{m[1]} psr {m[2]}, tetap dicatat'})"
+                ", arah ini dihentikan")
+            if still and lm["dir"] == "down":
                 p._set_floor()
 
     ex, ey = cx - 0.5, cy - 0.5
@@ -1615,10 +1649,12 @@ def _track_step(p, boxes=None):
         direction = tilt if ms else None
     if direction is None:
         return True                     # centred, or every useful way is blocked
+    img = _reader_gray()
     r = p.move(direction, 5, ms, auto=True)
     if r.get("ok"):
         p.track_moved = True
-        p.track_last_move = {"dir": direction, "before": (cx, cy), "ledger_len": len(p.ledger)}
+        p.track_last_move = {"dir": direction, "before": (cx, cy),
+                             "ledger_len": len(p.ledger), "img": img}
         log(f"ikuti: orang di x={cx:.2f} y={cy:.2f} (skor {tgt['score']:.2f}) -> {direction} {ms} ms")
         time.sleep(ms / 1000.0 + TRACK_LAG)           # until the picture shows it
     return True
