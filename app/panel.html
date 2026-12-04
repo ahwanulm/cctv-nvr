@@ -1623,16 +1623,22 @@ class TalkProc extends AudioWorkletProcessor{
 }
 registerProcessor('talk-proc', TalkProc);`;
 // ---- listen: the camera's microphone in the live view ("Dengar") ----------
-// Off by default: a browser plays sound only after a tap, and the muted
-// video-only stream is what the live player was tuned on. On, the live view
-// is reopened asking go2rtc for audio as well (startMse) and unmuted. The
-// choice is kept while switching cameras; one without audio (V380: none in
-// its RTSP) just shows the button dimmed.
-const LISTEN = {on: false};
+// Off until the speaker button is tapped; the muted video-only stream is
+// what the live player was tuned on. On, the live view is reopened asking
+// go2rtc for audio as well (startMse) and unmuted. The choice is remembered
+// on this device (cctv.listen), like the EZVIZ app keeps its sound on. A
+// browser plays sound only after a tap on the page, so a reopened panel
+// starts muted ("blocked") and unmutes on the first tap anywhere. One camera
+// without audio (V380: none in its RTSP) just shows the button dimmed.
+// Never for a guest: the public view is picture only.
+const LISTEN = {on: false, blocked: false};
+try{ LISTEN.on = localStorage.getItem('cctv.listen') === 'on'; }catch(e){}
+function listenSave(){ try{ localStorage.setItem('cctv.listen', LISTEN.on ? 'on' : 'off'); }catch(e){} }
+function listenWanted(){ return LISTEN.on && !isGuest(); }
 function camListen(){ return !(TALK.info && TALK.info.listen === false); }
 function listenUi(){
   const b = $('#listenBtn');
-  const can = camListen(), on = LISTEN.on && can;
+  const can = camListen(), on = LISTEN.on && can && !LISTEN.blocked;
   b.hidden = !CAM || S.mode === 'play' || $('#kindChip').textContent !== 'MSE';   // HLS: no audio track
   b.classList.toggle('on', on);
   b.classList.toggle('talkoff', !can);
@@ -1642,9 +1648,16 @@ function listenUi(){
   b.title = !can ? 'kamera ini tidak mengirim suara (RTSP-nya hanya berisi video)'
     : on ? 'matikan suara kamera' : 'dengar suara dari mikrofon kamera';
 }
-function toggleListen(){
-  if(!camListen()){ msg('kamera ini tidak mengirim suara (RTSP-nya hanya berisi video)'); return; }
+async function toggleListen(){
+  if(LISTEN.blocked){ listenUnblock(); return; }    // the tap itself lets the sound play
+  if(!camListen()){
+    // "no audio" may be stale: a relay that had lost its audio is restarted
+    // by cctv-warm@ within a minute or so, so ask again before refusing
+    await talkCheck();
+    if(!camListen()){ msg('kamera ini tidak mengirim suara (RTSP-nya hanya berisi video)'); return; }
+  }
   LISTEN.on = !LISTEN.on;
+  listenSave();
   listenUi();
   if(S.mode === 'live' && S.view !== 'grid'){ closeMse(); startLive(); }
   msg(LISTEN.on ? 'suara kamera menyala' : 'suara kamera dimatikan');
@@ -1654,10 +1667,26 @@ function listenNoAudio(){
   listenUi();
   msg('kamera ini tidak mengirim suara');
 }
+// autoplay with sound refused: keep the choice, play muted, unmute on the
+// first tap anywhere (the speaker button's own tap goes through toggleListen)
 function listenBlocked(){
-  LISTEN.on = false;
+  const first = !LISTEN.blocked;
+  LISTEN.blocked = true;
   listenUi();
-  msg('browser menahan suara — ketuk tombol speaker sekali lagi');
+  msg('suara kamera menyala setelah layar diketuk sekali');
+  if(first) document.addEventListener('pointerdown', listenTap, true);
+}
+function listenTap(e){
+  if(e.target && e.target.closest && e.target.closest('#listenBtn')) return;
+  listenUnblock();
+}
+function listenUnblock(){
+  document.removeEventListener('pointerdown', listenTap, true);
+  LISTEN.blocked = false;
+  const v = $('#v');
+  if(v && listenWanted()){ v.muted = false; v.play().catch(()=>{}); }
+  listenUi();
+  msg(listenWanted() ? 'suara kamera menyala' : '');
 }
 function camTalk(){ return !!(CAM && CAM.talk !== false); }
 function talkUi(){
@@ -2065,7 +2094,7 @@ function startMse(opts){
     applyCrop();
   }
   const v = holder.querySelector('video');
-  if(!tile && LISTEN.on) v.muted = false;
+  if(!tile && listenWanted() && !LISTEN.blocked) v.muted = false;
 
   // The codec string must match the real stream, or the decoder rejects slices
   // exactly when the bitrate rises (movement) and the picture freezes. It used
@@ -2080,7 +2109,7 @@ function startMse(opts){
                 || 'avc1.640029';
   // "Dengar": only then is audio asked for, so go2rtc sends a video-only
   // stream otherwise -- exactly what this player was tuned on
-  const wantAudio = !tile && LISTEN.on;
+  const wantAudio = !tile && listenWanted();
   if(wantAudio){
     const aud = ['mp4a.40.2', 'mp4a.40.5', 'opus'].filter(c => MS.isTypeSupported('audio/mp4; codecs="' + c + '"'));
     if(aud.length) offer += ',' + aud.join(',');

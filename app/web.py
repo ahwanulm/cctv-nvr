@@ -1230,12 +1230,24 @@ def cam_from(qs):
     return CAM_BY_ID.get(cid)
 
 
-def public_cam(c):
+def live_streams(c, guest):
+    """The go2rtc streams this viewer may play: {"sd": ..., "hd": ...}.
+
+    A guest gets the video-only copies, because the speaker button being
+    hidden does not stop a viewer from asking go2rtc for the audio.
+    """
+    s = c["streams"]
+    return ({"sd": s["sd_guest"], "hd": s["hd_guest"]} if guest
+            else {"sd": s["sd"], "hd": s["hd"]})
+
+
+def public_cam(c, guest=False):
     """What the panel needs to know about a camera. No paths, no secrets."""
+    live = live_streams(c, guest)
     return {"id": c["id"], "name": c["name"], "ptz": bool(c.get("ptz")),
             "talk": bool(c.get("talk", True)),
             "hide_logo": bool(c.get("hide_logo")), "rotate": cams.rotation(c),
-            "sd": c["streams"]["sd"], "hd": c["streams"]["hd"],
+            "sd": live["sd"], "hd": live["hd"],
             "sd_label": c.get("sd_label") or "", "hd_label": c.get("hd_label") or ""}
 
 
@@ -1404,15 +1416,17 @@ class Handler(BaseHTTPRequestHandler):
 
         Replaces nginx's own Basic auth on the WebSocket, which checked a
         password file of its own, separately from the panel. Only the
-        browser streams of configured cameras are allowed, for anyone: an
-        arbitrary src would let go2rtc open a source of the caller's choice.
+        browser streams of configured cameras are allowed: an arbitrary src
+        would let go2rtc open a source of the caller's choice. A guest only
+        the video-only ones (live_streams): which tracks go2rtc sends is
+        chosen by the viewer inside the WebSocket, out of reach here.
         """
         role = self._role()
         uri = self.headers.get("X-Original-URI", "")
         src = (urllib.parse.parse_qs(urllib.parse.urlparse(uri).query).get("src") or [""])[0]
-        allowed = {c["streams"][k] for c in CAMS for k in ("sd", "hd")}
         if role is None:
             return self._send(401, b"")
+        allowed = {s for c in CAMS for s in live_streams(c, role != "admin").values()}
         if src not in allowed:
             return self._send(403, b"")
         return self._send(204, b"")
@@ -1742,7 +1756,7 @@ class Handler(BaseHTTPRequestHandler):
                                                "cameras": [c["id"] for c in CAMS]}))
 
         if path == "/api/cameras":
-            items = [public_cam(c) for c in CAMS]
+            items = [public_cam(c, guest) for c in CAMS]
             if guest:
                 for c in items:
                     c["ptz"] = c["talk"] = False

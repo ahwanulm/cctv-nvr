@@ -28,7 +28,9 @@ the <id>_main stream, i.e. the camera's own RTSP session).
 
 go2rtc stream names default to <id>_main, <id>_sub (both from the camera)
 and <id>_mse / <id>_hd (what the browser plays). A camera whose SDP carries
-its SPS can play <id>_sub / <id>_main directly; see go2rtc.yaml.
+its SPS can play <id>_sub / <id>_main directly; see go2rtc.yaml. A guest
+plays "sd_guest" / "hd_guest" instead, default <sd>_video / <hd>_video:
+go2rtc streams that must carry no audio (rtsp://127.0.0.1:8554/<sd>?video).
 """
 import json
 import os
@@ -57,6 +59,11 @@ def _fill(c):
     d["streams"] = {k: given.get(k, f"{cid}_{suffix}")
                     for k, suffix in (("main", "main"), ("sub", "sub"),
                                       ("sd", "mse"), ("hd", "hd"))}
+    # What a guest (public view-only) plays: the same picture with no audio
+    # track, <sd>_video / <hd>_video in go2rtc.yaml. Hiding the speaker
+    # button was not enough: go2rtc hands audio to any viewer that asks.
+    for k in ("sd", "hd"):
+        d["streams"][k + "_guest"] = given.get(k + "_guest", d["streams"][k] + "_video")
     d.setdefault("ptz", True)
     d.setdefault("hide_logo", legacy)           # the EZVIZ logo; others have none
     d.setdefault("hd_label", "2304×1296" if legacy else "")

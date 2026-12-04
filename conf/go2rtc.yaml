@@ -45,6 +45,15 @@ streams:
   h6c_hd:
     - ffmpeg:rtsp://127.0.0.1:8554/h6c_main#video=copy#audio=copy
 
+  # What a guest (public view-only) plays: the same relays without audio.
+  # go2rtc sends audio to any viewer that asks for it, so hiding the
+  # speaker button kept no one from listening; web.py now lets a guest open
+  # only these. "?video" on go2rtc's own RTSP server takes the video track
+  # alone -- no ffmpeg, no extra camera session. Every camera needs a pair:
+  # <sd>_video / <hd>_video (V380: v380_sub_video / v380_main_video).
+  h6c_mse_video: rtsp://127.0.0.1:8554/h6c_mse?video
+  h6c_hd_video: rtsp://127.0.0.1:8554/h6c_hd?video
+
   # NEVER add a stream that dials the camera directly. A third session is
   # rejected, or worse, silently corrupts the other two (broken video and a
   # frozen motion detector).

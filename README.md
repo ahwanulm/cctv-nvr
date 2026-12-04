@@ -283,6 +283,10 @@ Langkah menambah kamera `<id>`:
    (V380: ya), browser bisa memutar keduanya langsung, cukup isi
    `"streams": {"sd": "<id>_sub", "hd": "<id>_main"}`. Kalau tidak (H6C), buat
    juga `<id>_mse` / `<id>_hd` lewat `ffmpeg:...#video=copy` seperti H6C.
+   Tamu (akses publik) memutar salinan tanpa audio, jadi tiap stream browser
+   perlu pasangan `<stream>_video: rtsp://127.0.0.1:8554/<stream>?video`
+   (V380: `v380_sub_video`, `v380_main_video`); tanpa itu live tamu gagal,
+   bukan malah bersuara.
 2. `/opt/cctv/cams/<id>.env` (chmod 600): `CAM_IP`, `CAM_ONVIF_PORT` (V380:
    8899), `CAM_USER`, `CAM_PASS`, dan kalibrasi "Ikuti orang"
    `PTZ_TRACK_FULL_PAN_MS` / `PTZ_TRACK_FULL_TILT_MS` / `PTZ_TRACK_MAX_MS`
@@ -451,6 +455,14 @@ dan bicara), status ringkas, live (MSE/HLS) dan foto terbaru untuk poster;
 rekaman, kejadian, foto gerakan, PTZ, bicara, suara dan semua pengaturan dijawab
 403. Panel menyembunyikan tombolnya dan menampilkan riwayat buram dengan tombol
 Masuk.
+
+Suara ditahan di server, bukan hanya tombolnya: go2rtc memberi audio kepada
+penonton mana pun yang memintanya lewat WebSocket, dan isi WebSocket tidak
+terlihat oleh `auth_request`. Jadi tamu diberi nama stream lain
+(`h6c_mse_video` / `h6c_hd_video`, `?video` dari server RTSP go2rtc sendiri),
+dan `/api/auth/ws` hanya mengizinkan tamu membuka stream `*_video` itu.
+Admin tetap memutar `h6c_mse` / `h6c_hd` yang berisi audio. Nama stream tamu
+bisa diganti per kamera dengan `"streams": {"sd_guest": ..., "hd_guest": ...}`.
 
 Hanya WebSocket go2rtc yang dibuka lewat nginx; path `/go2rtc/` lainnya 404.
 API go2rtc lengkap memberi password RTSP kamera (`/api/config`) dan menerima
