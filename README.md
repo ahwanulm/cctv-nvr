@@ -68,6 +68,29 @@ open source, semua rekaman tetap di HDD lokal.
 | **Akses publik** | nginx + Cloudflare Tunnel (**HTTP/2**, bukan QUIC). Login lewat halaman `/login`, diingat 60 hari per perangkat. Opsional **lihat saja tanpa login** (Sistem → "Akses publik"): live, HD/SD, layar penuh, split dan potong; PTZ, mikrofon, suara, rekaman, riwayat dan pengaturan tetap perlu login (riwayat tampil buram dengan tombol Masuk). Lihat "Login dan akses publik". |
 | **Kesehatan** | Panel memperingatkan kalau rekaman berhenti ditulis > 5 menit, HDD tidak ter-mount / hampir penuh, kamera offline, atau deteksi mati. |
 
+## Kamera yang didukung
+
+Sudah diuji langsung:
+
+| Kamera | Yang jalan |
+|---|---|
+| Ezviz CS-H6C | Semua fitur: live, rekam, PTZ, deteksi gerak/orang, dengar suara, bicara ke kamera |
+| V380 (firmware "macro-video") | Live, rekam, PTZ, deteksi gerak/orang. Tanpa suara (RTSP-nya hanya berisi video) |
+
+Kamera lain kemungkinan besar juga bisa, selama:
+
+* **punya RTSP** (wajib untuk live dan rekaman). Kamera yang hanya bisa dibuka
+  lewat aplikasi cloud-nya tidak bisa dipakai;
+* **mengirim H.264**. H.265 tetap bisa, tapi STB harus mengonversinya dan itu
+  berat (lihat "Codec kamera");
+* **punya ONVIF** kalau ingin PTZ. Tanpa ONVIF, live, rekam dan deteksi tetap
+  jalan.
+
+Kamera Hikvision dan Ezviz lain mungkin langsung cocok karena memakai path RTSP
+yang sama (`/Streaming/Channels/101` dan `102`). Merek lain (Dahua, Tapo,
+IMOU, dll.) mungkin bisa dengan mengganti URL RTSP di `go2rtc.yaml`, tapi belum
+diuji. Kalau kamu mencobanya, kabari hasilnya lewat issue.
+
 ## Codec kamera: H.264, bukan H.265
 
 Kamera ini default mengirim H.265 (HEVC). Browser tidak bisa memutarnya, jadi
@@ -176,10 +199,11 @@ umur ≤ 0.5 s.
 
 ## Instalasi
 
-Kebutuhan: Armbian/Debian di STB, HDD ter-mount, kamera Ezviz dengan RTSP aktif.
+Kebutuhan: Armbian/Debian di STB, HDD ter-mount, kamera dengan RTSP aktif
+(lihat "Kamera yang didukung").
 
 ```bash
-git clone https://github.com/<user>/<repo>.git cctv
+git clone https://github.com/ahwanulm/cctv-nvr.git cctv
 cd cctv
 cp .env.example .env
 $EDITOR .env          # isi IP kamera, password RTSP, password panel
