@@ -156,6 +156,16 @@ EVIDENCE_FPS = 2
 EVIDENCE_QUALITY = 6          # ffmpeg -q:v, lower is better
 EVIDENCE_JPEG = os.path.join(OUTDIR, ".latest.jpg")
 EVIDENCE_MAX_AGE = 3.0        # older than this -> fall back to a live snapshot
+# The same evidence frame, already scaled for the person model (person.SIZE)
+# as raw RGB: person.py reads it without starting ffmpeg, which alone costs
+# ~0.55 s per photo on this box (measured 4 Dec) -- the bulk of the ~1 s each
+# checked photo used to take. On tmpfs: 290 kB twice a second has no business
+# on the HDD (NTFS through FUSE), and these copies live for seconds.
+SHM_DIR = os.environ.get("MOTION_SHM_DIR", "/dev/shm")
+EVIDENCE_PPM = os.path.join(SHM_DIR, f"cctv-{CAM['id']}-latest.ppm")
+# JPEG and PPM of one frame are written within milliseconds of each other;
+# further apart than this they are different frames (2 fps = 0.5 s apart).
+PPM_PAIR_SECS = 0.25
 # The "EZVIZ" logo the camera burns into its picture: x, y, w, h as
 # fractions of the frame (measured x 1.6-15 %, y 4-9.6 %, with a margin).
 # Only the Ezviz has it; another camera's corner would be blurred for nothing.
@@ -271,8 +281,12 @@ def ptz_busy():
 _last_notify = 0.0
 
 
-def notify(photo, caption):
-    """Send the evidence photo to Telegram. Never raises, never blocks detection."""
+def notify(photo, caption, data=None):
+    """Send the evidence photo to Telegram. Never raises, never blocks detection.
+
+    `data`: the photo's bytes, for a caller whose file may be gone by the time
+    this thread reads it (the person check's early notification).
+    """
     global _last_notify
     if not (TG_TOKEN and TG_CHAT) or os.path.exists(NOTIFY_PAUSE_FILE):
         return
@@ -281,8 +295,10 @@ def notify(photo, caption):
         return
     _last_notify = now
     try:
-        with open(photo, "rb") as fh:
-            img = fh.read()
+        img = data
+        if img is None:
+            with open(photo, "rb") as fh:
+                img = fh.read()
         if cams.rotation(CAM) == 180:
             # mounted upside down: the photo on disk stays as the stream is
             # (the panel turns it), Telegram gets it the right way up
@@ -350,6 +366,28 @@ def trim_events(force=False):
             pass
 
 
+def ppm_of(path):
+    """Where the model-ready copy of evidence photo `path` lives (tmpfs)."""
+    return os.path.join(SHM_DIR, f"cctv-{CAM['id']}-"
+                        + os.path.splitext(os.path.basename(path))[0] + ".ppm")
+
+
+def drop_photo(path):
+    """Remove an evidence photo and its model-ready copy, if any."""
+    for p in (path, ppm_of(path)):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def model_input(path):
+    """What person.detect should read for `path`: the PPM copy when it exists
+    (no ffmpeg), else the JPEG itself (e.g. a go2rtc snapshot)."""
+    p = ppm_of(path)
+    return p if os.path.isfile(p) else path
+
+
 def grab_snapshot(path):
     """Put an evidence JPEG at `path` as fast as possible.
 
@@ -359,10 +397,17 @@ def grab_snapshot(path):
     """
     # 1. the pre-decoded ring frame
     try:
-        age = time.time() - os.path.getmtime(EVIDENCE_JPEG)
+        mt = os.path.getmtime(EVIDENCE_JPEG)
+        age = time.time() - mt
         if age <= EVIDENCE_MAX_AGE:
             shutil.copyfile(EVIDENCE_JPEG, path)
             if os.path.getsize(path) > 1000:
+                # its model-ready twin, if it is the very same frame
+                try:
+                    if abs(os.path.getmtime(EVIDENCE_PPM) - mt) <= PPM_PAIR_SECS:
+                        shutil.copyfile(EVIDENCE_PPM, ppm_of(path))
+                except OSError:
+                    pass
                 return True
             log(f"ring frame terlalu kecil ({os.path.getsize(path)} B)")
         else:
@@ -476,19 +521,30 @@ class Detector:
         # relay saw it after 0.6-1.0 s. Frame-threaded decoding (the default,
         # one frame per thread) and input probing were the difference, and a
         # single thread is plenty for 768x432 at 10 fps.
+        graph = (f"[0:v]split=2[d][e];[d]scale={W}:{H},format=gray,fps={FPS}[g];"
+                 + (f"[e]fps={EVIDENCE_FPS},split[e0][e1];"
+                    # blur the camera's burned-in EZVIZ logo in evidence photos
+                    # (no ONVIF switch for it; cheap at 2 fps)
+                    f"[e1]crop=w=iw*{LOGO[2]}:h=ih*{LOGO[3]}:x=iw*{LOGO[0]}:y=ih*{LOGO[1]},"
+                    f"boxblur=8:1[lb];[e0][lb]overlay=x=W*{LOGO[0]}:y=H*{LOGO[1]}[ev]"
+                    if HIDE_LOGO else f"[e]fps={EVIDENCE_FPS}[ev]"))
+        ppm_out = []
+        if person is not None:
+            # the same frame again, scaled for the model (EVIDENCE_PPM);
+            # written atomically so person.py never reads half a file
+            graph += (f";[ev]split[j][jp];[jp]scale={person.SIZE}:{person.SIZE}:"
+                      "force_original_aspect_ratio=decrease:flags=bilinear,format=rgb24[p]")
+            ppm_out = ["-map", "[p]", "-f", "image2", "-c:v", "ppm", "-update", "1",
+                       "-atomic_writing", "1", EVIDENCE_PPM]
+        else:
+            graph += ";[ev]null[j]"
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                "-rtsp_transport", "tcp", "-fflags", "nobuffer",
                "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0",
                "-threads", "1", "-i", RTSP, "-an",
-               "-filter_complex",
-               f"[0:v]split=2[d][e];[d]scale={W}:{H},format=gray,fps={FPS}[g];"
-               + (f"[e]fps={EVIDENCE_FPS},split[e0][e1];"
-                  # blur the camera's burned-in EZVIZ logo in evidence photos
-                  # (no ONVIF switch for it; cheap at 2 fps)
-                  f"[e1]crop=w=iw*{LOGO[2]}:h=ih*{LOGO[3]}:x=iw*{LOGO[0]}:y=ih*{LOGO[1]},"
-                  f"boxblur=8:1[lb];[e0][lb]overlay=x=W*{LOGO[0]}:y=H*{LOGO[1]}[j]"
-                  if HIDE_LOGO else f"[e]fps={EVIDENCE_FPS}[j]"),
+               "-filter_complex", graph,
                "-map", "[g]", "-f", "rawvideo", "pipe:1",
+               *ppm_out,
                "-map", "[j]", "-q:v", str(EVIDENCE_QUALITY),
                "-f", "image2", "-update", "1", EVIDENCE_JPEG]
         # stderr MUST NOT be a pipe nobody reads. This camera emits a steady
@@ -708,24 +764,26 @@ class Detector:
         try:
             self._save_evidence_inner(now, reason, cand, t0)
         finally:
-            try:
-                if os.path.exists(cand):
-                    os.unlink(cand)
-            except OSError:
-                pass
+            drop_photo(cand)
 
-    def _person_check(self, cand, t0):
-        """Is there a person? Returns (score, boxes); may replace `cand`.
+    def _person_check(self, cand, t0, caption=None):
+        """Is there a person? Returns (score, boxes, notified); may replace `cand`.
 
         The photo at the trigger often shows someone only entering the frame
         (an arm, legs at the edge), so up to PERSON_FRAMES photos are checked,
         ~1 s apart, and the best one becomes the evidence photo. Stops early
         once a frame is unambiguous.
+
+        The notification goes out with the FIRST photo that shows a person,
+        not after all of them: the remaining checks only pick a better photo
+        for the event list, and waiting for them held the message back by
+        ~2-3 s (4 Dec log: 3-5 s from trigger to saved event).
         """
         if person is None:
-            return None, []
+            return None, [], False
         best, best_boxes, best_path = -1.0, [], cand
         extra = []
+        notified = False
         try:
             for k in range(PERSON_FRAMES):
                 path = cand
@@ -738,33 +796,41 @@ class Detector:
                         break
                     extra.append(path)
                 with _person_lock:
-                    found = person.detect(path)
+                    found = person.detect(model_input(path))
                 score = found[0]["score"] if found else 0.0
                 if score >= person.CONF and best < person.CONF:
                     # wake the PTZ tracker now, not after the remaining
                     # photos (~2 s later); it re-detects on fresh frames
                     signal_person([{"box": f["box"], "score": f["score"]} for f in found[:5]])
+                    if caption:
+                        with open(path, "rb") as fh:      # read now: `path` goes away
+                            data = fh.read()
+                        threading.Thread(target=notify, args=(path, caption),
+                                         kwargs={"data": data}, daemon=True).start()
+                        notified = True
+                        log(f"orang terlihat {time.time() - t0:.1f}s setelah pemicu "
+                            f"(foto {k + 1}, skor {score}) -> notifikasi")
                 if score > best:
                     best, best_boxes, best_path = score, found, path
                 if best >= PERSON_SURE:
                     break
+            if best_path != cand:
+                os.replace(best_path, cand)
         except Exception as e:
             log(f"deteksi orang gagal: {str(e)[:120]}")
-            return None, []
-        if best_path != cand:
-            os.replace(best_path, cand)
-        for p in extra:
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-        return round(max(best, 0.0), 3), best_boxes
+            return None, [], notified
+        finally:
+            for p in extra:
+                drop_photo(p)
+        return round(max(best, 0.0), 3), best_boxes, notified
 
     def _save_evidence_inner(self, now, reason, cand, t0):
         if not grab_snapshot(cand):
             return
         snap_ms = (time.time() - t0) * 1000
-        pscore, pboxes = self._person_check(cand, t0)
+        when = datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S")
+        pscore, pboxes, notified = self._person_check(
+            cand, t0, f"{CAM_LABEL}Orang terdeteksi {when}")
 
         # Serialise: this reads and writes self.last_good.
         with self.evidence_lock:
@@ -808,7 +874,8 @@ class Detector:
             self.last_good = path
         is_person = pscore is not None and pscore >= person.CONF
         if is_person:
-            notify(path, f"{CAM_LABEL}Orang terdeteksi {ev['time']}")
+            if not notified:        # already sent from _person_check otherwise
+                notify(path, f"{CAM_LABEL}Orang terdeteksi {ev['time']}")
         elif NOTIFY_ON == "all" or pscore is None:
             notify(path, f"{CAM_LABEL}Gerakan terdeteksi {ev['time']}")
 

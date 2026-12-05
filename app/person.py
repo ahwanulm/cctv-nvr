@@ -90,11 +90,20 @@ def _load(path):
     cost 1.07 s per photo against 0.32 s for the model itself (measured).
     Boxes are normalised by the content size, so the original size is not
     needed either.
+
+    A ``.ppm`` path is read as it is, with no ffmpeg at all: motion.py's own
+    decoder writes each evidence frame already scaled to fit SIZE. Merely
+    starting ffmpeg costs ~0.55 s on this S905X (measured 4 Dec, more than the
+    model), and one event checks up to three photos.
     """
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-frames:v", "1",
-                          "-vf", f"scale={SIZE}:{SIZE}:force_original_aspect_ratio=decrease:flags=bilinear",
-                          "-pix_fmt", "rgb24", "-f", "image2pipe", "-c:v", "ppm", "-"],
-                         capture_output=True, timeout=15).stdout
+    if path.endswith(".ppm"):
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    else:
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-frames:v", "1",
+                              "-vf", f"scale={SIZE}:{SIZE}:force_original_aspect_ratio=decrease:flags=bilinear",
+                              "-pix_fmt", "rgb24", "-f", "image2pipe", "-c:v", "ppm", "-"],
+                             capture_output=True, timeout=15).stdout
     # P6\n<w> <h>\n<max>\n<data>
     parts = raw.split(b"\n", 3)
     if len(parts) < 4 or parts[0] != b"P6":
