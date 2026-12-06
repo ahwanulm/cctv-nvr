@@ -361,7 +361,10 @@ kanan N) sebelum memutar balik catatannya.
 ## Dengar suara kamera
 
 H6C mengirim audio mikrofonnya (AAC 16 kHz) di kedua stream RTSP-nya. Stream
-untuk browser dulu `#video=copy` saja; sekarang `#video=copy#audio=copy`, tapi
+untuk browser punya dua sumber: video lewat relay ffmpeg (`#video=copy`) dan
+audio langsung dari restream go2rtc sendiri (`rtsp://127.0.0.1:8554/h6c_sub?audio`).
+Dulu satu ffmpeg membawa keduanya (`#video=copy#audio=copy`), dan itu membuat
+live tertinggal ±10 detik (lihat jebakan "Live H6C tertinggal 10 detik").
 go2rtc hanya mengirim track yang **diminta** penonton. Panel meminta codec
 audio (`mp4a.40.2`) hanya setelah tombol speaker ditekan, jadi live yang
 dibisukan tetap stream video saja, persis seperti sebelumnya. Konsumen lain
@@ -868,6 +871,21 @@ Dikumpulkan di sini supaya tidak terulang.
     Tekanan turun yang tidak menggeser gambar menandai **lantai tilt**;
     gerakan turun berikutnya hanya dicatat sampai lantai itu (terukur: turun
     1,6 detik setelah sudah kembali → dipotong ke 0 ms; tilt bersih 0).
+
+41. **Live H6C tertinggal 10 detik, V380 tidak: audio di relay ffmpeg.**
+    Kelancaran stream dan waktu ke gambar pertama sama dengan V380, tetapi
+    jam OSD kamera membongkarnya (6 Des, frame diambil pada detik dinding
+    yang sama): `h6c_sub` 19:36:40, relay `h6c_mse`/`h6c_hd` 19:36:29.
+    Relay itu satu ffmpeg yang menyalin video **dan** audio
+    (`#video=copy#audio=copy`); muxer ffmpeg menahan video sampai bisa
+    diselang-seling dengan audio, paling lama `max_interleave_delta` =
+    10 detik. Setelah timestamp kedua track melenceng (reconnect kamera),
+    video tertahan sampai batas itu, dan karena `cctv-warm@` menjaga relay
+    tetap hidup, jeda itu tidak pernah ter-reset (relay sudah jalan 28 jam).
+    ffmpeg baru dengan argumen yang sama hanya ±1 detik di belakang. Kini
+    ffmpeg hanya membawa video (`-an`) dan audio jadi sumber kedua stream
+    yang sama (`rtsp://127.0.0.1:8554/h6c_sub?audio`), tanpa muxer bersama.
+    V380 tidak kena karena tidak lewat relay ffmpeg.
 
 ## Tombol "Depan" (reset PTZ)
 

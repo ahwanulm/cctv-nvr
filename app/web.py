@@ -1124,7 +1124,7 @@ def listen_info(cam):
 
     The panel's "Dengar" asks go2rtc for an audio codec; this says whether
     there is one to get. The H6C's mic comes through h6c_hd / h6c_mse
-    (#audio=copy in go2rtc.yaml); the V380 puts no audio in its RTSP at all
+    (their second, ?audio source in go2rtc.yaml); the V380 puts no audio in its RTSP at all
     (DESCRIBE: one video track), though its ONVIF lists an AAC encoder.
     go2rtc lists a stream's tracks only while it runs, hence None.
     """
