@@ -37,8 +37,9 @@ ssh "${SSH_OPTS[@]}" "$HOST" \
 
 log "copying files"
 scp "${SSH_OPTS[@]}" "$REPO_DIR"/app/*.py "$REPO_DIR"/app/*.sh \
-    "$REPO_DIR"/app/panel.html "$REPO_DIR"/app/sw.js "$REPO_DIR"/app/manifest.webmanifest \
+    "$REPO_DIR"/app/panel.html "$REPO_DIR"/app/lab3d.html "$REPO_DIR"/app/sw.js "$REPO_DIR"/app/manifest.webmanifest \
     "$REPO_DIR"/app/icon-*.png "$HOST:$DEST/" >/dev/null
+scp -r "${SSH_OPTS[@]}" "$REPO_DIR"/app/three "$HOST:$DEST/" >/dev/null   # three.js for /lab3d
 
 if [[ -n "${HDD_MOUNT:-}" ]]; then
   log "writing $DEST/cctv.env (HDD_MOUNT=$HDD_MOUNT)"

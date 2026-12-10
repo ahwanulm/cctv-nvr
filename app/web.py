@@ -988,6 +988,19 @@ PWA_FILES = {
     "/icon-maskable-512.png": ("icon-maskable-512.png", "image/png"),
 }
 _panel_cache = {"mtime": None, "html": ""}
+# Lab 3D: a 3D model of the house that shows the cameras, recorder and HDD live
+# (app/lab3d.html). three.js r170 (MIT) is kept in app/three/ so it works on the
+# LAN without internet.
+LAB3D_FILE = os.path.join(APP_DIR, "lab3d.html")
+THREE_DIR = os.path.join(APP_DIR, "three")
+
+
+def lab3d_html():
+    try:
+        with open(LAB3D_FILE, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return "<!doctype html><title>Lab 3D</title><p>lab3d.html tidak ditemukan</p>"
 
 
 def panel_html():
@@ -1745,6 +1758,22 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/auth/ws":
             return self._ws_auth()
+
+        # three.js for the Lab 3D page: plain library code, served without the
+        # login like the PWA files above.
+        if path.startswith("/three/"):
+            full = safe_join(THREE_DIR, path[len("/three/"):])
+            if not full or not (full.endswith(".js") or full.endswith("LICENSE")):
+                return self._send(404, json.dumps({"error": "not found"}))
+            return self._serve_file(full, "text/javascript; charset=utf-8" if full.endswith(".js")
+                                    else "text/plain; charset=utf-8")
+
+        if path == "/lab3d":
+            # The 3D page reads /api/status itself (gated like everything
+            # else); without any login it goes to the login page and back.
+            if self._role() is None:
+                return self._send(303, b"", extra={"Location": "/login?next=/lab3d"})
+            return self._send(200, lab3d_html(), "text/html; charset=utf-8")
 
         if path == "/":
             # The panel page holds no data, only code: without a login it
