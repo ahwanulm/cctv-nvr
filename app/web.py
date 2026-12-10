@@ -1769,10 +1769,10 @@ class Handler(BaseHTTPRequestHandler):
                                     else "text/plain; charset=utf-8")
 
         if path == "/lab3d":
-            # The 3D page shows the house plan and where every camera looks
-            # (and where it does not), so it is for the owner only, even when
-            # "lihat tanpa login" is on: anyone else goes to the login and back.
-            if self._role() != "admin":
+            # Same rule as the panel: with "lihat tanpa login" on, a guest
+            # opens it straight away (and /api/status gives a guest only
+            # online/offline); otherwise it goes to the login and back.
+            if self._role() is None:
                 return self._send(303, b"", extra={"Location": "/login?next=/lab3d"})
             return self._send(200, lab3d_html(), "text/html; charset=utf-8")
 

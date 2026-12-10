@@ -85,6 +85,11 @@ body.touring .side,body.touring .log{display:none}
   padding:5px 8px;border-radius:999px;transform:translateY(-6px)}
 .label.alert{background:#B45309}
 .label.bad{background:#991B1B}
+.pov{position:fixed;inset:0;z-index:3;pointer-events:none;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.pov img{width:100vw;height:auto;flex:none;opacity:.5}
+.povbar{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);z-index:6;display:flex;gap:6px;align-items:center;padding:8px 10px;flex-wrap:wrap;justify-content:center;max-width:calc(100vw - 24px)}
+.povbar .val{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;display:flex;align-items:center;gap:6px}
+body.pov-on .side,body.pov-on .log{display:none}
 .label.room{background:rgba(255,255,255,.88);color:#3b4049;border:1px solid rgba(17,19,22,.08);font-weight:700;letter-spacing:.02em}
 
 @media (max-width:760px){
@@ -125,6 +130,22 @@ body.touring .side,body.touring .log{display:none}
 </div>
 
 <aside class="side card" id="side"></aside>
+
+<!-- "Lihat dari kamera": the real picture laid over the 3D view from the lens -->
+<div class="pov" id="pov" hidden><img id="povImg" alt=""></div>
+<div class="povbar card" id="povBar" hidden>
+  <b id="povName"></b>
+  <label class="val">Foto asli <input type="range" id="povOpacity" min="0" max="100" value="50"></label>
+  <button class="btn" data-pov="yaw:1" title="putar ke kiri">◀</button>
+  <button class="btn" data-pov="yaw:-1" title="putar ke kanan">▶</button>
+  <button class="btn" data-pov="tilt:-1" title="naik">▲</button>
+  <button class="btn" data-pov="tilt:1" title="turun">▼</button>
+  <button class="btn" data-pov="fov:-1">Zoom +</button>
+  <button class="btn" data-pov="fov:1">Zoom −</button>
+  <button class="btn" data-pov="reset">Reset</button>
+  <span class="val" id="povVals"></span>
+  <button class="btn primary" id="povExit">Keluar</button>
+</div>
 
 <section class="log card" aria-label="Kejadian">
   <h3>Kejadian</h3>
@@ -314,6 +335,11 @@ const S = {
                 seen: false, lastSeen: -99, delta: 0, dist: 5, returning: false })),
 };
 const camById = id => S.cams.find(c => c.id === id);
+// Calibration from "Lihat dari kamera" (yaw, tilt, field of view), kept per browser.
+for (const c of S.cams) {
+  c.def = { baseYaw: c.baseYaw, tilt: c.tilt, fov: c.fov };
+  try { Object.assign(c, JSON.parse(localStorage.getItem('lab3d.cal.' + c.id)) || {}); } catch {}
+}
 // On its own hostname (conf/nginx-lab3d.conf) the panel is not served: point "← Panel" at the panel's host.
 if (/^simulasi\./.test(location.hostname)) $('#panelLink').href = `${location.protocol}//${location.hostname.replace(/^simulasi\./, 'cctv.')}/`;
 
@@ -1714,6 +1740,10 @@ function drawTile(c, x, y, w, h) {
     mg.fillText('Kamera offline', x + 16, y + h / 2 - 4);
     mg.fillStyle = '#9aa1ab'; mg.font = '500 12px "Plus Jakarta Sans",sans-serif';
     mg.fillText(`sejak ${c.since} · ${c.reason}`, x + 16, y + h / 2 + 16);
+  } else if (c.snap && now() - c.snapAt < 15) {
+    // the camera's newest frame from the box, cropped to fill the tile
+    const iw = c.snap.naturalWidth, ih = c.snap.naturalHeight, k = Math.max(w / iw, h / ih);
+    mg.drawImage(c.snap, x + (w - iw * k) / 2, y + (h - ih * k) / 2, iw * k, ih * k);
   } else {
     const v = c.view, hz = y + h * 0.5;
     let gr = mg.createLinearGradient(0, y, 0, hz); gr.addColorStop(0, v.top[0]); gr.addColorStop(1, v.top[1]);
@@ -1777,6 +1807,7 @@ function drawTV(t) {
 /* ------------------------------------------------------------------- HUD */
 const setHTML = (el, h) => { if (el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; } };
 function renderChips() {
+  $('#cRec').hidden = $('#cHdd').hidden = !!S.guest;
   const on = S.cams.filter(c => c.online).length;
   setHTML($('#cNet'), `<span class="dot ${S.net ? '' : 'bad blink'}"></span>${S.net ? 'XL Home online' : 'Internet putus'}`);
   setHTML($('#cCams'), `<span class="dot ${on === S.cams.length ? '' : 'bad blink'}"></span>Kamera ${on}/${S.cams.length} online`);
@@ -1810,6 +1841,7 @@ function renderSide() {
       </div>
       <div class="actions">
         <button class="btn ${S.focusCam === c.id ? 'on' : ''}" data-act="focus">Tampilkan di monitor</button>
+        <button class="btn" data-act="pov">Lihat dari kamera</button>
         <button class="btn ${c.online ? 'danger' : ''}" data-act="power">${c.online ? 'Simulasikan offline' : 'Nyalakan lagi'}</button>
       </div>
       <div class="hint">Tekan-tahan ◀ ▶ untuk memutar. Menekan tombol menjeda "Ikuti orang" 10 detik.</div>`;
@@ -1866,12 +1898,10 @@ function renderSide() {
       ${row('Internet XL Home', status(S.net, 'online', 'terputus'))}
       ${row('Listrik PLN', status(S.power, 'menyala', 'padam'))}
       ${S.cams.map(cc => row(cc.name, status(cc.online, 'online', 'offline'))).join('')}
-      ${row('Recorder', status(S.recorder, 'merekam', 'berhenti'))}
-      ${row('HDD', status(S.disk.mounted, 'sisa ' + S.disk.free_gb.toFixed(0) + ' GB', 'tidak ter-mount'))}
-      ${S.disk.mounted ? diskMeter() : ''}
+      ${S.guest ? row('Rekaman & HDD', 'perlu login') : row('Recorder', status(S.recorder, 'merekam', 'berhenti')) + row('HDD', status(S.disk.mounted, 'sisa ' + S.disk.free_gb.toFixed(0) + ' GB', 'tidak ter-mount')) + (S.disk.mounted ? diskMeter() : '')}
       <div class="hint">Ungu = internet, biru = video kamera, hijau = tayangan panel, oranye = rekaman ke HDD.</div>`;
   }
-  el.innerHTML = h;
+  if (el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; }   // rebuild only on change: buttons stay clickable
   updateSide();
 }
 function updateSide() {
@@ -1895,6 +1925,7 @@ $('#side').addEventListener('click', e => {
   if (a === 'home' && c) { c.pan = 0; S.followPauseUntil = now() + 10; }
   if (a === 'power' && c) setOnline(c, !c.online);
   if (a === 'focus' && c) S.focusCam = S.focusCam === c.id ? null : c.id;
+  if (a === 'pov' && c) return enterPov(c);
   if (a === 'grid') S.focusCam = null;
   if (a === 'rec') { S.recorder = !S.recorder; logEvent(S.recorder ? 'Recorder dijalankan' : 'Recorder berhenti: rekaman tidak ditulis', S.recorder ? 'online' : 'offline'); }
   if (a === 'mount') { S.disk.mounted = !S.disk.mounted; logEvent(S.disk.mounted ? 'HDD ter-mount lagi' : 'HDD tidak ter-mount', S.disk.mounted ? 'online' : 'offline'); }
@@ -2037,14 +2068,96 @@ async function pollApi() {
     for (const x of j.cameras || []) { const c = camById(x.id); if (c) setOnline(c, !!x.camera, x.since, x.reason); }
     if (j.disk) S.disk = { ...S.disk, ...j.disk };
     if ('recorder' in j) S.recorder = !!j.recorder;
-    chip.innerHTML = '<span class="dot"></span>Data box (live)';
+    S.guest = !!j.guest;   // a guest gets online/offline only, no recorder or HDD
+    chip.innerHTML = S.guest ? '<span class="dot"></span>Data box (live · tamu)' : '<span class="dot"></span>Data box (live)';
   } catch {
     chip.innerHTML = '<span class="dot bad"></span>API tidak terjangkau';
   }
   renderChips(); renderSide();
 }
 if (SRC === 'api') { pollApi(); setInterval(pollApi, 5000); }
-else setInterval(() => { if (S.recorder && S.disk.mounted && anyOnline()) S.disk.free_gb -= 0.004; }, 1000);
+
+/* ---- real pictures: each camera's newest frame (motion/.latest.jpg, ~2 per second on the box) */
+let pov = null;
+async function fetchSnap(c) {
+  c.snapBusy = true;
+  try {
+    const r = await fetch(`/motion/.latest.jpg?cam=${encodeURIComponent(c.id)}&t=${Date.now()}`,
+      { credentials: 'same-origin', cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    const url = URL.createObjectURL(await r.blob());
+    const img = new Image();
+    await new Promise((ok, no) => { img.onload = ok; img.onerror = no; img.src = url; });
+    const old = c.snapUrl;
+    c.snap = img; c.snapUrl = url; c.snapAt = now();
+    if (pov && pov.c === c) { $('#povImg').src = url; $('#pov').hidden = false; }
+    if (old) URL.revokeObjectURL(old);
+  } catch { /* camera offline or no picture yet: the tile keeps its placeholder */ }
+  finally { c.snapBusy = false; }
+}
+if (SRC === 'api') setInterval(() => {
+  if (document.hidden) return;
+  for (const c of S.cams) if (!c.snapBusy && c.online) fetchSnap(c);
+}, 1000);
+
+/* ---- "Lihat dari kamera": the 3D view from the lens, the real picture on top, to check the placement */
+const _pv = new THREE.Vector3(), _pf = new THREE.Vector3(), _pq = new THREE.Quaternion();
+const deg = r => Math.round(r * 180 / Math.PI);
+function povVals() {
+  const c = pov.c;
+  $('#povVals').textContent = `arah ${deg(c.baseYaw)}° · miring ${deg(c.tilt)}° · sudut ${deg(c.fov)}°` +
+    (c.snap ? '' : ' · foto asli hanya ada saat dibuka di box');
+}
+function enterPov(c) {
+  if (tour) return;
+  pov = { c, saved: { pos: camera.position.clone(), target: controls.target.clone(), fov: camera.fov } };
+  tween = null; controls.enabled = false;
+  coneMats[c.id].visible = false;
+  document.body.classList.add('pov-on');
+  $('#povName').textContent = c.name;
+  $('#povImg').src = c.snapUrl || '';
+  $('#pov').hidden = !c.snapUrl;
+  $('#povBar').hidden = false;
+  povVals();
+}
+function exitPov() {
+  if (!pov) return;
+  coneMats[pov.c.id].visible = true;
+  camera.position.copy(pov.saved.pos); controls.target.copy(pov.saved.target);
+  camera.fov = pov.saved.fov; camera.updateProjectionMatrix();
+  controls.enabled = true; pov = null;
+  document.body.classList.remove('pov-on');
+  $('#pov').hidden = true; $('#povBar').hidden = true;
+}
+function updatePov() {
+  const c = pov.c;
+  c.obj.tilt.updateWorldMatrix(true, false);
+  c.obj.tilt.getWorldQuaternion(_pq);
+  _pf.set(0, 0, 1).applyQuaternion(_pq);
+  _pv.set(0, 0, 0.13).applyMatrix4(c.obj.tilt.matrixWorld);          // just in front of the lens
+  camera.position.copy(_pv);
+  controls.target.copy(_pv).addScaledVector(_pf, 5);
+  // the camera's horizontal field of view across the window width, like the picture (100vw)
+  camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(c.fov / 2) * innerHeight / innerWidth));
+  camera.updateProjectionMatrix();
+}
+$('#povExit').onclick = exitPov;
+addEventListener('keydown', e => { if (e.key === 'Escape') exitPov(); });
+$('#povOpacity').oninput = e => { $('#povImg').style.opacity = e.target.value / 100; };
+$('#povBar').addEventListener('click', e => {
+  const b = e.target.closest('[data-pov]'); if (!b || !pov) return;
+  const c = pov.c, [k, d] = b.dataset.pov.split(':'), step = Math.PI / 180;
+  if (k === 'yaw') c.baseYaw += +d * step;
+  if (k === 'tilt') c.tilt = clamp(c.tilt + +d * step, -0.6, 1.4);
+  if (k === 'fov') c.fov = clamp(c.fov + +d * 2 * step, 0.4, 2.2);
+  if (k === 'reset') Object.assign(c, c.def);
+  try {
+    if (k === 'reset') localStorage.removeItem('lab3d.cal.' + c.id);
+    else localStorage.setItem('lab3d.cal.' + c.id, JSON.stringify({ baseYaw: c.baseYaw, tilt: c.tilt, fov: c.fov }));
+  } catch {}
+  povVals();
+});
+if (SRC !== 'api') setInterval(() => { if (S.recorder && S.disk.mounted && anyOnline()) S.disk.free_gb -= 0.004; }, 1000);
 
 /* ------------------------------------------------------------------ loop */
 addEventListener('resize', () => {
@@ -2062,6 +2175,7 @@ renderer.setAnimationLoop(() => {
     controls.target.lerpVectors(tween.t0, tween.t1, k);
     if (k >= 1) tween = null;
   }
+  if (pov) updatePov();
   controls.update();
   const cut = S.wallCut && camera.position.distanceTo(controls.target) > 8;
   WALL_CUT.constant = cut ? 1.3 : 100;
@@ -2089,6 +2203,9 @@ applyTheme();
 renderChips(); renderSide();
 let toured = false; try { toured = localStorage.getItem('lab3d.toured.v2') === '1'; } catch {}
 if (!toured) startTour();
+// direct link to one camera's view, e.g. /lab3d#pov=h6c
+const povParam = new URLSearchParams(location.hash.slice(1)).get('pov');
+if (povParam && camById(povParam) && !tour) { S.selected = povParam; renderSide(); enterPov(camById(povParam)); }
 </script>
 </body>
 </html>
