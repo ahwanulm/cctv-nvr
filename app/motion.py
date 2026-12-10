@@ -557,7 +557,8 @@ class Detector:
         self.prev = None
         self.last_frame = time.time()
         self.warmup_left = WARMUP_FRAMES
-        log(f"decoder started (pid {self.proc.pid}) {W}x{H}@{FPS}fps + bukti {EVIDENCE_FPS} fps")
+        if not getattr(self, "quiet", False):
+            log(f"decoder started (pid {self.proc.pid}) {W}x{H}@{FPS}fps + bukti {EVIDENCE_FPS} fps")
         # Stall watchdog. read() blocks while ffmpeg is alive but silent (the
         # camera relay can hang without closing), so the old in-loop check
         # could never run -- and it compared last_frame with the time it had
@@ -948,12 +949,23 @@ class Detector:
         if self.last_good:
             log(f"frame pembanding: {os.path.basename(self.last_good)}")
         self.ring_start()
+        # A camera that is down ends every decoder with 0 frames within ~2 s.
+        # Reconnecting every second logged two lines each time (and made
+        # go2rtc log a dial error each time): it now backs off to 30 s and
+        # says so once per 10 min. Any frame resets it.
+        empty, next_report = 0, 0.0
         while True:
             try:
                 why = self.run_once()
                 self.stop()
-                log(f"decoder berhenti ({why}) setelah {self.frames} frame, "
-                    f"menyambung ulang")
+                empty = empty + 1 if self.frames == 0 else 0
+                now = time.time()
+                if empty <= 1 or now >= next_report:
+                    log(f"decoder berhenti ({why}) setelah {self.frames} frame, "
+                        f"menyambung ulang" + (f" ({empty}x tanpa gambar)" if empty > 1 else ""))
+                    if empty:
+                        next_report = now + 600
+                self.quiet = empty > 1
             except Exception as e:
                 log(f"decoder error: {str(e)[:140]}")
                 self.stop()
@@ -966,7 +978,7 @@ class Detector:
                 except Exception as e:
                     log(f"ring restart gagal: {str(e)[:120]}")
             self.frames = 0
-            time.sleep(1)
+            time.sleep(1 if empty <= 1 else min(30, 2 ** (empty - 1)))
 
 
 def main():

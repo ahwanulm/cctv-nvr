@@ -42,6 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cams  # noqa: E402
+import health  # noqa: E402
 
 GO2RTC = os.environ.get("GO2RTC_URL", "http://127.0.0.1:1984")
 HLS_BASE = GO2RTC + "/api"
@@ -1251,21 +1252,40 @@ def public_cam(c, guest=False):
             "sd_label": c.get("sd_label") or "", "hd_label": c.get("hd_label") or ""}
 
 
+def cam_online(cams_list, streams):
+    """Per camera: {"id", "name", "camera", "since", "reason"} for the panel.
+
+    "camera" used to be ``bool(streams.get(name))``, true for every stream in
+    go2rtc.yaml whether or not its camera answered: the V380 showed "online"
+    for two days without a picture. health.check() asks whether go2rtc is
+    really connected or the recording is fresh; the recorder's watchdog adds
+    since when it is down and why (health.json).
+    """
+    hs = health.load_state()
+    now = time.time()
+    out = []
+    for c in cams_list:
+        on = health.check(c, streams, now)["online"]
+        d = {"id": c["id"], "name": c["name"], "camera": on}
+        h = hs.get(c["id"]) or {}
+        if not on and h.get("online") is False:
+            d["since"] = health.fmt_time(h.get("since"), now)
+            d["reason"] = h.get("reason") or ""
+        out.append(d)
+    return out
+
+
 def cam_status(cam, streams):
     """Is this camera's recording still being written?"""
     today = datetime.date.today()
     today_files = _day_files(cam, today.isoformat())
     # "recorder: active" only says the python process runs. What the viewer
     # needs to know is whether segments are still being written: the age of
-    # the newest file says that.
-    newest = 0.0
-    for p in today_files or _day_files(cam, (today - datetime.timedelta(days=1)).isoformat()):
-        try:
-            newest = max(newest, os.path.getmtime(p))
-        except OSError:
-            pass
-    return {"camera": bool(streams.get(cam["streams"]["main"])),
-            "files_today": len(today_files),
+    # the newest file says that -- the newest of ANY day: looking only at
+    # today and yesterday left a camera down for two days with no age at all,
+    # and so with no "rekaman berhenti" warning.
+    newest = health.newest_recording(cam)
+    return {"files_today": len(today_files),
             "last_write_age": round(time.time() - newest) if newest else None}
 
 
@@ -1764,23 +1784,28 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/status" and guest:
             streams = go2rtc_streams()
+            # a guest sees online/offline only, not the reason (it names the
+            # camera's LAN address)
+            cl = [{k: c[k] for k in ("id", "name", "camera")}
+                  for c in cam_online(CAMS, streams)]
             return self._send(200, json.dumps({
                 "guest": True, "cam": cam["id"],
                 "now": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "camera": bool(streams.get(cam["streams"]["main"])),
-                "cameras": [{"id": c["id"], "name": c["name"],
-                             "camera": bool(streams.get(c["streams"]["main"]))} for c in CAMS],
+                "camera": next((c["camera"] for c in cl if c["id"] == cam["id"]), True),
+                "cameras": cl,
             }))
 
         if path == "/api/status":
             streams = go2rtc_streams()
             rec_active = unit_active("cctv-recorder")
             st = cam_status(cam, streams)
-            others = [{"id": c["id"], "name": c["name"],
-                       "camera": bool(streams.get(c["streams"]["main"]))}
-                      for c in CAMS]
+            others = cam_online(CAMS, streams)
+            mine = next((c for c in others if c["id"] == cam["id"]), {"camera": True})
             return self._send(200, json.dumps({
                 **st,
+                "camera": mine["camera"],
+                "offline_since": mine.get("since"),
+                "offline_reason": mine.get("reason"),
                 "cam": cam["id"],
                 # The box's own clock and date: the panel draws "now" and picks
                 # "today" from this, not from the viewer's device, which may be

@@ -35,6 +35,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cams  # noqa: E402
+import health  # noqa: E402
 
 _HDD = os.environ.get("HDD_MOUNT", "/mnt/hdd")
 CAMS = cams.load()
@@ -226,9 +227,21 @@ def wait_for_clock(limit=90):
 _procs = {}
 _stopping = threading.Event()
 
+# A camera that is down made ffmpeg fail within a second, every 5 s, with
+# five log lines each time: ~90 % of the box's 20 MB volatile journal in an
+# hour, which pushed out everything older than ~3 hours -- including when
+# and how the V380 went down. A failing stream now backs off 5 -> 10 -> 20
+# -> 30 s and says so once, then once per REPORT_SECS.
+RETRY_MAX = 30
+REPORT_SECS = 600
+HEALTHY_RUN = 60        # an ffmpeg that ran this long was a working stream
+
 
 def record(name, rtsp, root):
     """Keep one segmenting ffmpeg alive for one stream."""
+    fails = 0               # consecutive short runs
+    streak_since = 0.0
+    next_report = 0.0
     while not _stopping.is_set():
         ensure_space()
         day_dir = os.path.join(root, datetime.date.today().isoformat())
@@ -249,29 +262,146 @@ def record(name, rtsp, root):
             "-movflags", "+faststart",
             pattern,
         ]
-        log(f"[{name}] starting recorder: " + " ".join(cmd))
+        if not fails:
+            log(f"[{name}] starting recorder: " + " ".join(cmd))
         started = time.time()
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, bufsize=1)
         _procs[name] = proc
+        last_err = ""
         # Reading the log is also what keeps ffmpeg from blocking on a full
         # pipe, including while it writes its trailer at shutdown.
         for line in proc.stdout:
             line = line.rstrip()
             if line and not any(n in line for n in NOISE):
-                log(f"[{name}] ffmpeg: " + line[:300])
+                last_err = line
+                # inside a failure streak the same "404 Not Found" comes
+                # every retry; it goes into the periodic summary instead
+                if not fails or time.time() - started > HEALTHY_RUN:
+                    log(f"[{name}] ffmpeg: " + line[:300])
         proc.wait()
         if _stopping.is_set():
             return
-        log(f"[{name}] recorder exited after {time.time() - started:.0f}s "
-            f"(code {proc.returncode}), restarting in 5s")
+        now = time.time()
+        ran = now - started
+        if ran >= HEALTHY_RUN:
+            if fails:
+                log(f"[{name}] tersambung lagi setelah {fails} percobaan gagal "
+                    f"sejak {datetime.datetime.fromtimestamp(streak_since):%H:%M:%S}")
+            fails = 0
+        else:
+            if not fails:
+                streak_since = started
+            fails += 1
+        delay = 5 if not fails else min(RETRY_MAX, 5 * 2 ** (fails - 1))
+        if fails <= 1 or now >= next_report:
+            more = (f"; gagal {fails}x sejak "
+                    f"{datetime.datetime.fromtimestamp(streak_since):%H:%M:%S}, "
+                    f"terakhir: {last_err[:160]}") if fails > 1 else ""
+            log(f"[{name}] recorder exited after {ran:.0f}s "
+                f"(code {proc.returncode}), restarting in {delay}s{more}")
+            if fails:
+                next_report = now + REPORT_SECS
         for f in glob.glob(os.path.join(day_dir, "*.mp4")):
             try:
                 if os.path.getsize(f) < 1024:
                     os.remove(f)
             except OSError:
                 pass
-        time.sleep(5)
+        _stopping.wait(delay)
+
+
+# --- camera health -------------------------------------------------------------
+# The V380 was down for two days before anyone noticed. This watches every
+# camera (health.py says what "online" means) and tells the notify chat when
+# one goes down, every REMIND_SECS while it stays down, and when it is back.
+HEALTH_EVERY = 60
+HEALTH_GRACE = 120          # after start: let ffmpeg connect first
+CONFIRM_CHECKS = 2          # same verdict twice in a row before it counts
+REMIND_SECS = int(os.environ.get("HEALTH_REMIND_SECS", str(6 * 3600)))
+
+
+def _down_text(cam, since, reason, now, again=False):
+    head = (f"⚠️ {cam['name']} masih offline" if again
+            else f"⚠️ {cam['name']} offline")
+    if since:
+        when = (f"Rekaman terakhir: {health.fmt_time(since, now)} "
+                f"({health.fmt_span(now - since)} lalu).")
+    else:
+        when = "Belum ada rekaman sama sekali."
+    return f"{head}\n{when}\n{reason[:1].upper()}{reason[1:]}."
+
+
+def check_health(state, pending, now=None):
+    """One pass over every camera. Returns True when ``state`` changed.
+
+    ``state``: what was concluded (and persisted), per camera id.
+    ``pending``: per camera id, (verdict, how many checks in a row).
+    """
+    now = now or time.time()
+    st = health.streams()
+    changed = False
+    for c in CAMS:
+        cid = c["id"]
+        h = health.check(c, st, now)
+        prev = state.get(cid)
+        if prev is None:
+            # first sight: assume it was fine, so a camera already down when
+            # this starts watching is reported like any other
+            prev = state[cid] = {"online": True, "since": now}
+            changed = True
+        v, n = pending.get(cid, (h["online"], 0))
+        n = n + 1 if v == h["online"] else 1
+        pending[cid] = (h["online"], n)
+        if not h["online"]:
+            # the reason can change while it is down (refused -> unreachable)
+            reason = health.probe(health.camera_addr(st, c["streams"]["main"]))
+            if prev.get("online", True):
+                if n < CONFIRM_CHECKS:
+                    continue
+                since = h["last_rec"] or now
+                prev = state[cid] = {"online": False, "since": since,
+                                     "reason": reason, "told": 0}
+                log(f"[{cid}] OFFLINE sejak {health.fmt_time(since, now)}: {reason}")
+                changed = True
+            elif prev.get("reason") != reason:
+                log(f"[{cid}] masih offline: {reason}")
+                prev["reason"] = reason
+                changed = True
+            told = prev.get("told") or 0
+            if not told or now - told >= REMIND_SECS:
+                if health.telegram_text(_down_text(c, prev.get("since"), reason,
+                                                   now, again=bool(told))):
+                    prev["told"] = now
+                    changed = True
+        elif not prev.get("online", True):
+            if n < CONFIRM_CHECKS:
+                continue
+            down = now - (prev.get("since") or now)
+            log(f"[{cid}] ONLINE lagi setelah {health.fmt_span(down)}")
+            if prev.get("told"):
+                health.telegram_text(f"✅ {c['name']} kembali online "
+                                     f"(offline {health.fmt_span(down)}).")
+            state[cid] = {"online": True, "since": now}
+            changed = True
+    return changed
+
+
+def watch_health():
+    state = health.load_state()
+    pending = {}
+    log("pemantau kamera: notifikasi Telegram "
+        + ("aktif" if health.TG_TOKEN and health.TG_CHAT else
+           "NONAKTIF (TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID kosong), hanya panel"))
+    if _stopping.wait(HEALTH_GRACE):
+        return
+    while not _stopping.is_set():
+        try:
+            if check_health(state, pending):
+                health.save_state(state)
+        except Exception as e:
+            log(f"pemantau kamera error: {str(e)[:160]}")
+        _stopping.wait(HEALTH_EVERY)
 
 
 def main():
@@ -300,7 +430,10 @@ def main():
                     p.kill()
                 except Exception:
                     pass
-        cleanup()
+        # No cleanup() here: walking 14 days of segments on the NTFS (fuse)
+        # HDD took longer than TimeoutStopSec, so systemd SIGKILLed the
+        # service and every restart lost ~26 s of recording (measured 9 Dec,
+        # 21:05:07 -> 21:05:33). The janitor applies retention every 10 min.
         os._exit(0)
 
     signal.signal(signal.SIGTERM, shutdown)
@@ -310,6 +443,7 @@ def main():
     wait_for_clock()
     threading.Thread(target=ensure_day_dirs, daemon=True).start()
     threading.Thread(target=janitor, daemon=True).start()
+    threading.Thread(target=watch_health, daemon=True).start()
     for name, rtsp, root in STREAMS:
         threading.Thread(target=record, args=(name, rtsp, root), daemon=True).start()
     while True:

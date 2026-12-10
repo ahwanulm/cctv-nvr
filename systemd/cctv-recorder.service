@@ -8,6 +8,8 @@ Requires=go2rtc.service
 Type=simple
 # HDD_MOUNT (and other shared settings) written by install.sh from .env
 EnvironmentFile=-/opt/cctv/cctv.env
+# Telegram chat for "camera offline" alerts (app/health.py), optional
+EnvironmentFile=-/opt/cctv/notify.env
 ExecStart=/usr/bin/python3 /opt/cctv/recorder.py
 Restart=always
 # recorder.py stops ffmpeg with SIGINT and waits up to 10 s for the trailer

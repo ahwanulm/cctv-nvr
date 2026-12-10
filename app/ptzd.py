@@ -1915,15 +1915,24 @@ def main():
         pass
 
     # Warm up so the first button press does not pay for discovery.
+    # A camera that is down failed this every 5 s, one log line each: the
+    # wait now doubles up to 60 s and the line comes once per 10 min.
     def warm():
+        wait, fails, next_report = RECONNECT_SECS, 0, 0.0
         while True:
             try:
                 ptz.ensure()
+                if fails:
+                    log(f"discovery berhasil setelah {fails} percobaan gagal")
                 return
             except Exception as e:
-                log(f"discovery gagal ({str(e)[:110]}), coba lagi dalam "
-                    f"{RECONNECT_SECS:.0f}s")
-                time.sleep(RECONNECT_SECS)
+                fails += 1
+                if time.time() >= next_report:
+                    log(f"discovery gagal ({str(e)[:110]}), coba lagi dalam "
+                        f"{wait:.0f}s" + (f" ({fails}x)" if fails > 1 else ""))
+                    next_report = time.time() + 600
+                time.sleep(wait)
+                wait = min(60.0, wait * 2)
 
     threading.Thread(target=warm, daemon=True).start()
     threading.Thread(target=track_loop, args=(ptz,), daemon=True).start()
