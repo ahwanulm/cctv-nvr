@@ -83,6 +83,7 @@ body.touring .side,body.touring .log{display:none}
 .label{display:flex;gap:6px;align-items:center;white-space:nowrap;pointer-events:none;
   font:600 11px/1 'Plus Jakarta Sans',system-ui,sans-serif;color:#fff;background:rgba(17,19,22,.82);
   padding:5px 8px;border-radius:999px;transform:translateY(-6px)}
+.label.tap{pointer-events:auto;cursor:pointer}
 .label.alert{background:#B45309}
 .label.bad{background:#991B1B}
 .pov{position:fixed;inset:0;z-index:3;pointer-events:none;display:flex;align-items:center;justify-content:center;overflow:hidden}
@@ -92,12 +93,41 @@ body.touring .side,body.touring .log{display:none}
 body.pov-on .side,body.pov-on .log{display:none}
 .label.room{background:rgba(255,255,255,.88);color:#3b4049;border:1px solid rgba(17,19,22,.08);font-weight:700;letter-spacing:.02em}
 
+/* HUD off: only the 3D house, and one small button to bring the rest back */
+.hudback{display:none;position:fixed;right:12px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:7;opacity:.85}
+body.hud-off .top,body.hud-off .side,body.hud-off .log,body.hud-off .bar,body.hud-off .tour,body.hud-off .lbls{display:none!important}
+body.hud-off .hudback{display:block}
+
+/* phone: the side panel becomes a bottom sheet (tap its title to open/close),
+   everything else smaller and out of the way of the 3D view */
 @media (max-width:760px){
-  .side{top:auto;bottom:76px;left:12px;right:12px;width:auto;max-height:42vh}
+  .top{top:max(8px,env(safe-area-inset-top));left:8px;right:8px;gap:6px}
+  .brand{padding:6px 10px;font-size:13px;gap:8px}
+  .brand .opt,.chip.opt{display:none}
+  .chip{padding:4px 8px;font-size:11px;gap:5px}
+  .chip .dot{width:7px;height:7px}
+  .side{top:auto;bottom:calc(64px + env(safe-area-inset-bottom));left:8px;right:8px;width:auto;max-height:46dvh;padding:10px 14px 12px;border-radius:16px}
+  .side::before{content:"";display:block;width:36px;height:4px;border-radius:9px;background:var(--track);margin:0 auto 8px}
+  .side h2{font-size:15px;display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer}
+  .side h2::after{content:"▴";font-size:12px;color:var(--muted)}
+  .side.min{max-height:none;overflow:hidden}
+  .side.min h2{margin:0}
+  .side.min h2::after{content:"▾"}
+  .side.min>:not(h2){display:none}
+  .row{padding:6px 0;font-size:12.5px}
+  .actions .btn,.pad .btn{flex:1}
   .log{display:none}
-  .bar{left:12px;right:12px;transform:none}
-  .tour{left:12px;right:12px;transform:none;min-width:0}
-  .chip.opt{display:none}
+  .bar{left:8px;right:8px;bottom:calc(8px + env(safe-area-inset-bottom));transform:none;padding:5px;scrollbar-width:none}
+  .bar::-webkit-scrollbar{display:none}
+  .bar .btn{padding:8px 10px;font-size:12.5px}
+  .tour{top:auto;bottom:calc(64px + env(safe-area-inset-bottom));left:8px;right:8px;transform:none;min-width:0;gap:10px;padding:10px 10px 10px 14px}
+  .tour .title{font-size:13px}
+  .label{font-size:10px;padding:4px 6px;gap:4px}
+  body.pov-on .bar{display:none}
+  .povbar{bottom:calc(8px + env(safe-area-inset-bottom));left:8px;right:8px;transform:none;max-width:none;gap:5px;padding:8px}
+  .povbar .btn{padding:8px 9px;font-size:12px}
+  .povbar #povName{width:100%;text-align:center;font-size:13px}
+  .povbar #povVals{width:100%;justify-content:center;order:9}
 }
 </style>
 <script type="importmap">
@@ -111,7 +141,7 @@ body.pov-on .side,body.pov-on .log{display:none}
 <div id="stage"></div>
 
 <header class="top">
-  <div class="brand card">Lab 3D · CCTV NVR <a href="/" id="panelLink">← Panel</a></div>
+  <div class="brand card"><span>Lab 3D<span class="opt"> · CCTV NVR</span></span> <a href="/" id="panelLink">← Panel</a></div>
   <span class="chip" id="cSrc"><span class="dot warn"></span>Data contoh</span>
   <span class="spacer"></span>
   <span class="chip" id="cNet"></span>
@@ -159,7 +189,9 @@ body.pov-on .side,body.pov-on .log{display:none}
   <button class="btn" id="bTour">Tur rakit</button>
   <button class="btn" id="bHome">Reset kamera</button>
   <button class="btn" id="bWall" title="Potong dinding saat tampilan jauh supaya isi ruangan terlihat">Potong dinding</button>
+  <button class="btn" id="bHud" title="Sembunyikan semua panel dan label (tombol H)">Sembunyikan HUD</button>
 </nav>
+<button class="btn hudback card" id="bHudBack" title="Tampilkan lagi panel dan label (tombol H)">Tampilkan HUD</button>
 
 <script type="module">
 import * as THREE from 'three';
@@ -362,18 +394,27 @@ stage.appendChild(renderer.domElement);
 const labelR = new CSS2DRenderer();
 labelR.setSize(innerWidth, innerHeight);
 Object.assign(labelR.domElement.style, { position: 'fixed', inset: '0', pointerEvents: 'none' });
+labelR.domElement.classList.add('lbls');
 stage.appendChild(labelR.domElement);
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.05, 120);
-const HOME = { pos: V(-11, 19.5, 10.5), target: V(-0.6, 0, 0.2) };
+// A phone held upright is narrow: look along the house's long side (back → front
+// runs up the screen) from further away, with a wider lens.
+const portrait = () => innerWidth / innerHeight < 0.8;
+const camFov = () => portrait() ? 55 : 42;
+const camera = new THREE.PerspectiveCamera(camFov(), innerWidth / innerHeight, 0.05, 140);
+const HOME_WIDE = { pos: V(-11, 19.5, 10.5), target: V(-0.6, 0, 0.2) };
+const HOME_TALL = { pos: V(-20.6, 28, 5.6), target: V(0.4, 0, -0.3) };
+const HOME = { pos: new THREE.Vector3(), target: new THREE.Vector3() };
+const setHome = () => { const h = portrait() ? HOME_TALL : HOME_WIDE; HOME.pos.copy(h.pos); HOME.target.copy(h.target); };
+setHome();
 camera.position.copy(HOME.pos);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.target.copy(HOME.target);
 controls.enableDamping = true;
 controls.maxPolarAngle = Math.PI * 0.49;
 controls.minDistance = 0.6;
-controls.maxDistance = 26;
+controls.maxDistance = 36;
 
 /* ------------------------------------------------------- lights + mats */
 const LIGHT = { bg: 0xE4E8EC, hemiSky: 0xEAF2FF, hemiGround: 0xA89884, hemi: 0.45, env: 0.35, exposure: 0.95,
@@ -477,7 +518,7 @@ function label(parent, y, html = '', cls = '', always = false) {
 }
 function setLabel(L, html, cls = '') {
   if (L.html !== html) { L.el.innerHTML = html; L.html = html; }
-  L.el.className = 'label' + (cls ? ' ' + cls : '');
+  L.el.className = 'label' + (cls ? ' ' + cls : '') + (L.key ? ' tap' : '');
 }
 function visibleChain(o) { for (; o; o = o.parent) if (!o.visible) return false; return true; }
 
@@ -1817,6 +1858,10 @@ function renderChips() {
     : `<span class="dot bad blink"></span>HDD tidak ter-mount`);
 }
 const row = (k, v) => `<div class="row"><span class="k">${k}</span><span class="v">${v}</span></div>`;
+// On a phone the panel is a bottom sheet over the 3D view: the title folds and unfolds it.
+const phoneMQ = matchMedia('(max-width:760px)'), phone = () => phoneMQ.matches;
+let sideKey;
+$('#side').addEventListener('click', e => { if (phone() && e.target.closest('h2')) $('#side').classList.toggle('min'); });
 const status = (ok, a, b) => `<span class="dot ${ok ? '' : 'bad'}"></span>${ok ? a : b}`;
 const GUESS = '<span class="tag">posisi perkiraan</span>';
 function diskMeter() {
@@ -1902,6 +1947,7 @@ function renderSide() {
       <div class="hint">Ungu = internet, biru = video kamera, hijau = tayangan panel, oranye = rekaman ke HDD.</div>`;
   }
   if (el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; }   // rebuild only on change: buttons stay clickable
+  if (k !== sideKey) { sideKey = k; el.classList.toggle('min', phone() && !k); }   // phone: open for a device, folded for the summary
   updateSide();
 }
 function updateSide() {
@@ -1949,6 +1995,12 @@ $('#bFollow').onclick = () => {
 $('#bHome').onclick = () => { select(null); flyTo(HOME.pos, HOME.target); };
 $('#bTour').onclick = startTour;
 $('#bWall').onclick = () => { S.wallCut = !S.wallCut; $('#bWall').classList.toggle('on', S.wallCut); };
+// HUD: hide every panel and label for a clean look at the house (button or H)
+const toggleHud = () => { if (!pov) document.body.classList.toggle('hud-off'); };
+$('#bHud').onclick = $('#bHudBack').onclick = toggleHud;
+addEventListener('keydown', e => {
+  if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey && !e.altKey && !/INPUT|TEXTAREA/.test(e.target.tagName)) toggleHud();
+});
 
 /* ------------------------------------------------- camera fly + picking */
 let tween = null;
@@ -2160,13 +2212,26 @@ $('#povBar').addEventListener('click', e => {
 if (SRC !== 'api') setInterval(() => { if (S.recorder && S.disk.mounted && anyOnline()) S.disk.free_gb -= 0.004; }, 1000);
 
 /* ------------------------------------------------------------------ loop */
+// A device's label opens it too: on a phone the device itself is often too small to tap.
+for (const L of labels) {
+  let o = L.o.parent; while (o && !o.userData.key) o = o.parent;
+  if (!o) continue;
+  L.key = o.userData.key; L.el.classList.add('tap');
+  L.el.addEventListener('click', () => { if (!tour && !pov) select(L.key); });
+}
+
 addEventListener('resize', () => {
+  const was = HOME.pos.clone();
+  setHome();
+  // turned the phone: go to the matching overview, unless the user had moved away from it
+  if (!pov && !tour && !S.selected && camera.position.distanceTo(was) < 0.5 && !was.equals(HOME.pos)) flyTo(HOME.pos, HOME.target, 0.6);
+  if (!pov) camera.fov = camFov();
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight); labelR.setSize(innerWidth, innerHeight);
 });
 const clock = new THREE.Clock();
 const _lp = new THREE.Vector3();
-let monAcc = 0, tvAcc = 0, sideAcc = 0;
+let monAcc = 0, tvAcc = 0, sideAcc = 0, vshift = 0, vshiftW = 0;
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05), t = now();
   if (tween) {
@@ -2174,6 +2239,16 @@ renderer.setAnimationLoop(() => {
     camera.position.lerpVectors(tween.p0, tween.p1, k);
     controls.target.lerpVectors(tween.t0, tween.t1, k);
     if (k >= 1) tween = null;
+  }
+  // phone with the bottom sheet open: draw the view higher so what it centres on isn't under the sheet
+  const shiftTo = !pov && !tour && phone() && !$('#side').classList.contains('min') &&
+    !document.body.classList.contains('hud-off') ? 0.2 : 0;
+  if (shiftTo !== vshift || vshiftW !== innerWidth * 1e5 + innerHeight) {
+    vshift = Math.abs(shiftTo - vshift) < 0.002 ? shiftTo : vshift + (shiftTo - vshift) * Math.min(1, dt * 8);
+    vshiftW = innerWidth * 1e5 + innerHeight;
+    if (vshift) camera.setViewOffset(innerWidth, innerHeight, 0, innerHeight * vshift, innerWidth, innerHeight);
+    else camera.clearViewOffset();
+    camera.updateProjectionMatrix();
   }
   if (pov) updatePov();
   controls.update();
