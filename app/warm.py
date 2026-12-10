@@ -2,7 +2,7 @@
 """Keep one go2rtc stream running with nobody watching: cctv-warm@<stream>.
 
 The viewer that never leaves (see systemd/cctv-warm@.service for why), plus
-one check: the relay must carry every track its source has.
+one check: the ffmpeg relay must carry every track it is meant to copy.
 
 h6c_mse / h6c_hd are ffmpeg copies of go2rtc's own h6c_sub / h6c_main.
 ffmpeg reads the source's track list once, at start, and never again. When
@@ -16,9 +16,14 @@ and this warm viewer means someone always watches:
 - 4 Dec 13:45: a burst of camera reconnects, and both relays came back with
   video only; "Dengar" in the panel then had no sound to play.
 
-So every CHECK_S this compares the relay's tracks with its source's. When
-the source has a kind (video/audio) the relay lacks for BAD_CHECKS checks
-in a row, the relay's ffmpeg is stopped. go2rtc sees it end and, since
+Since 6 Dec the ffmpeg copies video only (-an) and the sound is a second,
+plain go2rtc source (go2rtc.yaml: one ffmpeg muxing both held video up to
+10 s behind). So the check looks at the ffmpeg producer alone and expects
+of it only the kinds its command does not drop (-an / -vn).
+
+Every CHECK_S this compares those with the source's tracks. When the
+relay lacks one for BAD_CHECKS checks in a row, the relay's ffmpeg is
+stopped. go2rtc sees it end and, since
 viewers are still attached (this one at least), starts it again at once,
 now with the full track list. Viewers stay connected. Simply leaving, as
 this used to, restarted nothing while a browser was still watching.
@@ -68,19 +73,26 @@ def kinds(producers):
 def missing_tracks(src):
     """(kinds the relay lacks but its source has, the relay's ffmpeg command).
 
-    Empty set when there is no verdict: relay or source still connecting, or
-    a stream that is not a relay of go2rtc's own restream.
+    Only the ffmpeg producer counts, and only for the kinds it copies: the
+    stream's other sources (the plain ?audio one) are go2rtc's own and
+    start only when a viewer asks for that track. Empty set when there is
+    no verdict: relay or source still connecting, or a stream that is not
+    a relay of go2rtc's own restream.
     """
-    prods = stream_info(src).get("producers") or []
-    have = kinds(prods)
-    if not have:
-        return set(), None                 # still connecting: not stuck
-    for p in prods:
+    for p in stream_info(src).get("producers") or []:
         cmd = str(p.get("source") or "")
         up = str(p.get("url") or "")
         if not (cmd.startswith("exec:") and up.startswith(RESTREAM)):
             continue
+        have = kinds([p])
+        if not have:
+            return set(), None             # still connecting: not stuck
+        argv = cmd.split()
         want = kinds(stream_info(up[len(RESTREAM):]).get("producers") or [])
+        if "-an" in argv:
+            want.discard("audio")
+        if "-vn" in argv:
+            want.discard("video")
         return want - have, cmd[len("exec:"):]
     return set(), None
 

@@ -37,8 +37,9 @@ ssh "${SSH_OPTS[@]}" "$HOST" \
 
 log "copying files"
 scp "${SSH_OPTS[@]}" "$REPO_DIR"/app/*.py "$REPO_DIR"/app/*.sh \
-    "$REPO_DIR"/app/panel.html "$REPO_DIR"/app/sw.js "$REPO_DIR"/app/manifest.webmanifest \
+    "$REPO_DIR"/app/panel.html "$REPO_DIR"/app/lab3d.html "$REPO_DIR"/app/sw.js "$REPO_DIR"/app/manifest.webmanifest \
     "$REPO_DIR"/app/icon-*.png "$HOST:$DEST/" >/dev/null
+scp -r "${SSH_OPTS[@]}" "$REPO_DIR"/app/three "$HOST:$DEST/" >/dev/null   # three.js for /lab3d
 
 if [[ -n "${HDD_MOUNT:-}" ]]; then
   log "writing $DEST/cctv.env (HDD_MOUNT=$HDD_MOUNT)"
@@ -61,6 +62,20 @@ if [[ -n "${PUBLIC_HOST:-}" ]]; then
        cp -a \$f \$f.bak 2>/dev/null || true;
        cat > \$f && if nginx -t 2>/dev/null; then systemctl reload nginx;
        else echo '  nginx -t FAILED, restoring the old vhost' >&2; cp -a \$f.bak \$f; fi"
+fi
+
+# Lab 3D on its own hostname (conf/nginx-lab3d.conf), e.g. LAB_HOST=simulasi.example.com.
+# The hostname also needs an ingress rule in cloudflared (see README, "Lab 3D").
+if [[ -n "${LAB_HOST:-}" ]]; then
+  log "updating nginx vhost for $LAB_HOST (Lab 3D)"
+  sed "s|simulasi.example.com|$LAB_HOST|" "$REPO_DIR/conf/nginx-lab3d.conf" |
+    ssh "${SSH_OPTS[@]}" "$HOST" \
+      "f=/etc/nginx/sites-available/$LAB_HOST.conf; l=/etc/nginx/sites-enabled/$LAB_HOST.conf;
+       had=0; [ -e \$f ] && had=1 && cp -a \$f \$f.bak;
+       cat > \$f && ln -sf \$f \$l;
+       if nginx -t 2>/dev/null; then systemctl reload nginx;
+       else echo '  nginx -t FAILED, restoring' >&2;
+         if [ \$had = 1 ]; then cp -a \$f.bak \$f; else rm -f \$f \$l; fi; fi"
 fi
 
 log "restarting"

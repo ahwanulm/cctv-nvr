@@ -80,9 +80,11 @@ for f in "$REPO_DIR"/app/*; do
   [[ -f "$f" ]] || continue
   case "$f" in
     *.py|*.sh) install -m 0755 "$f" "$DEST/$(basename "$f")" ;;
-    *)         install -m 0644 "$f" "$DEST/$(basename "$f")" ;;   # panel.html
+    *)         install -m 0644 "$f" "$DEST/$(basename "$f")" ;;   # panel.html, lab3d.html
   esac
 done
+# three.js for the Lab 3D page (/lab3d), kept local so it works without internet
+rm -rf "$DEST/three" && cp -r "$REPO_DIR/app/three" "$DEST/three" && chmod -R a+rX "$DEST/three"
 mkdir -p "$DEST/static"
 
 # ----------------------------------------------------------- secrets -------

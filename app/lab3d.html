@@ -1,0 +1,2286 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Lab 3D · CCTV NVR</title>
+<!--
+  MOCKUP "digital twin" rumah + NVR. Satu file, tanpa build.
+  - Di box (dibuka lewat /lab3d): membaca /api/status tiap 5 detik (status kamera, recorder, HDD).
+  - Dibuka sebagai file/server statis: data contoh. Paksa dengan ?src=api atau ?src=mock.
+  Denah, ukuran, dan posisi perangkat ada di SITE / DEV di bawah: ubah angka di
+  sana agar sama dengan rumah asli.
+  three.js r170 (MIT) ada di app/three/, jadi halaman ini jalan di LAN tanpa internet.
+  Hanya font Google yang dari internet; tanpa itu jatuh ke font sistem.
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#FFFFFF; --panel:#F1F2F4; --card:#FFFFFF; --ink:#111316; --muted:#5A606A;
+  --line:#E3E5E9; --chip:#E3E5E9; --track:#C9CDD3; --accent:#F59E0B; --rec:#DC2626; --ok:#16A34A;
+  --video:#2563EB; --inv-bg:#111316; --inv-ink:#FFFFFF; --shadow:0 6px 24px rgba(17,19,22,.10);
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--ink)}
+body{font:14px/1.45 'Plus Jakarta Sans',system-ui,sans-serif}
+button{font:inherit;color:inherit}
+#stage{position:fixed;inset:0}
+#stage canvas{display:block;touch-action:none}
+
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow)}
+.top{position:fixed;top:12px;left:12px;right:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;pointer-events:none;z-index:5}
+.top>*{pointer-events:auto}
+.brand{display:flex;align-items:center;gap:10px;padding:8px 12px;font-weight:800;letter-spacing:-.01em}
+.brand a{color:var(--muted);text-decoration:none;font-weight:600;font-size:12px}
+.brand a:hover{color:var(--ink)}
+.chip{display:flex;gap:6px;align-items:center;padding:6px 10px;border-radius:999px;font-size:12px;font-weight:600;background:var(--card);border:1px solid var(--line)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);flex:none}
+.dot.bad{background:var(--rec)} .dot.warn{background:var(--accent)} .dot.off{background:var(--track)}
+.dot.blink{animation:blink 1s steps(2) infinite}
+@keyframes blink{50%{opacity:.25}}
+.spacer{flex:1}
+
+.side{position:fixed;top:64px;right:12px;width:310px;max-height:calc(100vh - 150px);overflow:auto;padding:14px;z-index:4}
+.side h2{margin:0 0 2px;font-size:16px}
+.side .sub{color:var(--muted);font-size:12px;margin-bottom:10px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 0;border-top:1px solid var(--line);font-size:13px}
+.row .k{color:var(--muted)}
+.row .v{font-weight:600;display:flex;align-items:center;gap:6px;text-align:right}
+.meter{height:8px;border-radius:99px;background:var(--chip);overflow:hidden;margin:6px 0 2px}
+.meter i{display:block;height:100%;background:var(--ok);border-radius:99px}
+.actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.hint{color:var(--muted);font-size:12px;margin-top:10px}
+.tag{font-size:11px;font-weight:700;color:#92400E;background:#FEF3C7;border-radius:6px;padding:2px 6px}
+
+.btn{border:0;background:var(--chip);padding:8px 12px;border-radius:10px;font-weight:600;cursor:pointer;font-size:13px;white-space:nowrap;user-select:none;-webkit-user-select:none}
+.btn:hover{filter:brightness(.96)}
+.btn.on{background:var(--inv-bg);color:var(--inv-ink)}
+.btn.primary{background:var(--accent);color:#111316}
+.btn.danger{background:color-mix(in srgb,var(--rec) 16%,var(--chip));color:var(--rec)}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:12px}
+.pad .btn{padding:10px 0;touch-action:none}
+
+.log{position:fixed;left:12px;bottom:84px;width:300px;padding:12px 14px;z-index:4}
+.log h3{margin:0 0 6px;font-size:13px}
+.log ul{list-style:none;margin:0;padding:0;font-size:12px}
+.log li{display:flex;gap:8px;align-items:center;padding:4px 0;border-top:1px solid var(--line)}
+.log li:first-child{border-top:0}
+.log time{color:var(--muted);font-variant-numeric:tabular-nums}
+.log .empty{color:var(--muted)}
+
+.bar{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);display:flex;gap:6px;padding:6px;z-index:5;max-width:calc(100vw - 24px);overflow-x:auto}
+
+.tour{position:fixed;top:66px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:14px;padding:10px 12px 10px 16px;z-index:6;min-width:min(520px,calc(100vw - 24px))}
+.tour .eyebrow{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+.tour .title{font-weight:700}
+.tour .prog{height:3px;background:var(--chip);border-radius:9px;margin-top:6px;overflow:hidden}
+.tour .prog i{display:block;height:100%;background:var(--accent);width:0}
+.tour .grow{flex:1;min-width:0}
+body.touring .side,body.touring .log{display:none}
+
+.label{display:flex;gap:6px;align-items:center;white-space:nowrap;pointer-events:none;
+  font:600 11px/1 'Plus Jakarta Sans',system-ui,sans-serif;color:#fff;background:rgba(17,19,22,.82);
+  padding:5px 8px;border-radius:999px;transform:translateY(-6px)}
+.label.tap{pointer-events:auto;cursor:pointer}
+.label.alert{background:#B45309}
+.label.bad{background:#991B1B}
+.pov{position:fixed;inset:0;z-index:3;pointer-events:none;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.pov img{width:100vw;height:auto;flex:none;opacity:.5}
+.povbar{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);z-index:6;display:flex;gap:6px;align-items:center;padding:8px 10px;flex-wrap:wrap;justify-content:center;max-width:calc(100vw - 24px)}
+.povbar .val{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;display:flex;align-items:center;gap:6px}
+body.pov-on .side,body.pov-on .log{display:none}
+.label.room{background:rgba(255,255,255,.88);color:#3b4049;border:1px solid rgba(17,19,22,.08);font-weight:700;letter-spacing:.02em}
+
+/* HUD off: only the 3D house, and one small button to bring the rest back */
+.hudback{display:none;position:fixed;right:12px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:7;opacity:.85}
+body.hud-off .top,body.hud-off .side,body.hud-off .log,body.hud-off .bar,body.hud-off .tour,body.hud-off .lbls{display:none!important}
+body.hud-off .hudback{display:block}
+
+/* phone: the side panel becomes a bottom sheet (tap its title to open/close),
+   everything else smaller and out of the way of the 3D view */
+@media (max-width:760px){
+  .top{top:max(8px,env(safe-area-inset-top));left:8px;right:8px;gap:6px}
+  .brand{padding:6px 10px;font-size:13px;gap:8px}
+  .brand .opt,.chip.opt{display:none}
+  .chip{padding:4px 8px;font-size:11px;gap:5px}
+  .chip .dot{width:7px;height:7px}
+  .side{top:auto;bottom:calc(64px + env(safe-area-inset-bottom));left:8px;right:8px;width:auto;max-height:46dvh;padding:10px 14px 12px;border-radius:16px}
+  .side::before{content:"";display:block;width:36px;height:4px;border-radius:9px;background:var(--track);margin:0 auto 8px}
+  .side h2{font-size:15px;display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer}
+  .side h2::after{content:"▴";font-size:12px;color:var(--muted)}
+  .side.min{max-height:none;overflow:hidden}
+  .side.min h2{margin:0}
+  .side.min h2::after{content:"▾"}
+  .side.min>:not(h2){display:none}
+  .row{padding:6px 0;font-size:12.5px}
+  .actions .btn,.pad .btn{flex:1}
+  .log{display:none}
+  .bar{left:8px;right:8px;bottom:calc(8px + env(safe-area-inset-bottom));transform:none;padding:5px;scrollbar-width:none}
+  .bar::-webkit-scrollbar{display:none}
+  .bar .btn{padding:8px 10px;font-size:12.5px}
+  .tour{top:auto;bottom:calc(64px + env(safe-area-inset-bottom));left:8px;right:8px;transform:none;min-width:0;gap:10px;padding:10px 10px 10px 14px}
+  .tour .title{font-size:13px}
+  .label{font-size:10px;padding:4px 6px;gap:4px}
+  body.pov-on .bar{display:none}
+  .povbar{bottom:calc(8px + env(safe-area-inset-bottom));left:8px;right:8px;transform:none;max-width:none;gap:5px;padding:8px}
+  .povbar .btn{padding:8px 9px;font-size:12px}
+  .povbar #povName{width:100%;text-align:center;font-size:13px}
+  .povbar #povVals{width:100%;justify-content:center;order:9}
+}
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "./three/three.module.min.js",
+  "three/addons/": "./three/addons/"
+} }
+</script>
+</head>
+<body>
+<div id="stage"></div>
+
+<header class="top">
+  <div class="brand card"><span>Lab 3D<span class="opt"> · CCTV NVR</span></span> <a href="/" id="panelLink">← Panel</a></div>
+  <span class="chip" id="cSrc"><span class="dot warn"></span>Data contoh</span>
+  <span class="spacer"></span>
+  <span class="chip" id="cNet"></span>
+  <span class="chip" id="cCams"></span>
+  <span class="chip opt" id="cRec"></span>
+  <span class="chip opt" id="cHdd"></span>
+</header>
+
+<div class="tour card" id="tour" hidden>
+  <div class="grow">
+    <div class="eyebrow" id="tourStep">Tur rakit</div>
+    <div class="title" id="tourTitle"></div>
+    <div class="prog"><i id="tourProg"></i></div>
+  </div>
+  <button class="btn" id="tourSkip">Lewati</button>
+</div>
+
+<aside class="side card" id="side"></aside>
+
+<!-- "Lihat dari kamera": the real picture laid over the 3D view from the lens -->
+<div class="pov" id="pov" hidden><img id="povImg" alt=""></div>
+<div class="povbar card" id="povBar" hidden>
+  <b id="povName"></b>
+  <label class="val">Foto asli <input type="range" id="povOpacity" min="0" max="100" value="50"></label>
+  <button class="btn" data-pov="yaw:1" title="putar ke kiri">◀</button>
+  <button class="btn" data-pov="yaw:-1" title="putar ke kanan">▶</button>
+  <button class="btn" data-pov="tilt:-1" title="naik">▲</button>
+  <button class="btn" data-pov="tilt:1" title="turun">▼</button>
+  <button class="btn" data-pov="fov:-1">Zoom +</button>
+  <button class="btn" data-pov="fov:1">Zoom −</button>
+  <button class="btn" data-pov="reset">Reset</button>
+  <span class="val" id="povVals"></span>
+  <button class="btn primary" id="povExit">Keluar</button>
+</div>
+
+<section class="log card" aria-label="Kejadian">
+  <h3>Kejadian</h3>
+  <ul id="log"><li class="empty">Belum ada kejadian. Coba "Simulasi orang".</li></ul>
+</section>
+
+<nav class="bar card">
+  <button class="btn primary" id="bPerson">Simulasi orang</button>
+  <button class="btn" id="bFollow">Ikuti orang</button>
+  <button class="btn on" id="bView">Panel dibuka</button>
+  <button class="btn" id="bTour">Tur rakit</button>
+  <button class="btn" id="bHome">Reset kamera</button>
+  <button class="btn" id="bWall" title="Potong dinding saat tampilan jauh supaya isi ruangan terlihat">Potong dinding</button>
+  <button class="btn" id="bHud" title="Sembunyikan semua panel dan label (tombol H)">Sembunyikan HUD</button>
+</nav>
+<button class="btn hudback card" id="bHudBack" title="Tampilkan lagi panel dan label (tombol H)">Tampilkan HUD</button>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const $ = s => document.querySelector(s);
+const qsrc = new URLSearchParams(location.search).get('src');
+const SRC = qsrc ? (qsrc === 'api' ? 'api' : 'mock')
+  : (location.pathname.replace(/\/$/, '') === '/lab3d' ? 'api' : 'mock');   // on the box: live data
+const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const easeIO = k => k < .5 ? 4*k*k*k : 1 - Math.pow(-2*k + 2, 3) / 2;
+const easeBack = k => { const c = 1.6; return 1 + (c + 1) * Math.pow(k - 1, 3) + c * Math.pow(k - 1, 2); };
+const hhmmss = () => new Date().toTimeString().slice(0, 8);
+const css = c => '#' + c.toString(16).padStart(6, '0');
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+
+/* ==================================================================== SITE
+   Denah rumah, dalam meter. Angka di sini PERKIRAAN dari foto; ganti dengan
+   ukuran asli bila sudah diukur.
+   Sumbu: x = kiri(-)..kanan(+), z = belakang(-)..depan(+), y = atas.
+   "at" pada dinding belakang/depan = posisi x; pada dinding kiri/kanan = posisi z.
+   Dinding hanya terlihat dari dalam, jadi dinding yang menghalangi kamera hilang. */
+/* Ruang utama: satu ruangan panjang. Ujung belakang (dinding kuning) = area
+   kerja dengan 2 PC; ujung depan (dinding abu + lemari jati) = area TV.
+   Pintu hijau di dinding kuning keluar ke area luar: jalur samping rumah dari
+   bagian belakang (motor, sepeda, cuci) sampai pagar. CCTV H6C ada di sana. */
+const SITE = {
+  rooms: [
+    { id: 'utama', name: 'Ruang utama', x0: -1.8, x1: 1.8, z0: -3, z1: 6, h: 3.2, floor: 'tile', band: 0x7CC92E,
+      walls: {
+        back:  { color: 0xF1D21E },
+        left:  { color: 0x868D95, segs: [{ from: -3, to: 1.1 }, { from: 1.1, to: 6, band: 0xF2D51C }] },
+        right: { color: 0x868D95, segs: [{ from: -3, to: -1.9, color: 0xF1D21E }, { from: -1.9, to: 2.1 },
+                                          { from: 2.1, to: 6, color: 0x8FD63C, band: 0xF2D51C }] },
+        front: { color: 0x868D95, low: 0x2E9B3A, lowH: 1.05, band: 0xF2D51C } } },
+    { id: 'luar', name: 'Area luar', x0: -1.93, x1: 8.5, z0: -6.2, z1: -3.02, h: 3.2, floor: 'hex', outdoor: true,
+      walls: {
+        front: { color: 0x7CC92E, low: 'stone', lowH: 1.5, segs: [{ from: -1.93, to: 5.6 }] }, // dinding rumah (ruang kerja s/d ruang tamu)
+        left:  { color: 0x7CC92E, low: 'stone', lowH: 1.5 },                       // ujung jalur: dinding mushalla
+        back:  { color: 0x2F3B37, h: 2.8, segs: [{ from: -1.93, to: 4.05 },        // tembok batas
+                                                  { from: 4.05, to: 8.5, color: 0x868D93, h: 2.3 }] } } },
+    /* Kolom kiri sketsa = jalur luar (CCTV) dari halaman sampai ruang kerja tanpa sekat;
+       di ujungnya mushalla, lalu ruang tangga. Pintu mushalla langsung menghadap tangga. */
+    { id: 'mushalla', name: 'Mushalla', x0: -4.95, x1: -1.95, z0: -6.2, z1: -3.9, h: 3.2, floor: 'tile', band: 0x7CC92E,
+      walls: { back: { color: 0xF1F0EA }, left: { color: 0xF1F0EA }, right: { color: 0xF1F0EA }, front: { color: 0xF1F0EA } } },
+    { id: 'tangga', name: 'Tangga', x0: -9.1, x1: -5.1, z0: -6.2, z1: -4.05, h: 3.2, floor: 'tile', band: 0x7CC92E,
+      walls: { back: { color: 0xF3EBD8 }, left: { color: 0xF3EBD8 }, right: { color: 0xF3EBD8 }, front: { color: 0xF3EBD8 } } },
+    // lorong ke dapur: di antara mushalla dan kamar 1, dari ujung jalur samping ke pintu putih dapur
+    { id: 'lorong0', name: 'Lorong ke dapur', x0: -4.95, x1: -1.95, z0: -3.75, z1: -3.02, h: 3.2, floor: 'tile', band: 0x7CC92E,   // setinggi ruang kerja, lantai keramik
+      walls: { back: { color: 0x868D95 }, front: { color: 0x868D95 } } },
+    /* Deret di belakang ruang kerja: kamar 1 (pintu di samping PC kiri), lorong (gorden), kamar 2. */
+    { id: 'kamar1', name: 'Kamar 1', x0: -4.95, x1: -1.95, z0: -2.87, z1: 0.6, h: 3.2, floor: 'tile', band: 0x7CC92E,
+      walls: { back: { color: 0xDCE8EF }, left: { color: 0xDCE8EF }, right: { color: 0xDCE8EF }, front: { color: 0xDCE8EF } } },
+    { id: 'lorong', name: 'Lorong', x0: -4.95, x1: -1.95, z0: 0.75, z1: 2.6, h: 3.2, floor: 'tile', band: 0x7CC92E,
+      walls: { back: { color: 0xD9D6CF }, front: { color: 0xD9D6CF } } },
+    { id: 'kamar2', name: 'Kamar 2', x0: -4.95, x1: -1.95, z0: 2.75, z1: 6, h: 3.2, floor: 'tile', band: 0x7CC92E,
+      walls: { back: { color: 0xEDE2D6 }, left: { color: 0xEDE2D6 }, right: { color: 0xEDE2D6 }, front: { color: 0xEDE2D6 } } },
+    /* Paling belakang: dapur dan kamar 3. */
+    { id: 'dapur', name: 'Dapur', x0: -9.1, x1: -5.1, z0: -3.9, z1: 2.45, h: 3.2, floor: 'tile', band: 0x7CC92E,
+      walls: { back: { color: 0xF3EBD8, low: 0xDDE7EA, lowH: 1.4 }, left: { color: 0xF3EBD8, low: 0xDDE7EA, lowH: 1.4 },
+               right: { color: 0xF3EBD8 }, front: { color: 0xF3EBD8 } } },
+    // toilet di bawah tangga (dinding sekat rendah, tangga lewat di atasnya); pintunya menghadap dapur
+    { id: 'wc1', name: 'Toilet', x0: -9.05, x1: -7.3, z0: -6.15, z1: -4.5, h: 2.15, floor: 'tile', fy: 0.006,
+      walls: { right: { color: 0xDDEBF0, low: 0xBFD9E3, lowH: 1.4 }, front: { color: 0xDDEBF0, low: 0xBFD9E3, lowH: 1.4 } } },
+    // toilet di pojok kanan kamar 3 (tanpa jendela, hanya loster)
+    { id: 'wc2', name: 'Toilet', x0: -9.05, x1: -7.55, z0: 4.7, z1: 5.95, h: 2.4, floor: 'tile', fy: 0.006,
+      walls: { right: { color: 0xDDEBF0, low: 0xBFD9E3, lowH: 1.4 }, back: { color: 0xDDEBF0, low: 0xBFD9E3, lowH: 1.4 } } },
+    { id: 'kamar3', name: 'Kamar 3', x0: -9.1, x1: -5.1, z0: 2.6, z1: 6, h: 3.2, floor: 'tile', band: 0x7CC92E,
+      walls: { back: { color: 0xE3EDDA }, left: { color: 0xE3EDDA }, right: { color: 0xE3EDDA }, front: { color: 0xE3EDDA } } },
+    // ruang tamu: di kanan ruang utama, lewat gorden kanan
+    { id: 'tamu', name: 'Ruang tamu', x0: 1.95, x1: 5.6, z0: -3, z1: 2.05, h: 3.2, floor: 'tile', band: 0x7CC92E,
+      walls: { back: { color: 0xEDE5D3 }, left: { color: 0xEDE5D3 }, right: { color: 0xEDE5D3 },
+               front: { color: 0xEDE5D3, low: 0xC9B48E, lowH: 0.9 } } },
+    // kamar depan: di sebelah ruang tamu (sisi area TV), pintunya dari ruang kerja
+    { id: 'kamar4', name: 'Kamar depan', x0: 1.95, x1: 5.6, z0: 2.2, z1: 6, h: 3.2, floor: 'tile', band: 0x7CC92E,
+      walls: { back: { color: 0xE6E0F0 }, left: { color: 0xE6E0F0 }, right: { color: 0xE6E0F0 }, front: { color: 0xE6E0F0 } } },
+    // halaman depan: di kanan ruang tamu, menyambung ke area luar dan pagar
+    { id: 'halaman', name: 'Halaman depan', x0: 5.62, x1: 8.5, z0: -3, z1: 6, h: 3.2, floor: 'hex', outdoor: true,
+      walls: {
+        left:  { color: 0x7CC92E, low: 'stone', lowH: 1.5 },                       // fasad depan rumah
+        right: { color: 0x868D93, h: 2.3 },                                         // tembok batas penuh
+        front: { color: 0x868D93, h: 2.3 } } },
+  ],
+  openings: [
+    { room: 'utama', wall: 'back', type: 'window', at: -1.2,  y: 0.72, w: 0.8,  h: 1.6, grill: true },
+    { room: 'utama', wall: 'back', type: 'window', at: -0.12, y: 0.72, w: 0.72, h: 1.6, grill: true },
+    { room: 'utama', wall: 'back', type: 'door',   at: 1.05,  w: 0.85, h: 2.1, color: 0x7E8A3C, open: 1.0 },
+    { room: 'utama', wall: 'left', type: 'doorway', at: 1.675,  w: 1.0,  h: 2.15 },   // bukaan lorong, tanpa gorden
+    { room: 'utama', wall: 'right', type: 'arch',  at: 1.2,   w: 0.9,  h: 2.15, curtain: true },
+    { room: 'utama',  wall: 'right', type: 'door',     at: 2.75, w: 0.8, h: 2.05, color: 0x8B5A2B, open: -0.5 },   // pintu kamar depan
+    { room: 'kamar4', wall: 'left',  type: 'doorway',  at: 2.75, w: 0.8, h: 2.05 },
+    { room: 'utama', wall: 'front', type: 'glassblock', at: -0.2, y: 2.35, w: 0.32, h: 0.32 },
+    // the same back wall seen from outside: only the holes (frames are built once, from inside)
+    { room: 'luar', wall: 'front', type: 'hole',     at: -1.2,  y: 0.72, w: 0.8,  h: 1.6 },
+    { room: 'luar', wall: 'front', type: 'hole',     at: -0.12, y: 0.72, w: 0.72, h: 1.6 },
+    { room: 'luar', wall: 'front', type: 'doorway',  at: 1.05,  w: 0.85, h: 2.1 },
+    // lorong luar: masuk dari ujung jalur samping, berakhir di pintu putih dapur
+    { room: 'luar',     wall: 'left',  type: 'doorway',  at: -3.39, w: 0.7, h: 2.88 },   // setinggi bawah balok
+    { room: 'dapur',    wall: 'right', type: 'door',     at: -3.385, w: 0.7,  h: 2.05, color: 0xE6E8EA, open: 0.4 },
+    // kamar 1: pintu dari ruang kerja, di sisi lain meja PC kiri
+    { room: 'utama',    wall: 'left',  type: 'door',     at: -0.3,  w: 0.75, h: 2.05, color: 0x8B5A2B, open: -0.5 },
+    { room: 'kamar1',   wall: 'right', type: 'doorway',  at: -0.3,  w: 0.75, h: 2.05 },
+    // mushalla: jendela ke jalur luar, pintu depan langsung menghadap tangga
+    { room: 'mushalla', wall: 'right', type: 'window',   at: -5.05, y: 0.9, w: 0.8, h: 1.15, grill: true },
+    { room: 'luar',     wall: 'left',  type: 'hole',     at: -5.05, y: 0.9, w: 0.8, h: 1.15 },
+    { room: 'mushalla', wall: 'left',  type: 'door',     at: -5.0,  w: 0.8,  h: 2.05, color: 0x8B5A2B, open: 0.5 },
+    { room: 'tangga',   wall: 'right', type: 'doorway',  at: -5.0,  w: 0.8,  h: 2.05 },
+    // ruang tangga: terbuka ke dapur, jendela kecil
+    { room: 'tangga',   wall: 'front', type: 'doorway',  at: -6.1,  w: 1.6,  h: 2.15 },
+    { room: 'wc1',      wall: 'front', type: 'door',     at: -8.65, w: 0.65, h: 1.95, color: 0x5C8DA8, open: 0.4 },
+    { room: 'tangga',   wall: 'front', type: 'doorway',  at: -8.65, w: 0.8,  h: 2.05 },
+    { room: 'dapur',    wall: 'back',  type: 'doorway',  at: -8.65, w: 0.8,  h: 2.05 },
+    { room: 'wc2',      wall: 'right', type: 'door',     at: 5.3,  w: 0.65, h: 1.95, color: 0x5C8DA8, open: 0.4 },
+    { room: 'dapur',    wall: 'back',  type: 'doorway',  at: -6.1,  w: 1.6,  h: 2.15 },
+    { room: 'tangga',   wall: 'left',  type: 'window',   at: -5.2,  y: 1.2, w: 0.8, h: 0.9 },
+    // lorong: dari gorden kiri ruang utama terus ke dapur; pintu kamar 2 di sisinya
+    // kamar 2: pintu dari ruang utama, di samping spring bed area TV
+    { room: 'utama',    wall: 'left',  type: 'door',     at: 3.2,   w: 0.8,  h: 2.05, color: 0x8B5A2B, open: -0.5 },
+    { room: 'kamar2',   wall: 'right', type: 'doorway',  at: 3.2,   w: 0.8,  h: 2.05 },
+    { room: 'kamar2',   wall: 'front', type: 'window',   at: -3.45, y: 0.9, w: 0.9, h: 1.2, grill: true },
+    { room: 'dapur',    wall: 'right', type: 'doorway',  at: 1.675, w: 1.1,  h: 2.15 },
+    { room: 'dapur',    wall: 'left',  type: 'window',   at: 1.0,   y: 1.1, w: 1.0, h: 0.9 },
+    // kamar 3: pintu dari dapur
+    { room: 'kamar3',   wall: 'back',  type: 'door',     at: -6.1,  w: 0.8,  h: 2.05, color: 0x8B5A2B, open: 0.5 },
+    { room: 'dapur',    wall: 'front', type: 'doorway',  at: -6.1,  w: 0.8,  h: 2.05 },
+    // ruang tamu: pintu gorden dari ruang utama, jendela ke area luar, pintu utama + jendela ke halaman
+    { room: 'tamu', wall: 'left',  type: 'doorway',  at: 1.2,  w: 0.9, h: 2.15 },
+    ...[2.85, 3.75, 4.65].map(at => ({ room: 'tamu', wall: 'back', type: 'window', at, y: 1.25, w: 0.5, h: 0.85 })),   // 3 jendela kecil di atas sofa
+    ...[2.85, 3.75, 4.65].map(at => ({ room: 'luar', wall: 'front', type: 'hole', at, y: 1.25, w: 0.5, h: 0.85 })),
+    { room: 'tamu', wall: 'right', type: 'door2',    at: -0.475, w: 1.4, h: 2.2, color: 0x8B5A2B, open: 0.35 },   // pintu ganda di tengah
+    { room: 'tamu', wall: 'right', type: 'window',   at: -2.15, y: 0.85, w: 1.0, h: 1.35, grill: true },
+    { room: 'tamu', wall: 'right', type: 'window',   at: 1.2,   y: 0.85, w: 1.0, h: 1.35, grill: true },
+    { room: 'halaman', wall: 'left', type: 'hole',   at: -2.15, y: 0.85, w: 1.0, h: 1.35 },
+    { room: 'halaman', wall: 'left', type: 'hole',   at: 1.2,   y: 0.85, w: 1.0, h: 1.35 },
+    { room: 'kamar4', wall: 'right', type: 'window', at: 4.0,  y: 0.85, w: 1.3, h: 1.35, grill: true },
+    { room: 'halaman', wall: 'left', type: 'doorway', at: -0.475, w: 1.4, h: 2.2 },
+    { room: 'halaman', wall: 'left', type: 'hole',   at: 4.0,  y: 0.85, w: 1.3, h: 1.35 },
+  ],
+};
+
+/* ------------------------------------------------------------------ state */
+const PAN_MAX = 1.3;
+const S = {
+  recorder: true,
+  disk: { total_gb: 931.5, free_gb: 412.8, mounted: true },
+  net: true,          // XL Home up
+  wallCut: false,     // cut walls at 1.3 m in the overview (button)
+  power: true,        // PLN mains
+  ps5: true,          // PS5 playing online
+  viewing: true,
+  follow: false,
+  followPauseUntil: 0,
+  focusCam: null,
+  selected: null,
+  events: [],
+  cams: [
+    { id: 'h6c', name: 'Ezviz H6C', model: 'CS-H6C · 2304×1296', ip: '192.168.110.64', where: 'Area luar, tiang pojok kiri atas',
+      zone: 'luar', pos: [4.05, 2.75, -5.84], arm: [0, -1], baseYaw: Math.PI / 2, tilt: 0.5, fov: 1.35,
+      color: 0xF4F5F7, face: 0x1A1D22,
+      view: { top: ['#d8b6c8', '#a7a29a'], ground: ['#8b766b', '#5a4840'],
+              props: [{ a: -0.75, w: 0.3, h: 0.55, c: '#3a3d40' }, { a: -0.1, w: 0.36, h: 0.3, c: '#2b2e30' },
+                      { a: 0.55, w: 0.22, h: 0.7, c: '#6b7f3a' }] } },
+    { id: 'v380', name: 'V380', model: 'V380 Pro · 1280×720', ip: '192.168.110.72', where: 'Pojok depan luar kamar depan, sisi halaman',
+      zone: 'luar', pos: [5.76, 2.72, 5.84], arm: [-0.71, -0.71], baseYaw: Math.PI / 2, tilt: 0.45, fov: 1.2,
+      color: 0xE9EAEC, face: 0x0E1013,
+      view: { top: ['#cfd6dc', '#9ea3a5'], ground: ['#857166', '#54443d'],
+              props: [{ a: -0.6, w: 0.34, h: 0.4, c: '#1f2124' }, { a: 0.0, w: 0.3, h: 0.32, c: '#e0a72a' },
+                      { a: 0.6, w: 0.24, h: 0.6, c: '#4f6b34' }] } },
+  ].map(c => ({ ...c, pan: 0, panDir: 0, online: true, since: null, reason: '',
+                seen: false, lastSeen: -99, delta: 0, dist: 5, returning: false })),
+};
+const camById = id => S.cams.find(c => c.id === id);
+// Calibration from "Lihat dari kamera" (yaw, tilt, field of view), kept per browser.
+for (const c of S.cams) {
+  c.def = { baseYaw: c.baseYaw, tilt: c.tilt, fov: c.fov };
+  try { Object.assign(c, JSON.parse(localStorage.getItem('lab3d.cal.' + c.id)) || {}); } catch {}
+}
+// On its own hostname (conf/nginx-lab3d.conf) the panel is not served: point "← Panel" at the panel's host.
+if (/^simulasi\./.test(location.hostname)) $('#panelLink').href = `${location.protocol}//${location.hostname.replace(/^simulasi\./, 'cctv.')}/`;
+
+/* --------------------------------------------------------------- renderer */
+const stage = $('#stage');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.localClippingEnabled = true;
+const ABOVE_FLOOR = [new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.01)];
+const OUT = -0.2;   // halaman, jalur samping and the ground sit 20 cm below the house floor (y = 0)
+// walls are cut at this height in the overview (doll-house plan), full height when zoomed in
+const WALL_CUT = new THREE.Plane(new THREE.Vector3(0, -1, 0), 100);
+const WALL_DECOR = [];
+stage.appendChild(renderer.domElement);
+
+const labelR = new CSS2DRenderer();
+labelR.setSize(innerWidth, innerHeight);
+Object.assign(labelR.domElement.style, { position: 'fixed', inset: '0', pointerEvents: 'none' });
+labelR.domElement.classList.add('lbls');
+stage.appendChild(labelR.domElement);
+
+const scene = new THREE.Scene();
+// A phone held upright is narrow: look along the house's long side (back → front
+// runs up the screen) from further away, with a wider lens.
+const portrait = () => innerWidth / innerHeight < 0.8;
+const camFov = () => portrait() ? 55 : 42;
+const camera = new THREE.PerspectiveCamera(camFov(), innerWidth / innerHeight, 0.05, 140);
+const HOME_WIDE = { pos: V(-11, 19.5, 10.5), target: V(-0.6, 0, 0.2) };
+const HOME_TALL = { pos: V(-20.6, 28, 5.6), target: V(0.4, 0, -0.3) };
+const HOME = { pos: new THREE.Vector3(), target: new THREE.Vector3() };
+const setHome = () => { const h = portrait() ? HOME_TALL : HOME_WIDE; HOME.pos.copy(h.pos); HOME.target.copy(h.target); };
+setHome();
+camera.position.copy(HOME.pos);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.copy(HOME.target);
+controls.enableDamping = true;
+controls.maxPolarAngle = Math.PI * 0.49;
+controls.minDistance = 0.6;
+controls.maxDistance = 36;
+
+/* ------------------------------------------------------- lights + mats */
+const LIGHT = { bg: 0xE4E8EC, hemiSky: 0xEAF2FF, hemiGround: 0xA89884, hemi: 0.45, env: 0.35, exposure: 0.95,
+  sun: 0xFFEBCF, sunI: 3.4, roomI: 5.5, bar: 0.9, glow: 0.15 };
+
+const std = (color, roughness = .6, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness, ...extra });
+const M = {
+  metal: std(0x3A3F47, .4, { metalness: .6 }),
+  steel: std(0x9AA0A6, .35, { metalness: .8 }),
+  black: std(0x15171B, .35, { metalness: .2 }),
+  matte: std(0x1E2126, .75),
+  grey: std(0x2C3038, .55),
+  white: std(0xF2F3F5, .4),
+  plasticW: std(0xF6F6F4, .45),
+  frame: std(0x555B61, .5),
+  gold: std(0xB8893A, .35, { metalness: .7 }),
+  woodL: std(0xBE7440, .5),     // meja kiri
+  woodR: std(0x8B4A2B, .45),    // meja kanan
+  teak: std(0x7A3F1D, .4),      // lemari jati, bangku TV
+  bench: std(0x8E5A34, .6),
+  cable: std(0x1E2126, .6),
+  cableW: std(0xE9EAEC, .6),
+  glass: new THREE.MeshPhysicalMaterial({ color: 0xD8EEDC, roughness: .05, transmission: .85, transparent: true, opacity: .3, depthWrite: false }),
+  glassDark: new THREE.MeshPhysicalMaterial({ color: 0x14181E, roughness: .08, metalness: .1, transparent: true, opacity: .55, depthWrite: false }),
+  ground: std(0xCBCFC8, 1),
+};
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+const hemi = new THREE.HemisphereLight();
+const sun = new THREE.DirectionalLight();
+sun.position.set(6, 11, 4);
+sun.target.position.set(-0.5, 0, -1);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -11, right: 11, top: 11, bottom: -11, near: 1, far: 30 });
+sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.02;
+scene.add(hemi, sun, sun.target);
+// ceiling lamps: one per ~4.5 m of room length (the main room is long)
+const roomLights = SITE.rooms.filter(r => !r.outdoor).flatMap(r => {
+  const n = Math.max(1, Math.round((r.z1 - r.z0) / 4.5));
+  return Array.from({ length: n }, (_, i) => {
+    const l = new THREE.PointLight(0xFFF6EA, 0, 0, 2);
+    l.position.set((r.x0 + r.x1) / 2, r.h - 0.3, r.z0 + (r.z1 - r.z0) * (i + 0.5) / n);
+    scene.add(l); return l;
+  });
+});
+const deskLights = { bar: null, barMesh: null, glow: null };
+
+function applyTheme() {
+  const p = LIGHT;
+  scene.background = new THREE.Color(p.bg);
+  scene.environmentIntensity = p.env;
+  renderer.toneMappingExposure = p.exposure;
+  hemi.color.setHex(p.hemiSky); hemi.groundColor.setHex(p.hemiGround); hemi.intensity = p.hemi;
+  sun.color.setHex(p.sun); sun.intensity = p.sunI;
+  roomLights.forEach(l => (l.intensity = p.roomI));
+  deskLights.bar.intensity = p.bar;
+  deskLights.glow.intensity = p.glow;
+}
+
+/* --------------------------------------------------------------- helpers */
+function box(w, h, d, mat, x = 0, y = 0, z = 0, parent) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true;
+  parent && parent.add(m);
+  return m;
+}
+function cyl(rt, rb, h, mat, x = 0, y = 0, z = 0, parent, seg = 20) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, h, seg), mat);
+  m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true;
+  parent && parent.add(m);
+  return m;
+}
+function glowMat(color) { return new THREE.MeshBasicMaterial({ color, toneMapped: false }); }
+function led(color, r, parent, x, y, z) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 8), glowMat(color));
+  m.position.set(x, y, z); parent.add(m);
+  return m;
+}
+function tube(points, r, mat, parent) {
+  const m = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points.map(p => V(...p))), 48, r, 6), mat);
+  m.castShadow = true; (parent || scene).add(m); return m;
+}
+function canvasTex(w, h, draw, srgb = true) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+}
+const labels = [];
+function label(parent, y, html = '', cls = '', always = false) {
+  const el = document.createElement('div');
+  el.className = 'label' + (cls ? ' ' + cls : ''); el.innerHTML = html;
+  const o = new CSS2DObject(el); o.position.set(0, y, 0);
+  parent.add(o);
+  const L = { o, el, html, base: cls, always }; labels.push(L);
+  return L;
+}
+function setLabel(L, html, cls = '') {
+  if (L.html !== html) { L.el.innerHTML = html; L.html = html; }
+  L.el.className = 'label' + (cls ? ' ' + cls : '') + (L.key ? ' tap' : '');
+}
+function visibleChain(o) { for (; o; o = o.parent) if (!o.visible) return false; return true; }
+
+const R = {};
+const pickable = [];
+function register(key, obj, pick = true) {
+  obj.userData.key = key; R[key] = obj;
+  if (pick) pickable.push(obj);
+  if (!obj.parent) scene.add(obj);
+  return obj;
+}
+const ALWAYS = new Set(['site', 'furniture']);
+const site = register('site', new THREE.Group(), false);
+const furn = register('furniture', new THREE.Group(), false);
+
+/* ------------------------------------------------------- room geometry */
+function wallFrames(r) {
+  return {
+    back:  { o: [0, 0, r.z0], rotY: 0,            s: 1,  span: [r.x0, r.x1] },
+    front: { o: [0, 0, r.z1], rotY: Math.PI,      s: -1, span: [-r.x1, -r.x0] },
+    left:  { o: [r.x0, 0, 0], rotY: Math.PI / 2,  s: -1, span: [-r.z1, -r.z0] },
+    right: { o: [r.x1, 0, 0], rotY: -Math.PI / 2, s: 1,  span: [r.z0, r.z1] },
+  };
+}
+const roomById = id => SITE.rooms.find(r => r.id === id);
+/* a group standing on a wall at `at`, height y; its +z points into the room, +x runs along the wall */
+function onWall(roomId, wall, at, y = 0, out = 0) {
+  const W = wallFrames(roomById(roomId))[wall], g = new THREE.Group();
+  g.rotation.y = W.rotY; g.position.set(...W.o);
+  g.translateX(W.s * at); g.translateY(y); g.translateZ(out);
+  return g;
+}
+
+/* wall paint, as a texture laid out in metres: u along the wall, v = height */
+function makeWallTex(cfg, H, band) {
+  const PX = 160;
+  const t = canvasTex(PX * 2, Math.round(PX * H), (g, w, h) => {
+    const py = y => h - y * PX;
+    g.fillStyle = css(cfg.color); g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 900; i++) {
+      g.fillStyle = `rgba(${Math.random() > .5 ? '0,0,0' : '255,255,255'},${Math.random() * .035})`;
+      g.fillRect(Math.random() * w, Math.random() * h, 4 + Math.random() * 10, 3 + Math.random() * 8);
+    }
+    if (cfg.low === 'stone') {
+      const top = py(cfg.lowH);
+      g.fillStyle = '#6f675e'; g.fillRect(0, top, w, h - top);
+      for (let y = top; y < h; y += 9) {
+        for (let x = -Math.random() * 30; x < w; ) {
+          const len = 14 + Math.random() * 40, sh = 90 + Math.random() * 90 | 0;
+          g.fillStyle = `rgb(${sh + 20},${sh + 12},${sh})`; g.fillRect(x, y + 1, len - 2, 7);
+          x += len;
+        }
+      }
+      g.fillStyle = '#4b453e'; g.fillRect(0, top - 3, w, 4);
+    } else if (cfg.low) {
+      g.fillStyle = css(cfg.low); g.fillRect(0, py(cfg.lowH), w, h - py(cfg.lowH));
+    }
+    if (band) {
+      g.fillStyle = css(band); g.fillRect(0, py(H), w, 0.34 * PX);
+      g.fillStyle = '#F5F3EE'; g.fillRect(0, py(H), w, 0.07 * PX); g.fillRect(0, py(H - 0.34), w, 0.035 * PX);
+    }
+    if (cfg.low !== 'stone' && !cfg.outdoor) {
+      g.fillStyle = '#ECEAE5'; g.fillRect(0, py(0.1), w, 0.1 * PX);
+      g.fillStyle = 'rgba(0,0,0,.12)'; g.fillRect(0, py(0.1), w, 2);
+    }
+  });
+  t.wrapS = THREE.RepeatWrapping;
+  t.repeat.set(1 / 2, 1 / H);            // u: metres → 2 m per texture width; v: 0..H
+  return t;
+}
+const floorTex = {
+  tile: (w, d) => {
+    const t = canvasTex(256, 256, (g) => {
+      g.fillStyle = '#ECEAE5'; g.fillRect(0, 0, 256, 256);
+      for (let i = 0; i < 500; i++) { g.fillStyle = `rgba(150,140,125,${Math.random() * .06})`; g.fillRect(Math.random() * 256, Math.random() * 256, 3, 3); }
+      g.strokeStyle = '#CFCAC0'; g.lineWidth = 3; g.strokeRect(0, 0, 256, 256);
+    });
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(w / 0.6, d / 0.6);
+    return std(0xffffff, .22, { map: t });
+  },
+  hex: (w, d) => {                       // hexagonal paving blocks, as in the carport photo
+    const r = 50, W = 3 * r, Hh = Math.sqrt(3) * r;
+    const t = canvasTex(W, Math.round(Hh), (g, cw, ch) => {
+      g.fillStyle = '#4c3f39'; g.fillRect(0, 0, cw, ch);
+      const hexAt = (cx, cy) => {
+        g.beginPath();
+        for (let i = 0; i < 6; i++) { const a = Math.PI / 3 * i; g.lineTo(cx + (r - 3) * Math.cos(a), cy + (r - 3) * Math.sin(a)); }
+        g.closePath();
+        const s = 120 + Math.random() * 40 | 0;
+        g.fillStyle = `rgb(${s + 18},${s},${s - 8})`; g.fill();
+      };
+      for (const [cx, cy] of [[0, 0], [W, 0], [0, ch], [W, ch], [W / 2, ch / 2], [W / 2, -ch / 2], [W / 2, ch * 1.5]]) hexAt(cx, cy);
+    });
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(w / 0.42, d / 0.243);
+    return std(0xffffff, .85, { map: t });
+  },
+};
+
+function curtainMat() {
+  const t = canvasTex(64, 256, (g, w, h) => {
+    const gr = g.createLinearGradient(0, 0, 0, h);
+    gr.addColorStop(0, '#efe4d4'); gr.addColorStop(0.45, '#d9c3cf'); gr.addColorStop(0.75, '#8d4d86'); gr.addColorStop(1, '#6d3268');
+    g.fillStyle = gr; g.fillRect(0, 0, w, h);
+    g.globalAlpha = .35; g.fillStyle = '#5a2a56';
+    for (let i = 0; i < 18; i++) { g.beginPath(); g.arc(Math.random() * w, 40 + Math.random() * 120, 3 + Math.random() * 6, 0, 7); g.fill(); }
+  });
+  return std(0xffffff, .95, { map: t, side: THREE.DoubleSide });
+}
+const CURTAIN = curtainMat();
+function curtain(parent, x, h, width, tied = true) {
+  const geo = new THREE.PlaneGeometry(width, h, 28, 12), p = geo.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const px = p.getX(i), py = p.getY(i);
+    const pinch = tied ? 1 - 0.55 * Math.exp(-Math.pow((py + h * 0.18) / (h * 0.12), 2)) : 1;
+    p.setX(i, px * pinch);
+    p.setZ(i, Math.sin(px * 70) * 0.022);
+  }
+  geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, CURTAIN);
+  m.position.set(x, h / 2, 0.1); m.castShadow = true; parent.add(m);
+  return m;
+}
+
+function buildWindow(o, g) {
+  const t = 0.06, dep = 0.16, fm = M.frame;
+  box(o.w + 2 * t, t, dep, fm, 0, -t / 2, 0, g);
+  box(o.w + 2 * t, t, dep, fm, 0, o.h + t / 2, 0, g);
+  for (const s of [-1, 1]) box(t, o.h, dep, fm, s * (o.w + t) / 2, o.h / 2, 0, g);
+  // glass leaves with their own (white) sashes
+  box(o.w, 0.03, 0.03, M.white, 0, o.h * 0.68, -0.03, g);
+  box(0.03, o.h, 0.03, M.white, 0, o.h / 2, -0.03, g);
+  const glass = new THREE.Mesh(new THREE.PlaneGeometry(o.w, o.h), M.glass);
+  glass.position.set(0, o.h / 2, -0.05); g.add(glass);
+  if (o.grill) {                       // ornamental iron bars (gold), as on the photo
+    const bars = 5;
+    for (let i = 1; i < bars; i++) cyl(0.007, 0.007, o.h - 0.04, M.gold, -o.w / 2 + i * o.w / bars, o.h / 2, 0.02, g, 8);
+    for (const yy of [0.12, 0.5, 0.88]) {
+      const b = cyl(0.007, 0.007, o.w - 0.04, M.gold, 0, o.h * yy, 0.02, g, 8); b.rotation.z = Math.PI / 2;
+    }
+    const arch = new THREE.Mesh(new THREE.TorusGeometry(o.w * 0.28, 0.008, 6, 32, Math.PI), M.gold);
+    arch.position.set(0, o.h * 0.62, 0.022); arch.castShadow = true; g.add(arch);
+    for (const s of [-1, 1]) {
+      const leg = cyl(0.008, 0.008, o.h * 0.42, M.gold, s * o.w * 0.28, o.h * 0.41, 0.022, g, 8);
+    }
+    const knot = new THREE.Mesh(new THREE.TorusGeometry(0.035, 0.008, 6, 16), M.gold);
+    knot.position.set(0, o.h * 0.88, 0.022); g.add(knot);
+  }
+}
+function buildDoor(o, g) {
+  const t = 0.07;
+  for (const s of [-1, 1]) box(t, o.h, 0.16, M.frame, s * (o.w + t) / 2, o.h / 2, 0, g);
+  box(o.w + 2 * t, t, 0.16, M.frame, 0, o.h + t / 2, 0, g);
+  const dm = std(o.color, .55);
+  const hinge = new THREE.Group(); hinge.position.set(o.w / 2, 0, 0.04); g.add(hinge);
+  const leaf = new THREE.Group(); leaf.position.x = -o.w / 2; hinge.add(leaf);
+  box(o.w - 0.02, o.h - 0.02, 0.04, dm, 0, o.h / 2, 0, leaf);
+  for (const [py, ph] of [[0.5, 0.6], [1.15, 0.5], [1.7, 0.45]]) box(o.w * 0.62, ph, 0.012, dm, 0, py, 0.024, leaf);
+  const knob = new THREE.Mesh(new THREE.SphereGeometry(0.025, 12, 8), M.gold);
+  knob.position.set(-o.w / 2 + 0.1, 1.0, 0.04); leaf.add(knob);
+  hinge.rotation.y = o.open || 0;
+}
+/* two leaves hinged on both jambs (pintu ganda) */
+function buildDoubleDoor(o, g) {
+  const t = 0.07, half = o.w / 2;
+  for (const s of [-1, 1]) box(t, o.h, 0.16, M.frame, s * (o.w + t) / 2, o.h / 2, 0, g);
+  box(o.w + 2 * t, t, 0.16, M.frame, 0, o.h + t / 2, 0, g);
+  const dm = std(o.color, .55);
+  for (const s of [-1, 1]) {
+    const hinge = new THREE.Group(); hinge.position.set(s * half, 0, 0.04); g.add(hinge);
+    const leaf = new THREE.Group(); leaf.position.x = -s * half / 2; hinge.add(leaf);
+    box(half - 0.015, o.h - 0.02, 0.04, dm, 0, o.h / 2, 0, leaf);
+    for (const [py, ph] of [[0.5, 0.6], [1.15, 0.5], [1.75, 0.5]]) box(half * 0.62, ph, 0.012, dm, 0, py, 0.024, leaf);
+    const knob = new THREE.Mesh(new THREE.SphereGeometry(0.022, 12, 8), M.gold);
+    knob.position.set(-s * (half / 2 - 0.07), 1.0, 0.04); leaf.add(knob);
+    hinge.rotation.y = s * (o.open || 0);
+  }
+}
+
+/* --------------------------------------------------------------- build */
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), M.ground);
+ground.rotation.x = -Math.PI / 2; ground.position.y = OUT - 0.012; ground.receiveShadow = true;
+site.add(ground);
+
+for (const r of SITE.rooms) {
+  const w = r.x1 - r.x0, d = r.z1 - r.z0;
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(w, d), floorTex[r.floor](w, d));
+  floor.rotation.x = -Math.PI / 2; floor.position.set((r.x0 + r.x1) / 2, r.fy ?? (r.outdoor && !r.raised ? OUT : 0), (r.z0 + r.z1) / 2);
+  floor.receiveShadow = true; site.add(floor);
+
+  const frames = wallFrames(r);
+  for (const [name, wcfg] of Object.entries(r.walls)) {
+    const W = frames[name];
+    const ops = SITE.openings.filter(o => o.room === r.id && o.wall === name);
+    // a wall may be split into segments with their own paint, band or height
+    for (const seg of (wcfg.segs || [{}])) {
+      const cfg = { ...wcfg, ...seg }, H = cfg.h || r.h;
+      let [xa, xb] = W.span;
+      if (seg.from !== undefined) { const p = W.s * seg.from, q = W.s * seg.to; xa = Math.min(p, q); xb = Math.max(p, q); }
+      if (!r.outdoor) {                    // reach into the 15 cm gap so neighbouring walls meet (no see-through slits)
+        if (Math.abs(xa - W.span[0]) < 1e-6) xa -= 0.08;
+        if (Math.abs(xb - W.span[1]) < 1e-6) xb += 0.08;
+      }
+      const mine = ops.filter(o => { const c = W.s * o.at; return c > xa && c < xb; });
+      const notches = mine.filter(o => ['door', 'door2', 'arch', 'doorway'].includes(o.type))
+        .map(o => ({ x0: W.s * o.at - o.w / 2, x1: W.s * o.at + o.w / 2, h: o.h })).sort((a, b) => a.x0 - b.x0);
+      const yb = r.outdoor && !r.raised ? OUT : 0;   // outdoor walls reach down to the lower ground
+      const sh = new THREE.Shape(); sh.moveTo(xa, yb);
+      for (const n of notches) { sh.lineTo(n.x0, yb); sh.lineTo(n.x0, n.h); sh.lineTo(n.x1, n.h); sh.lineTo(n.x1, yb); }
+      sh.lineTo(xb, yb); sh.lineTo(xb, H); sh.lineTo(xa, H); sh.lineTo(xa, yb);
+      for (const o of mine.filter(o => ['window', 'glassblock', 'hole'].includes(o.type))) {
+        const c = W.s * o.at, p = new THREE.Path();
+        p.moveTo(c - o.w / 2, o.y); p.lineTo(c + o.w / 2, o.y); p.lineTo(c + o.w / 2, o.y + o.h); p.lineTo(c - o.w / 2, o.y + o.h);
+        sh.holes.push(p);
+      }
+      const band = r.outdoor ? null : (cfg.band ?? r.band);
+      const mat = std(0xffffff, .92, { map: makeWallTex({ ...cfg, outdoor: r.outdoor }, H, band), clippingPlanes: [WALL_CUT], side: THREE.DoubleSide });
+      const wall = new THREE.Mesh(new THREE.ShapeGeometry(sh), mat);
+      wall.position.set(...W.o); wall.rotation.y = W.rotY;
+      wall.castShadow = wall.receiveShadow = true;
+      site.add(wall);
+    }
+  }
+}
+for (const [x, z, text] of [[-0.4, -0.6, 'Area kerja'], [0.2, 2.2, 'Area TV'], [3.0, -4.4, 'Area luar · CCTV'], [-3.45, -4.6, 'Mushalla'], [-3.0, -3.39, 'Lorong ke dapur'], [-3.45, -1.2, 'Kamar 1'], [-3.45, 1.675, 'Lorong'], [-3.45, 4.4, 'Kamar 2'], [-7.0, -0.3, 'Dapur'], [-7.0, 4.3, 'Kamar 3'], [-8.2, -5.3, 'Toilet'], [-8.3, 5.3, 'Toilet'], [3.75, 0.9, 'Ruang tamu'], [3.75, 3.4, 'Kamar depan'], [7.05, 0.2, 'Halaman depan']]) {
+  const tag = new THREE.Object3D(); tag.position.set(x, 0.05, z); site.add(tag); label(tag, 0, text, 'room', true);
+}
+
+for (const o of SITE.openings) {
+  const g = onWall(o.room, o.wall, o.at, o.y || 0);
+  if (o.type === 'window') buildWindow(o, g);
+  else if (o.type === 'door') buildDoor(o, g);
+  else if (o.type === 'door2') buildDoubleDoor(o, g);
+  else if (o.type === 'glassblock') {
+    box(o.w, o.h, 0.1, std(0xCFE3EA, .15, { transparent: true, opacity: .8 }), 0, o.h / 2, 0, g);
+    for (const s of [-1, 1]) { box(o.w, 0.01, 0.11, M.white, 0, o.h / 2 + s * 0.0, 0, g).rotation.z = s * Math.PI / 4; }
+  } else if (o.type === 'arch' && o.curtain) {
+    const rod = cyl(0.012, 0.012, o.w + 0.5, M.gold, 0, o.h + 0.12, 0.1, g, 10); rod.rotation.z = Math.PI / 2;
+    for (const s of [-1, 1]) curtain(g, s * (o.w / 2 + 0.05), o.h + 0.1, 0.42);
+  }
+  site.add(g);
+}
+// roster (ventilation blocks) high on the back walls, as in the photos
+for (const [room, wall, xs] of [['utama', 'back', [-1.6, -0.95, 0.35, 0.75, 1.15, 1.55]], ['utama', 'front', [-0.75, -0.5, 0.1, 0.35]],
+                                 ['luar', 'left', [-4.95, -4.55]]]) {
+  for (const x of xs) {
+    const g = onWall(room, wall, x, 2.32);
+    box(0.1, 0.18, 0.02, std(0x2A2D31, .8), 0, 0.09, 0.005, g);
+    box(0.06, 0.13, 0.021, std(0x4a4f55, .6), 0, 0.09, 0.006, g);
+    site.add(g);
+  }
+}
+
+/* ---------------------------------------------------- screen textures */
+const codeTex = canvasTex(512, 300, (g, w, h) => {
+  g.fillStyle = '#16181d'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#20232a'; g.fillRect(0, 0, 90, h);
+  for (let y = 20; y < h; y += 11) {
+    g.fillStyle = ['#6aa0ff', '#d6d9de', '#9ccc65', '#e0a85c', '#8b93a0'][Math.random() * 5 | 0];
+    g.fillRect(110 + (Math.random() * 3 | 0) * 14, y, 60 + Math.random() * 260, 4);
+  }
+});
+const gameMenuTex = canvasTex(512, 300, (g, w, h) => {
+  const gr = g.createLinearGradient(0, 0, w, h); gr.addColorStop(0, '#2b1d5c'); gr.addColorStop(.5, '#4a6ad6'); gr.addColorStop(1, '#d14b8f');
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  g.fillStyle = 'rgba(255,255,255,.85)'; g.font = '700 34px sans-serif'; g.fillText('PRISMATIC', 40, 120);
+  g.fillStyle = '#f5c518'; g.fillRect(40, 150, 90, 26);
+  g.fillStyle = 'rgba(0,0,0,.35)'; g.fillRect(0, 210, w, 90);
+});
+function screenMat(tex) { return new THREE.MeshBasicMaterial({ map: tex, toneMapped: false }); }
+
+/* TV (PS5 picture), animated */
+const tvc = document.createElement('canvas'); tvc.width = 320; tvc.height = 180;
+const tvg = tvc.getContext('2d');
+const tvTex = new THREE.CanvasTexture(tvc); tvTex.colorSpace = THREE.SRGBColorSpace;
+
+/* ultrawide panel: the live CCTV view */
+const mc = document.createElement('canvas'); mc.width = 840; mc.height = 360;
+const mg = mc.getContext('2d');
+const mtex = new THREE.CanvasTexture(mc); mtex.colorSpace = THREE.SRGBColorSpace;
+
+/* ------------------------------------------------------- furniture etc */
+function monitorFlat(w, h, mat, standH = 0.12) {
+  const g = new THREE.Group();
+  box(w + 0.02, h + 0.02, 0.025, M.black, 0, standH + h / 2, 0, g);
+  const s = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat); s.position.set(0, standH + h / 2, 0.0131); g.add(s);
+  box(0.05, standH + 0.05, 0.03, M.matte, 0, (standH + 0.05) / 2, -0.04, g);
+  box(0.22, 0.012, 0.16, M.matte, 0, 0.006, -0.02, g);
+  return g;
+}
+function pcCase({ w, h, d, fans, rgb }) {           // glass side faces +x
+  const g = new THREE.Group();
+  box(w, 0.02, d, M.black, 0, 0.01, 0, g); box(w, 0.02, d, M.black, 0, h - 0.01, 0, g);
+  box(0.02, h, d, M.black, -w / 2 + 0.01, h / 2, 0, g);
+  box(w, h, 0.02, M.black, 0, h / 2, -d / 2 + 0.01, g);
+  box(w, h, 0.01, M.glassDark, 0, h / 2, d / 2 - 0.005, g);
+  const side = new THREE.Mesh(new THREE.PlaneGeometry(d, h), M.glassDark);
+  side.rotation.y = Math.PI / 2; side.position.set(w / 2, h / 2, 0); g.add(side);
+  box(w * 0.5, h * 0.55, d * 0.5, M.grey, -w * 0.1, h * 0.55, -d * 0.1, g);           // board + GPU block
+  for (const [fx, fy, fz, r] of fans) {
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(r, 0.006, 6, 28), glowMat(rgb));
+    ring.position.set(fx, fy, fz); ring.rotation.y = Math.PI / 2; g.add(ring);
+  }
+  const strip = box(0.004, 0.012, d * 0.8, glowMat(rgb), w / 2 - 0.02, h * 0.3, 0, g);
+  strip.castShadow = false;
+  return g;
+}
+function keyboard(w, d, base, keys) {
+  const g = new THREE.Group();
+  box(w, 0.025, d, base, 0, 0.0125, 0, g);
+  const k = box(w - 0.02, 0.012, d - 0.02, keys, 0, 0.03, 0, g);
+  return g;
+}
+function mouse(color) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(0.03, 16, 10), std(color, .4));
+  m.scale.set(1, 0.45, 1.7); m.position.y = 0.012; m.castShadow = true; return m;
+}
+function fan(r, standH, wall = false) {
+  const g = new THREE.Group(), head = new THREE.Group();
+  if (wall) { box(0.08, 0.12, 0.1, M.black, 0, 0, 0.05, g); head.position.set(0, -0.05, 0.16); head.rotation.x = 0.35; }
+  else { cyl(0.08, 0.09, 0.02, M.black, 0, 0.01, 0, g); cyl(0.012, 0.012, standH, M.black, 0, standH / 2, 0, g); head.position.y = standH; }
+  g.add(head);
+  const guard = new THREE.Mesh(new THREE.TorusGeometry(r, 0.006, 6, 36), M.black); head.add(guard);
+  for (let i = 1; i < 4; i++) { const t = new THREE.Mesh(new THREE.TorusGeometry(r * i / 4, 0.002, 4, 28), M.black); head.add(t); }
+  cyl(0.045, 0.05, 0.08, M.black, 0, 0, -0.05, head).rotation.x = Math.PI / 2;
+  const blades = new THREE.Group(); blades.position.z = 0.005; head.add(blades);
+  for (let i = 0; i < 3; i++) {
+    const b = box(r * 0.8, 0.005, r * 0.3, std(0x2c3e50, .4, { transparent: true, opacity: .85 }), r * 0.42, 0, 0, null);
+    b.rotation.x = Math.PI / 2; const p = new THREE.Group(); p.rotation.z = i * 2.094; p.add(b); blades.add(p);
+  }
+  g.userData.blades = blades;
+  return g;
+}
+const spinning = [];
+
+/* ---- ruang kerja: meja kiri (rangka besi), menempel dinding kiri, menghadap -x */
+const TOP_L = 0.75, TOP_R = 0.76;
+{
+  const g = new THREE.Group(); g.position.set(-1.49, 0, -1.55); furn.add(g);
+  box(0.6, 0.03, 1.2, M.woodL, 0, TOP_L - 0.015, 0, g);
+  for (const sz of [-1, 1]) {                         // black square tube frame
+    for (const sx of [-1, 1]) box(0.03, TOP_L - 0.03, 0.03, M.black, sx * 0.27, (TOP_L - 0.03) / 2, sz * 0.57, g);
+    box(0.57, 0.03, 0.03, M.black, 0, 0.03, sz * 0.57, g);
+  }
+  box(0.03, 0.03, 1.14, M.black, 0.27, 0.03, 0, g);
+  box(0.5, 0.012, 1.0, M.bench, 0, 0.12, 0, g);       // lower shelf
+  const mat = box(0.42, 0.004, 0.85, std(0x2D4A86, .9), 0.05, TOP_L + 0.002, 0.12, g);
+  const mon = monitorFlat(0.53, 0.3, screenMat(gameMenuTex)); mon.rotation.y = Math.PI / 2; mon.position.set(-0.2, TOP_L, 0.15); g.add(mon);
+  const kb = keyboard(0.13, 0.34, std(0x9EC3E6, .5), std(0xF3EFE6, .6)); kb.position.set(0.1, TOP_L, 0.12); g.add(kb);
+  const ms = mouse(0xF2E9F5); ms.position.set(0.12, TOP_L, -0.18); g.add(ms);
+  const head = new THREE.Mesh(new THREE.TorusGeometry(0.08, 0.018, 8, 20, Math.PI), M.black);
+  head.position.set(0.08, TOP_L + 0.03, -0.32); head.rotation.set(-Math.PI / 2, 0, 0.3); g.add(head);
+  const pc = pcCase({ w: 0.22, h: 0.44, d: 0.4, rgb: 0x8FB8FF, fans: [[0.06, 0.32, 0.08, 0.05], [0.06, 0.32, -0.08, 0.05], [0.0, 0.08, 0.02, 0.045]] });
+  pc.position.set(-0.12, TOP_L, -0.38); g.add(pc);
+  const df = fan(0.12, 0.3); df.position.set(-0.15, TOP_L, 0.5); df.rotation.y = Math.PI / 2 + 0.5; g.add(df); spinning.push(df.userData.blades);
+  cyl(0.06, 0.06, 0.2, M.black, -0.1, 0.24, -0.35, g);  // speaker on the shelf
+}
+/* pegboard on the left wall above the left desk */
+{
+  const g = onWall('utama', 'left', -1.7, 1.08, 0.01); furn.add(g);
+  const dots = canvasTex(128, 96, (c, w, h) => { c.fillStyle = '#F4F4F1'; c.fillRect(0, 0, w, h); c.fillStyle = '#C9C8C2'; for (let y = 6; y < h; y += 10) for (let x = 6; x < w; x += 10) { c.beginPath(); c.arc(x, y, 2, 0, 7); c.fill(); } });
+  box(0.62, 0.42, 0.015, std(0xffffff, .6, { map: dots }), 0.05, 0.42, 0, g);
+  box(0.26, 0.3, 0.015, std(0xffffff, .6, { map: dots }), 0.2, 0.0, 0, g);
+  for (const [x, y] of [[0.22, 0.6], [0.22, 0.44], [0.22, 0.28]]) box(0.16, 0.012, 0.09, M.plasticW, x, y, 0.05, g);
+  const c1 = new THREE.Mesh(new THREE.SphereGeometry(0.045, 12, 8), M.white); c1.scale.set(1.4, 0.6, 1); c1.position.set(0.22, 0.64, 0.05); g.add(c1);
+  const c2 = c1.clone(); c2.material = M.black; c2.position.y = 0.48; g.add(c2);
+  for (const x of [-0.2, -0.12, -0.04]) box(0.012, 0.05, 0.03, M.plasticW, x, 0.58, 0.02, g);
+  const coil = new THREE.Mesh(new THREE.TorusGeometry(0.07, 0.008, 6, 24), M.black); coil.position.set(-0.25, 0.2, 0.03); g.add(coil);
+}
+/* pegboard hung on the left window's grill */
+{
+  const g = onWall('utama', 'back', -1.05, 1.15, 0.06); furn.add(g);
+  box(0.3, 0.24, 0.012, M.plasticW, 0, 0, 0, g);
+  for (const x of [-0.07, 0.07]) box(0.08, 0.09, 0.06, M.plasticW, x, -0.04, 0.04, g);
+}
+
+/* ---- meja kanan (kayu, laci di depan), menempel dinding kanan, menghadap +x */
+{
+  const g = new THREE.Group(); g.position.set(1.44, 0, -0.25); furn.add(g);   // back end 2 m from the door wall
+  box(0.72, 0.035, 1.5, M.woodR, 0, TOP_R - 0.0175, 0, g);
+  // drawer cabinet at the front end
+  box(0.68, TOP_R - 0.035, 0.42, M.woodR, 0, (TOP_R - 0.035) / 2, 0.52, g);
+  for (const [y, hh] of [[0.6, 0.16], [0.4, 0.18], [0.16, 0.24]]) {
+    box(0.012, hh, 0.36, std(0x7c4124, .45), -0.345, y, 0.52, g);
+    cyl(0.01, 0.01, 0.03, M.gold, -0.36, y, 0.52, g, 8).rotation.z = Math.PI / 2;
+  }
+  // metal legs at the back end
+  for (const sx of [-1, 1]) box(0.03, TOP_R - 0.035, 0.03, M.black, sx * 0.32, (TOP_R - 0.035) / 2, -0.72, g);
+  box(0.64, 0.03, 0.03, M.black, 0, 0.05, -0.72, g);
+  box(0.4, 0.004, 0.9, std(0x14161a, .95), -0.1, TOP_R + 0.002, -0.05, g);              // desk mat
+
+  // curved ultrawide = the CCTV panel; concave side faces -x (the user)
+  const uw = new THREE.Group(); uw.position.set(0.14, TOP_R, -0.1); uw.rotation.y = Math.PI / 2; g.add(uw);
+  const R0 = 1.0, arc = 0.82;
+  mtex.wrapS = THREE.RepeatWrapping; mtex.repeat.x = -1; mtex.offset.x = 1;
+  const scrGeo = new THREE.CylinderGeometry(R0, R0, 0.34, 40, 1, true, -arc / 2, arc); scrGeo.translate(0, 0.32, -R0);
+  const scr = new THREE.Mesh(scrGeo, new THREE.MeshBasicMaterial({ map: mtex, toneMapped: false, side: THREE.BackSide }));
+  uw.add(scr);
+  const shellGeo = new THREE.CylinderGeometry(R0 + 0.012, R0 + 0.012, 0.36, 40, 1, true, -arc / 2 - 0.01, arc + 0.02); shellGeo.translate(0, 0.32, -R0);
+  const shell = new THREE.Mesh(shellGeo, M.black); shell.castShadow = true; uw.add(shell);
+  box(0.06, 0.2, 0.04, M.matte, 0, 0.1, 0.05, uw); box(0.3, 0.012, 0.2, M.matte, 0, 0.006, 0.02, uw);
+  const rgbBar = box(0.7, 0.006, 0.01, glowMat(0xB45CFF), 0, 0.145, 0.03, uw); rgbBar.castShadow = false;
+  // upper 24" on an arm, with the light bar on top
+  const up = monitorFlat(0.53, 0.3, screenMat(codeTex), 0.0); up.position.set(0.18, TOP_R + 0.52, -0.12); up.rotation.y = -Math.PI / 2; g.add(up);
+  box(0.03, 0.52, 0.03, M.matte, 0.3, TOP_R + 0.26, -0.12, g);
+  const barG = new THREE.Group(); barG.position.set(0.12, TOP_R + 0.86, -0.12); g.add(barG);
+  cyl(0.012, 0.012, 0.6, M.black, 0, 0, 0, barG).rotation.x = Math.PI / 2;
+  const barLight = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.006, 0.5), glowMat(0xFFF4E0)); barLight.position.set(-0.012, -0.012, 0); barG.add(barLight);
+  const bar = new THREE.SpotLight(0xFFF1DC, 0, 2.2, 0.9, 0.7, 1.5);
+  bar.position.set(0.04, TOP_R + 0.84, -0.12); bar.target.position.set(-0.2, TOP_R, -0.1);
+  bar.castShadow = true; bar.shadow.mapSize.set(512, 512); bar.shadow.bias = -0.0005;
+  g.add(bar, bar.target);
+  deskLights.bar = bar; deskLights.barMesh = barLight;
+  // mic on an arm
+  box(0.02, 0.4, 0.02, M.black, 0.25, TOP_R + 0.2, 0.3, g);
+  const mic = cyl(0.03, 0.03, 0.17, M.black, 0.16, TOP_R + 0.42, 0.3, g); mic.rotation.z = 0.9;
+  const micRing = new THREE.Mesh(new THREE.TorusGeometry(0.031, 0.004, 6, 20), glowMat(0x6EE7F7)); micRing.position.set(0.12, TOP_R + 0.395, 0.3); micRing.rotation.set(0, Math.PI / 2, 0.9); g.add(micRing);
+  // dual-chamber case at the front end, glass towards the room
+  const pc = pcCase({ w: 0.38, h: 0.34, d: 0.42, rgb: 0xC4A8FF, fans: [[0.1, 0.25, 0.1, 0.055], [0.1, 0.25, -0.1, 0.055], [0.1, 0.09, 0.0, 0.05]] });
+  pc.position.set(0.12, TOP_R, 0.5); pc.rotation.y = Math.PI; g.add(pc);
+  const kb = keyboard(0.13, 0.33, std(0x2B2E34, .5), std(0x7D838C, .6)); kb.position.set(-0.17, TOP_R, -0.12); g.add(kb);
+  const ms = mouse(0xF4F4F2); ms.position.set(-0.15, TOP_R, 0.2); g.add(ms);
+  const bottle = cyl(0.045, 0.045, 0.26, std(0xE8A56B, .2, { transparent: true, opacity: .85 }), -0.1, TOP_R + 0.13, -0.62, g);
+  cyl(0.035, 0.03, 0.09, std(0xDCE8F2, .4), -0.2, TOP_R + 0.045, -0.66, g);     // mug
+  // monitor glow light
+  const glow = new THREE.PointLight(0xC9B5FF, 0, 1.6, 2); glow.position.set(-0.15, TOP_R + 0.3, -0.1); g.add(glow);
+  deskLights.glow = glow;
+}
+/* gaming chair facing the right desk (+x) */
+{
+  const g = new THREE.Group(); g.position.set(0.78, 0, -0.3); g.rotation.y = Math.PI / 2; furn.add(g);
+  for (let i = 0; i < 5; i++) { const p = new THREE.Group(); p.rotation.y = i * 1.2566; g.add(p); box(0.03, 0.03, 0.32, M.black, 0, 0.07, 0.16, p); cyl(0.025, 0.025, 0.04, M.black, 0, 0.03, 0.31, p, 10); }
+
+  const seatG = g; cyl(0.025, 0.03, 0.35, M.steel, 0, 0.25, 0, seatG);
+  const lea = std(0x1A1C20, .5);
+  box(0.52, 0.09, 0.5, lea, 0, 0.47, 0, g);
+  const back = box(0.5, 0.82, 0.1, lea, 0, 0.92, -0.25, g); back.rotation.x = -0.1;
+  box(0.36, 0.1, 0.08, lea, 0, 1.24, -0.27, g);
+  for (const s of [-1, 1]) { box(0.05, 0.22, 0.05, M.black, s * 0.27, 0.6, 0.02, g); box(0.09, 0.03, 0.26, M.black, s * 0.27, 0.72, 0.03, g); }
+}
+/* ring light */
+{
+
+  const rl = new THREE.Group(); rl.position.set(0.9, 0, 0.85); furn.add(rl);
+  for (let i = 0; i < 3; i++) { const p = new THREE.Group(); p.rotation.y = i * 2.094; rl.add(p); const leg = box(0.015, 0.75, 0.015, M.black, 0, 0.33, 0.14, p); leg.rotation.x = -0.4; }
+  cyl(0.012, 0.012, 1.25, M.black, 0, 1.05, 0, rl, 8);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.17, 0.018, 8, 40), glowMat(0xF7F7F2)); ring.position.set(0, 1.62, 0); ring.rotation.y = Math.PI / 2; rl.add(ring);
+  box(0.03, 0.12, 0.07, M.black, 0, 1.62, 0, rl);
+
+  // clock + wall fan on the back wall
+  const clk = onWall('utama', 'back', -0.66, 2.1, 0.02); furn.add(clk); WALL_DECOR.push(clk);
+  box(0.3, 0.4, 0.05, M.teak, 0, 0.2, 0, clk);
+  const face = new THREE.Mesh(new THREE.CircleGeometry(0.1, 24), std(0xF7F3E6, .6)); face.position.set(0, 0.22, 0.026); clk.add(face);
+  for (const [len, rot] of [[0.07, 0.6], [0.05, 2.2]]) { const h = box(0.005, len, 0.004, M.black, 0, 0.22, 0.03, clk); h.geometry.translate(0, len / 2, 0); h.position.y = 0.22; h.rotation.z = rot; }
+  const wf = fan(0.2, 0, true); const wfg = onWall('utama', 'back', -0.12, 2.6, 0); wfg.add(wf); furn.add(wfg); WALL_DECOR.push(wfg); spinning.push(wf.userData.blades);
+}
+
+/* ---- area TV (ujung depan ruang utama): lemari jati, kasur, TV 50" + PS5 */
+{
+  // lemari jati with the old CRT in its niche, against the back wall
+  const g = new THREE.Group(); g.position.set(-0.2, 0, 5.74); g.rotation.y = Math.PI; furn.add(g);
+  const T = M.teak, gl = M.glassDark;
+  box(1.95, 0.7, 0.48, T, 0, 0.35, 0, g);
+  for (const x of [-0.75, -0.25, 0.25, 0.75]) box(0.4, 0.55, 0.01, std(0x6a3516, .4), x, 0.36, 0.245, g);
+  for (const s of [-1, 1]) {
+    box(0.6, 1.3, 0.44, T, s * 0.66, 1.35, 0, g);
+    for (const x of [-0.14, 0.14]) { box(0.24, 1.1, 0.01, gl, s * 0.66 + x, 1.35, 0.225, g); box(0.012, 1.1, 0.014, T, s * 0.66 + x - 0.12, 1.35, 0.226, g); }
+  }
+  box(0.72, 0.5, 0.44, T, 0, 1.75, 0, g);
+  box(0.45, 0.38, 0.01, gl, 0, 1.75, 0.225, g);
+  box(2.05, 0.06, 0.52, T, 0, 2.03, 0, g);                             // crown
+  box(0.72, 0.04, 0.44, T, 0, 1.0, 0, g);
+  const crt = new THREE.Group(); crt.position.set(0, 0.72, 0.0); g.add(crt);
+  box(0.62, 0.44, 0.42, std(0x55585c, .5), 0, 0.22, 0, crt);
+  const crtS = new THREE.Mesh(new THREE.PlaneGeometry(0.48, 0.34), std(0x2a2e33, .15, { metalness: .2 })); crtS.position.set(0, 0.23, 0.211); crt.add(crtS);
+
+  // mattress with a floral cover
+  const flor = canvasTex(256, 256, (c, w, h) => {
+    c.fillStyle = '#8b7b6b'; c.fillRect(0, 0, w, h);
+    for (let i = 0; i < 60; i++) {
+      const x = Math.random() * w, y = Math.random() * h, r = 8 + Math.random() * 16;
+      c.fillStyle = ['#f1e6d6', '#d9c3a8', '#5b4a3e', '#c9a27c'][i % 4];
+      for (let k = 0; k < 6; k++) { c.beginPath(); c.arc(x + Math.cos(k) * r * .5, y + Math.sin(k) * r * .5, r * .45, 0, 7); c.fill(); }
+    }
+  });
+  flor.wrapS = flor.wrapT = THREE.RepeatWrapping; flor.repeat.set(2, 2);
+  const kasur = box(1.6, 0.2, 1.8, std(0xffffff, .95, { map: flor }), -0.95, 0.1, 4.55, furn);
+  const hb = onWall('utama', 'left', 4.55, 0, 0.012); box(1.9, 0.5, 0.024, std(0x3b2a22, .5), 0, 0.25, 0, hb); furn.add(hb);
+}
+/* TV 50" + PS5 on the wooden bench against the left (green) wall — interactive */
+const tvGroup = new THREE.Group();
+{
+  const g = tvGroup; g.position.set(1.56, 0, 4.0); g.rotation.y = -Math.PI / 2;      // on the green right wall, faces -x
+  // bench
+  const B = M.bench;
+  box(1.45, 0.04, 0.4, B, 0, 0.45, 0, g);
+  for (const s of [-1, 1]) { const leg = box(0.04, 0.43, 0.36, B, s * 0.62, 0.215, 0, g); }
+  box(1.2, 0.02, 0.34, B, 0, 0.13, 0, g);
+  box(1.2, 0.08, 0.02, B, 0, 0.4, 0.19, g);
+  // TV 50": 1.11 × 0.64 on two feet
+  const tv = new THREE.Group(); tv.position.set(0.05, 0.47, -0.02); g.add(tv);
+  box(1.12, 0.65, 0.03, M.black, 0, 0.4, 0, tv);
+  const scr = new THREE.Mesh(new THREE.PlaneGeometry(1.09, 0.615), screenMat(tvTex)); scr.position.set(0, 0.4, 0.0155); tv.add(scr);
+  for (const s of [-1, 1]) { const f = box(0.02, 0.1, 0.18, M.black, s * 0.42, 0.04, 0.02, tv); f.rotation.x = 0.3; }
+  // PS5 standing to the left of the TV (as seen by the player)
+  const ps = new THREE.Group(); ps.position.set(-0.62, 0.47, -0.02); g.add(ps);
+  box(0.09, 0.39, 0.25, std(0x15171c, .35), 0, 0.195, 0, ps);
+  for (const s of [-1, 1]) {
+    const shell = box(0.018, 0.4, 0.27, std(0xF5F6F8, .3), s * 0.05, 0.205, 0, ps);
+    shell.scale.z = 1.02;
+  }
+  S.ps5Light = box(0.004, 0.32, 0.004, glowMat(0x8FC4FF), 0.0, 0.2, 0.128, ps);
+  // controller + keyboard/headset left on the bench (photo)
+  const pad = new THREE.Mesh(new THREE.SphereGeometry(0.05, 14, 8), std(0xF2F2F2, .35)); pad.scale.set(1.6, 0.45, 1); pad.position.set(0.48, 0.49, 0.1); g.add(pad);
+  const kb = keyboard(0.34, 0.12, std(0xEEF0F2, .5), std(0xDDE3EA, .6)); kb.position.set(-0.15, 0.47, 0.12); g.add(kb);
+  const hs = new THREE.Mesh(new THREE.TorusGeometry(0.07, 0.02, 8, 18), M.black); hs.rotation.x = -Math.PI / 2; hs.position.set(0.18, 0.49, 0.12); g.add(hs);
+  // power strip on the floor
+  box(0.08, 0.04, 0.32, M.plasticW, 0.78, 0.02, 0.2, g);
+  label(g, 1.35, 'TV 50" + PS5');
+  register('tv', g);
+}
+
+/* ---- area luar: jalur samping rumah, dari bagian belakang sampai pagar (+x) */
+{
+  const c = furn;
+  // green pillar on the boundary wall where the roof ends; the H6C hangs at its top
+  const pil = new THREE.Group(); pil.position.set(4.05, 0, -6.07); c.add(pil);
+  box(0.28, 3.24, 0.26, std(0x7CC92E, .8), 0, 1.62, 0, pil);
+  cyl(0.035, 0.035, 2.8, std(0x8E9499, .5), 0.2, 1.4, 0.16, pil, 10);               // downpipe
+  const beamM = std(0xC5E01E, .75);
+  box(0.26, 0.32, 3.2, beamM, 4.05, 3.04, -4.6, c);                                  // roof edge beam across the path
+  box(5.98, 0.32, 0.22, beamM, 1.06, 3.04, -6.08, c);                                // roof beam over the back part
+  box(0.24, 0.32, 0.9, beamM, -1.81, 3.04, -3.39, c);                                 // beam over the mouth of the corridor to the kitchen
+  box(2.6, 0.08, 0.6, beamM, 3.75, 2.3, -3.32, c);                                  // small canopy over the three windows
+  // yellow ledge along the top of the green walls outside the ruang tamu (back side + front side)
+  for (const l of [box(4.25, 0.22, 0.6, beamM, 4.075, 3.08, -3.3, c), box(0.6, 0.22, 9.6, beamM, 5.9, 3.08, 1.2, c)]) WALL_DECOR.push(l);
+  box(4.45, 0.05, 0.3, std(0x3a3d40, .9), 6.28, 2.31, -6.2, c);                       // wall coping (low part)
+  // gate at the far (+x) end: black frame, yellow panels
+  const gate = new THREE.Group(); gate.position.set(8.5, 0, -4.6); gate.rotation.y = Math.PI / 2; c.add(gate);
+  const gw = 3.2, gh = 1.45;
+  box(gw, 0.05, 0.05, M.black, 0, gh, 0, gate); box(gw, 0.05, 0.05, M.black, 0, 0.08, 0, gate); box(gw, 0.04, 0.04, M.black, 0, 0.35, 0, gate);
+  for (let i = 0; i <= 2; i++) box(0.06, gh, 0.06, M.black, -gw / 2 + i * gw / 2, gh / 2, 0, gate);
+  for (let i = 0; i < 12; i++) {
+    const x = -gw / 2 + 0.13 + i * (gw - 0.26) / 11;
+    box(0.1, 0.95, 0.015, std(0xF0B323, .55), x, 0.88, 0, gate);
+    box(0.015, gh - 0.1, 0.02, M.black, x + 0.07, gh / 2, 0, gate);
+  }
+  // two-wheelers: a motorbike (photo 1, along the house wall) and a scooter + bicycle at the back
+  function bike(x, z, rotY, body, accent, wheelR = 0.24) {
+    const mb = new THREE.Group(); mb.position.set(x, 0, z); mb.rotation.y = rotY; c.add(mb);
+    for (const zz of [-0.62, 0.62]) { const w = new THREE.Mesh(new THREE.TorusGeometry(wheelR, 0.06, 10, 28), M.black); w.rotation.y = Math.PI / 2; w.position.set(0, wheelR + 0.06, zz); w.castShadow = true; mb.add(w); }
+    box(0.22, 0.32, 0.8, std(body, .4), 0, 0.55, 0.05, mb);
+    box(0.24, 0.12, 0.62, std(0x111214, .6), 0, 0.8, 0.22, mb);
+    box(0.26, 0.42, 0.22, std(accent, .35), 0, 0.72, -0.48, mb);
+    const hb = cyl(0.015, 0.015, 0.6, M.steel, 0, 1.0, -0.56, mb, 8); hb.rotation.z = Math.PI / 2;
+    const hl = new THREE.Mesh(new THREE.SphereGeometry(0.07, 12, 8), std(0xDDE3EA, .1)); hl.position.set(0, 0.92, -0.64); mb.add(hl);
+    box(0.2, 0.1, 0.01, std(0xF4F4F2, .5), 0, 0.5, 0.72, mb);                       // plate
+    return mb;
+  }
+  bike(6.0, -3.45, Math.PI / 2, 0x1a1c20, 0xB91C1C);                               // motorbike, nose to the back
+  bike(2.9, -4.3, Math.PI / 2 + 0.15, 0x16181b, 0x16181b);                         // black scooter
+  {
+    const bc = new THREE.Group(); bc.position.set(0.3, 0, -5.3); bc.rotation.y = -Math.PI / 2 - 0.25; c.add(bc);
+    const fm = std(0xBFD8E6, .4, { metalness: .3 });
+    for (const z of [-0.5, 0.5]) { const w = new THREE.Mesh(new THREE.TorusGeometry(0.33, 0.02, 8, 32), M.black); w.rotation.y = Math.PI / 2; w.position.set(0, 0.35, z); bc.add(w); }
+    for (const [y, z, len, rx] of [[0.55, 0, 0.9, Math.PI / 2 - 0.15], [0.6, 0.38, 0.5, 0.3], [0.6, -0.3, 0.5, -0.4]]) { const t = cyl(0.015, 0.015, len, fm, 0, y, z, bc, 8); t.rotation.x = rx; }
+    box(0.3, 0.2, 0.2, std(0x9aa0a6, .4, { metalness: .5 }), 0, 0.82, -0.55, bc);  // basket
+    box(0.12, 0.04, 0.24, M.black, 0, 0.85, 0.35, bc);
+  }
+  // back part: shelf of odds and ends, a small table with basin + water gallon, long bench on the dark wall
+  {
+    const sh = new THREE.Group(); sh.position.set(-1.72, 0, -4.25); sh.rotation.y = Math.PI / 2; c.add(sh);   // against the mushalla wall, clear of the corridor
+    for (const y of [0.15, 0.45, 0.75]) box(0.42, 0.02, 0.36, M.steel, 0, y, 0, sh);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) cyl(0.008, 0.008, 0.8, M.steel, sx * 0.2, 0.4, sz * 0.17, sh, 6);
+    for (const [y, col] of [[0.22, 0xE8E3D6], [0.52, 0x5B8E4F], [0.82, 0xF2F2F2]]) box(0.3, 0.12, 0.25, std(col, .7), 0, y, 0, sh);
+    const tb = new THREE.Group(); tb.position.set(-1.4, 0, -5.5); c.add(tb);
+    box(0.9, 0.04, 0.55, std(0x8E6A45, .7), 0, 0.6, 0, tb);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) box(0.04, 0.6, 0.04, std(0x8E6A45, .7), sx * 0.4, 0.3, sz * 0.24, tb);
+    cyl(0.25, 0.2, 0.22, std(0x6E8C8F, .5), -0.15, 0.73, 0, tb, 24);                 // basin
+    cyl(0.13, 0.13, 0.38, std(0x9FD3E6, .1, { transparent: true, opacity: .6 }), 0.28, 0.81, 0.05, tb, 20); // gallon
+    const bn = new THREE.Group(); bn.position.set(1.6, 0, -5.85); c.add(bn);
+    box(2.2, 0.04, 0.45, std(0xA07C55, .7), 0, 0.55, 0, bn);
+    for (const sx of [-1, 1]) box(0.05, 0.55, 0.4, std(0x8B6A47, .7), sx * 1.0, 0.275, 0, bn);
+    box(0.6, 0.25, 0.4, std(0xF7F7F5, .9), -0.6, 0.7, 0, bn);                        // styrofoam box
+    box(0.32, 0.12, 0.2, std(0xD9262B, .5), 0.25, 0.63, 0, bn);                       // shoe box
+    for (const x of [0.65, 0.85]) box(0.1, 0.08, 0.28, std(0x5D6B7A, .6), x, 0.61, 0, bn);
+  }
+  // front part (towards the gate): clothes rack and the electrical panel on the boundary wall
+  {
+    const rk = new THREE.Group(); rk.position.set(5.2, 0, -5.75); rk.rotation.y = Math.PI / 2; c.add(rk);
+    const rm = std(0x7FA39A, .5, { metalness: .4 });
+    for (const s of [-1, 1]) for (const z of [-0.3, 0.3]) cyl(0.008, 0.008, 1.3, rm, s * 0.22, 0.68, z, rk, 6);
+    for (const y of [0.4, 0.9, 1.3]) for (const z of [-0.3, 0.3]) { const b = cyl(0.006, 0.006, 0.44, rm, 0, y, z, rk, 6); b.rotation.z = Math.PI / 2; }
+    const el = onWall('luar', 'front', 2.1, 1.6, 0.01);                           // kWh meter PLN + MCB, outside next to the green door
+    box(0.3, 0.42, 0.14, std(0x9CA3AF, .5), 0, 0.21, 0.07, el);
+    const mw = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.14), std(0x0f172a, .1)); mw.position.set(0, 0.3, 0.141); el.add(mw);
+    S.powerLed = led(0xEF4444, 0.006, el, 0.07, 0.12, 0.142);
+    box(0.24, 0.3, 0.1, M.black, 0.36, 0.15, 0.05, el);                              // black MCB box
+    box(0.18, 0.04, 0.005, std(0xF8FAFC, .5), 0.36, 0.17, 0.1, el);
+    cyl(0.012, 0.012, 1.4, M.cable, 0, 1.1, 0.04, el, 8);                            // incoming line up to the roof
+    label(el, 0.65, 'Listrik · kWh PLN');
+    register('listrik', el);
+  }
+}
+
+/* ---- decoration: frames, calligraphy, shelf, plants, rugs, mats */
+const ART = {
+  game: (g, w, h) => {            // gaming poster
+    const gr = g.createLinearGradient(0, 0, w, h); gr.addColorStop(0, '#1e1b4b'); gr.addColorStop(.6, '#7c3aed'); gr.addColorStop(1, '#f472b6');
+    g.fillStyle = gr; g.fillRect(0, 0, w, h);
+    g.fillStyle = 'rgba(255,255,255,.9)'; g.beginPath(); g.moveTo(w * .5, h * .18); g.lineTo(w * .78, h * .62); g.lineTo(w * .22, h * .62); g.closePath(); g.fill();
+    g.fillStyle = '#0f172a'; g.beginPath(); g.arc(w * .5, h * .5, w * .1, 0, 7); g.fill();
+    g.fillStyle = '#fff'; g.font = `800 ${w * .11}px sans-serif`; g.textAlign = 'center'; g.fillText('PLAY', w / 2, h * .85);
+  },
+  mountain: (g, w, h) => {        // landscape print
+    let gr = g.createLinearGradient(0, 0, 0, h); gr.addColorStop(0, '#fde68a'); gr.addColorStop(1, '#fb923c');
+    g.fillStyle = gr; g.fillRect(0, 0, w, h);
+    g.fillStyle = '#fef3c7'; g.beginPath(); g.arc(w * .7, h * .35, h * .14, 0, 7); g.fill();
+    for (const [c, y, k] of [['#64748b', .55, 1], ['#334155', .7, 1.4], ['#1e293b', .85, .8]]) {
+      g.fillStyle = c; g.beginPath(); g.moveTo(0, h);
+      for (let x = 0; x <= w; x += w / 12) g.lineTo(x, h * y - Math.abs(Math.sin(x / w * 6 * k)) * h * .22);
+      g.lineTo(w, h); g.fill();
+    }
+  },
+  leaf: (g, w, h) => {            // botanical print
+    g.fillStyle = '#f5f1e8'; g.fillRect(0, 0, w, h);
+    g.strokeStyle = '#3f6212'; g.lineWidth = w * .02;
+    g.beginPath(); g.moveTo(w / 2, h * .9); g.quadraticCurveTo(w * .45, h * .5, w / 2, h * .12); g.stroke();
+    g.fillStyle = '#65a30d';
+    for (let i = 0; i < 6; i++) {
+      const y = h * (.25 + i * .1), s = i % 2 ? 1 : -1;
+      g.beginPath(); g.ellipse(w / 2 + s * w * .14, y, w * .14, h * .035, s * -.5, 0, 7); g.fill();
+    }
+  },
+  abstract: (g, w, h) => {
+    g.fillStyle = '#f8fafc'; g.fillRect(0, 0, w, h);
+    for (const [c, x, y, r] of [['#0ea5e9', .35, .4, .28], ['#f59e0b', .65, .6, .22], ['#10b981', .45, .75, .15]]) {
+      g.fillStyle = c; g.globalAlpha = .85; g.beginPath(); g.arc(w * x, h * y, w * r, 0, 7); g.fill();
+    }
+    g.globalAlpha = 1;
+  },
+  calligraphy: (g, w, h) => {     // dark green with gold strokes
+    g.fillStyle = '#123524'; g.fillRect(0, 0, w, h);
+    g.strokeStyle = '#d4af37'; g.lineWidth = h * .035; g.lineCap = 'round';
+    for (let i = 0; i < 7; i++) {
+      const x = w * (.14 + i * .12);
+      g.beginPath(); g.moveTo(x, h * .3); g.bezierCurveTo(x + w * .05, h * .2, x - w * .04, h * .7, x + w * .06, h * .65); g.stroke();
+    }
+    g.beginPath(); g.moveTo(w * .1, h * .78); g.quadraticCurveTo(w * .5, h * .9, w * .9, h * .76); g.stroke();
+    g.fillStyle = '#d4af37'; for (const x of [.3, .55, .78]) { g.beginPath(); g.arc(w * x, h * .18, h * .03, 0, 7); g.fill(); }
+  },
+};
+function frame(room, wall, at, y, w, h, art, frameColor = 0x1F2328, out = 0.012) {
+  const g = onWall(room, wall, at, y, out); furn.add(g); WALL_DECOR.push(g);
+  box(w + 0.05, h + 0.05, 0.025, std(frameColor, .4, { metalness: frameColor === 0xB8893A ? .6 : 0 }), 0, 0, 0, g);
+  box(w, h, 0.004, M.white, 0, 0, 0.012, g);                                         // passe-partout
+  const pic = new THREE.Mesh(new THREE.PlaneGeometry(w * 0.86, h * 0.86),
+    std(0xffffff, .7, { map: canvasTex(Math.round(256 * w / Math.max(w, h)), Math.round(256 * h / Math.max(w, h)), ART[art]) }));
+  pic.position.z = 0.0145; g.add(pic);
+  return g;
+}
+function plant(x, z, s = 1, potColor = 0xE7E1D6) {
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.scale.setScalar(s); furn.add(g);
+  cyl(0.15, 0.11, 0.3, std(potColor, .6), 0, 0.15, 0, g, 24);
+  cyl(0.135, 0.135, 0.02, std(0x3b2a1e, .9), 0, 0.29, 0, g, 24);
+  const lm = std(0x3F7D3A, .6, { side: THREE.DoubleSide });
+  for (let i = 0; i < 11; i++) {
+    const a = i * 2.4, len = 0.45 + (i % 4) * 0.12;
+    const leaf = new THREE.Mesh(new THREE.SphereGeometry(0.09, 10, 8), lm);
+    leaf.scale.set(0.55, 1.9 * len, 0.18);
+    const p = new THREE.Group(); p.position.y = 0.3; p.rotation.set(0.25 + (i % 3) * 0.18, a, 0); g.add(p);
+    leaf.position.y = 0.17 * len * 1.9 / 0.9; leaf.castShadow = true; p.add(leaf);
+  }
+  return g;
+}
+function succulent(parent, x, y, z) {
+  const g = new THREE.Group(); g.position.set(x, y, z); parent.add(g);
+  cyl(0.04, 0.032, 0.07, std(0xF2EEE6, .5), 0, 0.035, 0, g, 16);
+  for (let i = 0; i < 7; i++) { const l = new THREE.Mesh(new THREE.ConeGeometry(0.014, 0.07, 6), std(0x5E9C6A, .6)); l.position.set(Math.cos(i) * 0.015, 0.1, Math.sin(i) * 0.015); l.rotation.set(Math.sin(i) * 0.5, 0, Math.cos(i) * 0.5); g.add(l); }
+}
+function rug(x, z, w, d, draw, round = false) {
+  const t = canvasTex(256, Math.round(256 * d / w), draw);
+  const geo = round ? new THREE.CircleGeometry(w / 2, 48) : new THREE.PlaneGeometry(w, d);
+  const m = new THREE.Mesh(geo, std(0xffffff, 1, { map: t }));
+  m.rotation.x = -Math.PI / 2; m.position.set(x, 0.004, z); m.receiveShadow = true; furn.add(m);
+  return m;
+}
+/* area kerja */
+frame('utama', 'left', 0.62, 1.75, 0.5, 0.7, 'game');                               // poster beside the pegboard
+frame('utama', 'right', -0.25, 2.2, 0.95, 0.42, 'mountain', 0xF4F2EE);                // wide print above the PC desk
+rug(0.75, -0.3, 1.5, 1.5, (g, w, h) => {
+  g.fillStyle = '#2b2f36'; g.fillRect(0, 0, w, h);
+  g.strokeStyle = '#f59e0b'; g.lineWidth = 6; g.beginPath(); g.arc(w / 2, h / 2, w * .44, 0, 7); g.stroke();
+  g.strokeStyle = '#3f4652'; g.lineWidth = 3; g.beginPath(); g.arc(w / 2, h / 2, w * .36, 0, 7); g.stroke();
+}, true);
+succulent(furn, -1.25, TOP_L, -1.05);                                                 // left desk
+succulent(furn, 1.6, TOP_R, -0.92);                                                   // right desk
+/* doormats on both sides of the back door */
+for (const z of [-2.7, -3.32]) rug(1.05, z, 0.7, 0.42, (g, w, h) => {
+  g.fillStyle = '#5b4636'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#7a604a'; for (let x = 8; x < w; x += 12) g.fillRect(x, 6, 5, h - 12);
+});
+/* area TV */
+frame('utama', 'left', 4.55, 1.45, 1.05, 0.42, 'calligraphy', 0xB8893A);              // above the mattress
+for (const [z, art] of [[3.55, 'leaf'], [4.0, 'abstract'], [4.45, 'leaf']]) frame('utama', 'right', z, 2.05, 0.32, 0.42, art, 0xF4F2EE);
+rug(0.65, 4.0, 1.3, 2.0, (g, w, h) => {
+  g.fillStyle = '#e7dfd2'; g.fillRect(0, 0, w, h);
+  g.strokeStyle = '#8b5e3c'; g.lineWidth = 8; g.strokeRect(10, 10, w - 20, h - 20);
+  g.strokeStyle = '#b08968'; g.lineWidth = 3; g.strokeRect(24, 24, w - 48, h - 48);
+  g.fillStyle = '#8b5e3c';
+  for (let y = 60; y < h - 40; y += 70) { g.beginPath(); g.moveTo(w / 2, y - 22); g.lineTo(w / 2 + 22, y); g.lineTo(w / 2, y + 22); g.lineTo(w / 2 - 22, y); g.fill(); }
+});
+plant(-1.5, 5.72, 1.0, 0xD9CBB5);                                                     // corners beside the lemari
+plant(1.45, 5.55, 0.95, 0x2F3640);
+/* area luar: pots along the boundary wall */
+for (const [x, s] of [[6.3, 0.8], [7.0, 1.0], [7.7, 0.75]]) plant(x, -5.95, s, 0xA0522D);
+
+/* ---- ruang tamu */
+function sofa(x, z, rotY, seats, color) {
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.rotation.y = rotY; furn.add(g);
+  const w = seats * 0.62 + 0.3, fab = std(color, .85), dark = std(0x3b2f27, .6);
+  box(w, 0.28, 0.85, fab, 0, 0.24, 0, g);
+  box(w, 0.48, 0.2, fab, 0, 0.58, -0.33, g);
+  for (const s of [-1, 1]) box(0.16, 0.6, 0.85, fab, s * (w / 2 - 0.08), 0.3, 0, g);
+  for (let i = 0; i < seats; i++) {
+    const cx = -((seats - 1) * 0.62) / 2 + i * 0.62;
+    box(0.58, 0.12, 0.62, std(color, .9), cx, 0.44, 0.06, g);
+    const pillow = box(0.36, 0.34, 0.1, std(0xE8D9B5, .9), cx, 0.66, -0.2, g); pillow.rotation.x = -0.2;
+  }
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) box(0.05, 0.1, 0.05, dark, sx * (w / 2 - 0.08), 0.05, sz * 0.36, g);
+  return g;
+}
+{
+  rug(3.75, -1.35, 2.3, 2.4, (g, w, h) => {
+    g.fillStyle = '#9b2c2c'; g.fillRect(0, 0, w, h);
+    g.strokeStyle = '#e9c46a'; g.lineWidth = 10; g.strokeRect(12, 12, w - 24, h - 24);
+    g.strokeStyle = '#1d3557'; g.lineWidth = 6; g.strokeRect(30, 30, w - 60, h - 60);
+    g.fillStyle = '#e9c46a';
+    g.beginPath(); g.moveTo(w / 2, h * .3); g.lineTo(w * .72, h / 2); g.lineTo(w / 2, h * .7); g.lineTo(w * .28, h / 2); g.fill();
+    g.fillStyle = '#1d3557'; g.beginPath(); g.arc(w / 2, h / 2, w * .08, 0, 7); g.fill();
+  });
+  sofa(3.75, -2.5, 0, 3, 0x6B4E3D);                                                    // 3-seater against the back wall, under the 3 windows
+  sofa(2.5, -1.35, Math.PI / 2, 1, 0x6B4E3D);                                          // one armchair on the left, facing the coffee table
+  // coffee table with a tray and a small plant
+  const ct = new THREE.Group(); ct.position.set(3.75, 0, -1.35); furn.add(ct);
+  box(1.1, 0.04, 0.6, M.teak, 0, 0.42, 0, ct);
+  box(1.0, 0.02, 0.5, M.teak, 0, 0.12, 0, ct);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) box(0.04, 0.42, 0.04, M.teak, sx * 0.5, 0.21, sz * 0.26, ct);
+  box(0.34, 0.02, 0.22, std(0xC9A227, .3, { metalness: .6 }), -0.2, 0.45, 0, ct);
+  for (const [x, c] of [[-0.28, 0xF5F5F0], [-0.14, 0xF5F5F0]]) cyl(0.035, 0.03, 0.08, std(c, .3), x, 0.5, 0, ct, 14);
+  succulent(ct, 0.28, 0.44, 0.02);
+  // bufet against the front wall with a vase, calligraphy above
+  const bf = new THREE.Group(); bf.position.set(3.75, 0, 1.78); bf.rotation.y = Math.PI; furn.add(bf);
+  box(1.7, 0.78, 0.45, M.teak, 0, 0.39, 0, bf);
+  for (const x of [-0.6, -0.2, 0.2, 0.6]) box(0.36, 0.62, 0.01, std(0x6a3516, .4), x, 0.4, 0.226, bf);
+  box(1.76, 0.04, 0.5, M.teak, 0, 0.8, 0, bf);
+  cyl(0.08, 0.05, 0.32, std(0x1F4E79, .25), -0.5, 0.98, 0, bf, 18);
+  box(0.3, 0.22, 0.04, std(0xD4AF37, .3, { metalness: .6 }), 0.45, 0.93, 0, bf);      // photo frame
+  frame('tamu', 'front', 3.75, 1.85, 1.1, 0.48, 'calligraphy', 0xB8893A);
+  frame('tamu', 'left', -1.6, 1.65, 0.85, 0.55, 'mountain', 0xF4F2EE);
+  frame('tamu', 'left', 0.4, 1.65, 0.45, 0.6, 'leaf', 0xF4F2EE);
+  // wall clock on the right wall between door and window
+  const clk = onWall('tamu', 'left', -0.6, 2.3, 0.02); furn.add(clk); WALL_DECOR.push(clk);
+  cyl(0.17, 0.17, 0.04, M.teak, 0, 0, 0, clk, 32).rotation.x = Math.PI / 2;
+  const cf = new THREE.Mesh(new THREE.CircleGeometry(0.14, 32), std(0xF7F3E6, .6)); cf.position.z = 0.021; clk.add(cf);
+  // plants in two corners
+  plant(2.35, 1.72, 1.0, 0xD9CBB5);
+  // kamar depan (sebelah ruang tamu, pintu dari ruang kerja)
+  bed(3.75, 5.0, Math.PI, 1.6, 1.9, 0x7A6FA6);
+  nightstand(2.6, 5.75, Math.PI); nightstand(4.9, 5.75, Math.PI);
+  wardrobe(4.85, 2.5, 0, 1.0);
+  frame('kamar4', 'front', 3.75, 1.85, 0.9, 0.45, 'leaf', 0xF4F2EE);
+  rug(3.75, 3.6, 1.4, 0.9, (g, w, h) => { g.fillStyle = '#ece3f3'; g.fillRect(0, 0, w, h); g.strokeStyle = '#7a6fa6'; g.lineWidth = 8; g.strokeRect(10, 10, w - 20, h - 20); });
+  plant(2.3, -2.6, 0.9, 0x2F3640);
+}
+
+/* ---- halaman depan */
+{
+  const c = furn;
+  // the right side of the yard is a full boundary wall (see SITE); a coping on top
+  box(0.3, 0.06, 9.0, std(0x3a3d40, .9), 8.5, 2.33, 1.5, c);
+  // garden bed along the front wall, a bench, potted plants by the house
+  const bed = new THREE.Group(); bed.position.set(7.05, 0, 5.55); c.add(bed);
+  box(2.8, 0.25, 0.7, std(0x9AA0A6, .8), 0, 0.125, 0, bed);
+  box(2.7, 0.02, 0.6, std(0x4E7D32, 1), 0, 0.26, 0, bed);
+  for (let i = 0; i < 9; i++) {
+    const b = new THREE.Mesh(new THREE.IcosahedronGeometry(0.12 + (i % 3) * 0.04, 0), std([0x3f7d3a, 0x5c8f3a, 0x2f6b34][i % 3], .9));
+    b.position.set(-1.2 + i * 0.3, 0.36, (i % 2 ? 0.12 : -0.12)); b.castShadow = true; bed.add(b);
+  }
+  const bn = new THREE.Group(); bn.position.set(7.6, 0, 2.6); bn.rotation.y = -Math.PI / 2; c.add(bn);
+  box(1.3, 0.05, 0.4, std(0x8E6A45, .7), 0, 0.45, 0, bn);
+  box(1.3, 0.3, 0.04, std(0x8E6A45, .7), 0, 0.68, -0.18, bn);
+  for (const sx of [-1, 1]) box(0.05, 0.45, 0.38, M.black, sx * 0.58, 0.225, 0, bn);
+  for (const [z, s] of [[-2.8, 0.9], [3.2, 1.0], [4.9, 0.8]]) plant(5.95, z, s, 0xA0522D);
+  rug(6.0, -0.475, 0.9, 0.5, (g, w, h) => { g.fillStyle = '#4a3b2f'; g.fillRect(0, 0, w, h); g.fillStyle = '#e9c46a'; g.font = '700 30px sans-serif'; g.textAlign = 'center'; g.fillText('WELCOME', w / 2, h / 2 + 10); });
+  // mailbox on the fence
+  const mbx = new THREE.Group(); mbx.position.set(8.42, 1.05, -2.2); c.add(mbx);
+  box(0.1, 0.3, 0.25, std(0xB91C1C, .4), 0, 0, 0, mbx);
+}
+
+/* ---- kamar 1, lorong, kamar 2, mushalla */
+function bed(x, z, rotY, w, l, cover) {            // headboard at local -z
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.rotation.y = rotY; furn.add(g);
+  box(w, 0.3, l, M.teak, 0, 0.15, 0, g);                                               // frame
+  box(w - 0.06, 0.2, l - 0.06, std(0xF4F1EA, .9), 0, 0.4, 0.01, g);                   // mattress
+  box(w + 0.04, 0.95, 0.06, M.teak, 0, 0.475, -l / 2, g);                              // headboard
+  box(w - 0.02, 0.05, l * 0.62, std(cover, .95), 0, 0.52, l * 0.18, g);               // blanket
+  for (const s of (w > 1.2 ? [-1, 1] : [0])) {
+    const p = box(w > 1.2 ? 0.55 : 0.6, 0.12, 0.35, std(0xFFFFFF, .9), s * w * 0.25, 0.56, -l / 2 + 0.3, g);
+    p.rotation.x = -0.15;
+  }
+  return g;
+}
+function wardrobe(x, z, rotY, w = 1.0) {           // doors face local +z
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.rotation.y = rotY; furn.add(g);
+  box(w, 1.95, 0.55, M.teak, 0, 0.975, 0, g);
+  for (const s of [-1, 1]) {
+    box(w / 2 - 0.03, 1.8, 0.01, std(0x6a3516, .4), s * w / 4, 1.0, 0.276, g);
+    cyl(0.008, 0.008, 0.12, M.gold, s * 0.04, 1.05, 0.29, g, 8);
+  }
+  box(w * 0.36, 1.0, 0.012, std(0xC9D6DF, .05, { metalness: .9 }), -w / 4, 1.15, 0.283, g);   // mirror
+  return g;
+}
+function nightstand(x, z, rotY = 0) {
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.rotation.y = rotY; furn.add(g);
+  box(0.42, 0.5, 0.38, M.teak, 0, 0.25, 0, g);
+  box(0.36, 0.14, 0.01, std(0x6a3516, .4), 0, 0.36, 0.195, g);
+  cyl(0.06, 0.08, 0.04, std(0xE6DCC8, .5), 0, 0.52, 0, g, 16);
+  const sh = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 0.16, 20, 1, true),
+    new THREE.MeshStandardMaterial({ color: 0xF6EBD6, roughness: .9, side: THREE.DoubleSide, emissive: 0xFFD9A0, emissiveIntensity: .3 }));
+  sh.position.y = 0.7; g.add(sh);
+  cyl(0.01, 0.01, 0.16, std(0xE6DCC8, .5), 0, 0.6, 0, g, 6);
+  return g;
+}
+{
+  // mushalla (behind the left PC): green carpet, two prayer mats, Quran shelf, mukena hanger; its door faces the stairs
+  rug(-3.45, -5.05, 2.8, 2.1, (g, w, h) => {
+    g.fillStyle = '#1f5f3f'; g.fillRect(0, 0, w, h);
+    g.strokeStyle = '#d4af37'; g.lineWidth = 6; g.strokeRect(8, 8, w - 16, h - 16);
+  });
+  for (const z of [-5.5, -4.7]) {
+    rug(-3.1, z, 1.1, 0.62, (g, w, h) => {
+      g.fillStyle = '#8b1e3f'; g.fillRect(0, 0, w, h);
+      g.fillStyle = '#d4af37'; g.beginPath(); g.moveTo(w * 0.08, h * .2); g.quadraticCurveTo(w * 0.02, h / 2, w * 0.08, h * .8); g.lineTo(w * 0.3, h * .8); g.lineTo(w * 0.3, h * .2); g.fill();
+      g.strokeStyle = '#f5e6b8'; g.lineWidth = 4; g.strokeRect(6, 6, w - 12, h - 12);
+    }).position.y = 0.008;
+  }
+  const qs = onWall('mushalla', 'back', -3.45, 1.1, 0); furn.add(qs);
+  box(0.6, 0.025, 0.22, M.teak, 0, 0, 0.11, qs);
+  [0x14532d, 0x7c2d12, 0x1e3a8a].forEach((c, i) => box(0.05, 0.24, 0.17, std(c, .6), -0.18 + i * 0.07, 0.13, 0.11, qs));
+  frame('mushalla', 'back', -3.45, 1.85, 0.9, 0.4, 'calligraphy', 0xB8893A);
+  const hanger = new THREE.Group(); hanger.position.set(-2.3, 0, -5.85); furn.add(hanger);
+  cyl(0.015, 0.015, 1.6, M.teak, 0, 0.8, 0, hanger, 8);
+  cyl(0.12, 0.14, 0.03, M.teak, 0, 0.015, 0, hanger, 16);
+  const muk = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.9, 16, 1, true), std(0xFAFAF7, .95, { side: THREE.DoubleSide }));
+  muk.position.set(0, 1.1, 0.08); hanger.add(muk);
+
+  // kamar 1 (between the narrow corridor and the curtain corridor): double bed, wardrobe
+  bed(-4.0, -0.75, Math.PI / 2, 1.4, 1.9, 0x5B7FA6);
+  nightstand(-4.72, -2.2, Math.PI / 2);
+  wardrobe(-2.25, -1.5, -Math.PI / 2, 0.95);
+  frame('kamar1', 'left', -0.75, 1.85, 0.7, 0.45, 'mountain', 0xF4F2EE);
+
+  // lorong 1,5 m: shoe cabinet and a print
+  const sc = new THREE.Group(); sc.position.set(-2.6, 0, 0.92); furn.add(sc);
+  box(0.8, 0.8, 0.3, std(0xF4F2EE, .5), 0, 0.4, 0, sc);
+  succulent(sc, 0.25, 0.8, 0);
+  frame('lorong', 'back', -3.9, 1.6, 0.5, 0.4, 'abstract', 0x1F2328);
+
+  // kamar 2: single bed, wardrobe, desk with laptop
+  bed(-4.0, 4.95, Math.PI / 2, 1.2, 1.9, 0xC2777E);
+  nightstand(-4.72, 4.1, Math.PI / 2);
+  wardrobe(-2.25, 5.1, -Math.PI / 2, 0.95);
+  frame('kamar2', 'left', 4.95, 1.75, 0.8, 0.42, 'leaf', 0xF4F2EE);
+
+  // kamar 3 (behind the kitchen)
+  bed(-8.1, 3.55, Math.PI / 2, 1.6, 2.0, 0x6B8E5A);
+  wardrobe(-5.45, 4.9, -Math.PI / 2, 1.0);
+  frame('kamar3', 'front', -6.4, 1.75, 0.8, 0.45, 'mountain', 0xF4F2EE);
+
+  // dapur: L-shaped counter (left + back wall), stove, sink, fridge, dining table, stairs in the corner
+  const counterM = std(0xF5F3EE, .5), topM = std(0x3B3F45, .25, { metalness: .2 });
+  const ctr = (x, z, w, d) => { box(w, 0.86, d, counterM, x, 0.43, z, furn); box(w + 0.02, 0.04, d + 0.02, topM, x, 0.88, z, furn); };
+  ctr(-8.8, 1.2, 0.6, 2.4);                                                          // along the left wall, after the stairs
+  ctr(-7.75, -3.6, 0.9, 0.6);                                                         // sink counter
+  for (const z of [0.3, 0.9, 1.5, 2.1]) box(0.01, 0.7, 0.58, std(0xE4E0D8, .5), -8.495, 0.42, z, furn);   // cabinet doors
+  box(0.35, 0.6, 2.4, counterM, -8.92, 1.95, 1.2, furn);                             // upper cabinets
+  // stove + pan on the left counter, sink + tap under the window
+  box(0.5, 0.03, 0.45, std(0x111214, .2), -8.8, 0.915, 1.8, furn);
+  for (const dz of [-0.1, 0.12]) { const r = new THREE.Mesh(new THREE.TorusGeometry(0.06, 0.008, 6, 20), M.steel); r.rotation.x = Math.PI / 2; r.position.set(-8.8, 0.935, 1.8 + dz); furn.add(r); }
+  cyl(0.12, 0.1, 0.06, std(0x2b2b2b, .3), -8.8, 0.96, 1.92, furn, 20);
+  box(0.5, 0.02, 0.4, M.steel, -7.75, 0.905, -3.6, furn);
+  cyl(0.012, 0.012, 0.28, M.steel, -7.75, 1.04, -3.83, furn, 8);
+  // fridge
+  box(0.7, 1.75, 0.65, std(0xE8EAEC, .25, { metalness: .3 }), -8.75, 0.875, -2.2, furn);
+  box(0.02, 0.5, 0.02, M.steel, -8.39, 1.2, -2.0, furn);
+  // dining table + 4 chairs
+  const dt = new THREE.Group(); dt.position.set(-6.7, 0, 1.0); furn.add(dt);
+  box(1.2, 0.04, 0.8, M.teak, 0, 0.75, 0, dt);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) box(0.05, 0.75, 0.05, M.teak, sx * 0.55, 0.375, sz * 0.35, dt);
+  for (const [cx, cz, ry] of [[-0.3, -0.6, 0], [0.3, -0.6, 0], [-0.3, 0.6, Math.PI], [0.3, 0.6, Math.PI]]) {
+    const ch = new THREE.Group(); ch.position.set(cx, 0, cz); ch.rotation.y = ry; dt.add(ch);
+    box(0.4, 0.04, 0.4, M.teak, 0, 0.45, 0, ch); box(0.4, 0.45, 0.04, M.teak, 0, 0.7, -0.18, ch);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) box(0.03, 0.45, 0.03, M.teak, sx * 0.18, 0.225, sz * 0.18, ch);
+  }
+  cyl(0.12, 0.1, 0.08, std(0xD9A441, .4), 0, 0.81, 0, dt, 18);                       // fruit bowl
+  // stairs (below the mushalla in the sketch): the bottom step faces the mushalla door, going up towards the left wall
+  const st = new THREE.Group(); st.position.set(-5.75, 0, -5.44); st.rotation.y = -Math.PI / 2; furn.add(st);
+  const steps = 9, run = 0.22, rise = 3.2 / 10, sw = 0.88;
+  box(0.02, steps * rise, steps * run, std(0xF2EEE6, .6), sw, steps * rise / 2, 0.15 + steps * run / 2, st);   // side stringer
+  for (let i = 0; i < steps; i++) {
+    const s = box(sw, 0.04, run, std(0x9C6B43, .5), 0, rise * (i + 1), 0, st);      // tread
+    s.position.set(sw / 2, rise * (i + 1), 0.15 + i * run);
+    const riser = box(sw, rise, 0.02, std(0xF2EEE6, .6), sw / 2, rise * (i + 0.5), 0.03 + i * run, st);
+  }
+  const rail = cyl(0.02, 0.02, Math.hypot(steps * run, steps * rise), M.black, sw, 0.9 + steps * rise / 2, 0.15 + steps * run / 2, st, 8);
+  rail.rotation.x = Math.atan2(steps * run, steps * rise);
+  for (let i = 0; i <= steps; i += 3) cyl(0.012, 0.012, 0.9, M.black, sw, rise * (i + 1) + 0.45, 0.15 + i * run, st, 6);
+  label(st, 1.2, 'Tangga');
+}
+/* ---- gang kecil (±3 m) di depan gerbang: jalan batu sikat, selokan, tembok tetangga di seberang */
+const GANG = { x0: 8.55, x1: 11.55, z0: -10, z1: 10 };
+{
+  const w = GANG.x1 - GANG.x0, d = GANG.z1 - GANG.z0;
+  // batu sikat: exposed aggregate, small washed pebbles set in grey cement
+  const tex = canvasTex(256, 256, (g, cw, ch) => {
+    g.fillStyle = '#8f8a82'; g.fillRect(0, 0, cw, ch);
+    for (let i = 0; i < 2600; i++) {
+      const x = Math.random() * cw, y = Math.random() * ch, r = 1.2 + Math.random() * 2.6;
+      const t = Math.random();
+      g.fillStyle = t < .35 ? '#c9c2b6' : t < .6 ? '#6f6a62' : t < .8 ? '#a8957c' : t < .92 ? '#e6e1d8' : '#4f4b46';
+      g.beginPath(); g.ellipse(x, y, r, r * (0.6 + Math.random() * 0.4), Math.random() * 3, 0, 7); g.fill();
+    }
+    g.strokeStyle = 'rgba(60,55,50,.35)'; g.lineWidth = 2; g.beginPath(); g.moveTo(0, 0); g.lineTo(cw, 0); g.stroke();   // cast joints
+  });
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(w / 0.8, d / 0.8);
+  const road = new THREE.Mesh(new THREE.PlaneGeometry(w, d), std(0xffffff, .95, { map: tex }));
+  road.rotation.x = -Math.PI / 2; road.position.set((GANG.x0 + GANG.x1) / 2, OUT + 0.004, (GANG.z0 + GANG.z1) / 2);
+  road.receiveShadow = true; site.add(road);
+  // a narrow drain along the house side, with a concrete lip
+  const drain = new THREE.Mesh(new THREE.PlaneGeometry(0.28, d), std(0x3a3833, .9));
+  drain.rotation.x = -Math.PI / 2; drain.position.set(GANG.x0 + 0.17, OUT + 0.006, (GANG.z0 + GANG.z1) / 2); site.add(drain);
+  box(0.06, 0.06, d, std(0xB4AFA6, .9), GANG.x0 + 0.34, OUT + 0.03, (GANG.z0 + GANG.z1) / 2, site);
+  // the neighbours' wall across the alley, with a gate of their own
+  const nb = std(0xD9D3C7, .9), cap = std(0x9B968D, .9);
+  for (const [z0, z1] of [[-10, -5.4], [-3.8, 10]]) {
+    box(0.18, 1.9, z1 - z0, nb, GANG.x1 + 0.09, OUT + 0.95, (z0 + z1) / 2, site);
+    box(0.24, 0.06, z1 - z0, cap, GANG.x1 + 0.09, OUT + 1.93, (z0 + z1) / 2, site);
+  }
+  const ng = new THREE.Group(); ng.position.set(GANG.x1 + 0.09, OUT, -4.6); ng.rotation.y = Math.PI / 2; site.add(ng);   // directly opposite our gate
+  for (let i = 0; i < 8; i++) box(0.04, 1.5, 0.03, M.black, -0.7 + i * 0.2, 0.75, 0, ng);
+  box(1.6, 0.05, 0.05, M.black, 0, 1.5, 0, ng); box(1.6, 0.05, 0.05, M.black, 0, 0.08, 0, ng);
+  // lamp post for lighting: front-left corner, right beside the gate, arm over the gate and the alley
+  const lp = new THREE.Group(); lp.position.set(GANG.x0 + 0.2, OUT, -6.45); site.add(lp);
+  cyl(0.04, 0.05, 3.2, std(0x5B6168, .5, { metalness: .5 }), 0, 1.6, 0, lp, 10);
+  box(0.5, 0.04, 0.04, std(0x5B6168, .5), 0.25, 3.15, 0, lp);
+  box(0.22, 0.06, 0.12, std(0xF2F2EE, .3, { emissive: 0xFFF1C9, emissiveIntensity: .4 }), 0.48, 3.1, 0, lp);
+  const lpl = new THREE.PointLight(0xFFE6B0, 1.2, 7, 2); lpl.position.set(0.48, 3.0, 0); lp.add(lpl);
+  const tag = new THREE.Object3D(); tag.position.set((GANG.x0 + GANG.x1) / 2, OUT + 0.05, -1.5); site.add(tag);
+  label(tag, 0, 'Gang · batu sikat', 'room', true);
+}
+/* tree beyond the gate, for scale */
+{
+  const t = new THREE.Group(); t.position.set(13.2, OUT, -3.0); t.scale.setScalar(0.85); site.add(t);
+  cyl(0.15, 0.22, 3.2, std(0x6b4f3a, .9), 0, 1.6, 0, t, 10);
+  for (const [x, y, z, r] of [[0, 3.8, 0, 1.4], [0.9, 3.3, 0.4, 1.0], [-0.8, 3.4, -0.2, 1.1], [0.2, 4.6, 0.3, 0.9]]) {
+    const b = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 1), std(0x5c7f3a, .9)); b.position.set(x, y, z); b.castShadow = true; t.add(b);
+  }
+}
+
+/* ---- levels: things standing on the outside ground drop to its height */
+{
+  const inHouse = (x, z) => SITE.rooms.some(r => (!r.outdoor || r.raised) &&
+    x >= r.x0 - 0.1 && x <= r.x1 + 0.1 && z >= r.z0 - 0.1 && z <= r.z1 + 0.1);
+  for (const o of furn.children) {
+    if (Math.abs(o.position.y) > 0.05) continue;            // wall-mounted, beams, cables at the origin stay
+    if (o.position.lengthSq() === 0) continue;               // tubes / geometry in world coordinates
+    if (!inHouse(o.position.x, o.position.z)) o.position.y += OUT;
+  }
+  // foundation under the house, so the 20 cm step shows from outside
+  const plinthM = std(0xA3A29B, .9);
+  for (const [x0, x1, z0, z1] of [[-9.1, 5.6, -3.0, 6.0], [-9.1, -1.95, -6.2, -3.0]]) {
+    const p = box(x1 - x0, -OUT, z1 - z0, plinthM, (x0 + x1) / 2, OUT / 2 - 0.006, (z0 + z1) / 2, site);
+    p.castShadow = false;
+  }
+  // small steps up at the doors from outside
+  const stepM = std(0xB9B5AC, .8);
+  box(1.0, -OUT, 0.32, stepM, 1.05, OUT / 2, -3.2, site);           // green door of the work area
+  box(0.32, -OUT, 1.6, stepM, 5.78, OUT / 2, -0.475, site);         // double door of the ruang tamu
+  box(0.3, -OUT, 0.7, stepM, -1.78, OUT / 2, -3.39, site);           // into the corridor to the kitchen
+}
+/* ---- toilet fixtures */
+{
+  const porcelain = std(0xF7F8F8, .25), tileBlue = std(0x8EC3D6, .35);
+  const toilet = (x, z, rotY) => {
+    const g = new THREE.Group(); g.position.set(x, 0, z); g.rotation.y = rotY; furn.add(g);
+    cyl(0.17, 0.13, 0.38, porcelain, 0, 0.19, 0.05, g, 20);
+    box(0.36, 0.38, 0.16, porcelain, 0, 0.55, -0.2, g);
+    const seat = new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.025, 8, 24), porcelain); seat.rotation.x = Math.PI / 2; seat.position.set(0, 0.39, 0.05); g.add(seat);
+  };
+  // under the stairs: toilet, bak mandi (tiled water tub) with a dipper
+  toilet(-7.8, -5.95, 0);
+  box(0.65, 0.7, 0.7, tileBlue, -8.7, 0.35, -5.7, furn);
+  box(0.55, 0.02, 0.6, std(0x9FD3E6, .05, { transparent: true, opacity: .7 }), -8.7, 0.62, -5.7, furn);
+  cyl(0.08, 0.06, 0.1, std(0xE85D75, .4), -8.55, 0.75, -5.55, furn, 14);
+  // kamar 3 corner toilet: toilet + small basin
+  toilet(-8.75, 5.55, Math.PI / 2);
+  const bs = onWall('wc2', 'back', -8.35, 0.8, 0.02); furn.add(bs);
+  box(0.4, 0.12, 0.3, porcelain, 0, 0, 0.15, bs);
+  cyl(0.01, 0.01, 0.15, M.steel, 0, 0.12, 0.05, bs, 8);
+  for (const [wall, at] of [['left', 5.05], ['left', 5.45], ['front', -8.6], ['front', -8.1]]) {
+    const v = onWall('kamar3', wall, at, 2.0, 0.004); furn.add(v);
+    box(0.12, 0.2, 0.02, std(0x2A2D31, .8), 0, 0.1, 0, v);
+    box(0.08, 0.15, 0.022, std(0x4a4f55, .6), 0, 0.1, 0.001, v);
+  }
+}
+
+/* --------------------------------------------------------------- devices */
+const leds = {};
+/* router Ruijie Reyee: white, on the pegboard (left wall) */
+{
+  const g = onWall('utama', 'left', -1.87, 1.02, 0.03);
+  box(0.19, 0.12, 0.035, M.plasticW, 0, 0, 0, g);
+  for (const s of [-1, 1]) { const a = cyl(0.006, 0.008, 0.16, M.plasticW, s * 0.11, -0.1, 0.0, g, 8); a.rotation.z = s * 0.5; }
+  leds.router = [0, 1, 2].map(i => led(0x22C55E, 0.004, g, -0.04 + i * 0.04, 0.03, 0.019));
+  label(g, 0.18, 'Router Reyee');
+  register('router', g);
+}
+/* modem XL Home (ONT), on the pegboard shelf — position is a guess */
+{
+  const g = onWall('utama', 'left', -1.5, 1.37, 0.05);
+  box(0.12, 0.17, 0.045, M.plasticW, 0, 0.085, 0, g);
+  const logo = new THREE.Mesh(new THREE.PlaneGeometry(0.05, 0.02), std(0x1d4ed8, .5)); logo.position.set(0, 0.15, 0.0231); g.add(logo);
+  leds.modem = [0, 1, 2, 3].map(i => led(0x22C55E, 0.004, g, -0.036 + i * 0.024, 0.06, 0.0235));
+  label(g, 0.3, 'Modem XL Home');
+  register('modem', g);
+}
+/* STB HG680P + HDD next to the left PC */
+{
+  const g = new THREE.Group(); g.position.set(-1.31, TOP_L, -2.03); g.rotation.y = Math.PI / 2;
+  box(0.11, 0.026, 0.11, M.black, 0, 0.013, 0, g);
+  box(0.1, 0.002, 0.1, M.grey, 0, 0.027, 0, g);
+  leds.stb = led(0x3B82F6, 0.004, g, 0.04, 0.014, 0.056);
+  label(g, 0.14, 'STB HG680P · NVR');
+  register('stb', g);
+}
+{
+  const g = new THREE.Group(); g.position.set(-1.31, TOP_L, -1.83); g.rotation.y = Math.PI / 2;
+  box(0.085, 0.022, 0.125, std(0x1c1f24, .4), 0, 0.011, 0, g);
+  leds.hdd = led(0xF59E0B, 0.0035, g, 0.03, 0.023, 0.05);
+  register('hdd', g).userData.label = label(g, 0.14, 'HDD');
+}
+/* the ultrawide (already built on the right desk) is the "monitor" device */
+{
+  const anchor = new THREE.Group(); anchor.position.set(1.58, TOP_R, -0.35);
+  // invisible pick volume over the ultrawide
+  const pick = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.45, 0.9), new THREE.MeshBasicMaterial({ visible: false }));
+  pick.position.y = 0.3; anchor.add(pick);
+  label(anchor, 0.62, 'Panel CCTV · ultrawide');
+  register('monitor', anchor);
+}
+
+/* --------------------------------------------------------------- cameras */
+const coneMats = {};
+for (const c of S.cams) {
+  const rig = new THREE.Group(); rig.position.set(...c.pos);
+  const armG = new THREE.Group(); armG.rotation.y = Math.atan2(-c.arm[1], c.arm[0]); rig.add(armG);   // arm points into the wall
+  box(0.22, 0.035, 0.07, M.white, 0.11, -0.02, 0, armG); box(0.02, 0.16, 0.12, M.white, 0.21, -0.02, 0, armG);
+  const pan = new THREE.Group(); rig.add(pan);
+  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 0.07, 28), std(c.color, .35));
+  base.position.y = 0.035; base.castShadow = true; pan.add(base);
+  const tilt = new THREE.Group(); tilt.position.y = 0.11; pan.add(tilt);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.078, 32, 20), std(c.color, .3));
+  head.castShadow = true; tilt.add(head);
+  const face = new THREE.Mesh(new THREE.CircleGeometry(0.05, 28), std(c.face, .15, { metalness: .3 }));
+  face.position.z = 0.072; tilt.add(face);
+  const lens = cyl(0.02, 0.022, 0.02, M.black, 0, 0, 0.08, tilt); lens.rotation.x = Math.PI / 2;
+  const status = led(0x22C55E, 0.006, tilt, 0.03, 0.03, 0.074);
+  const L = 3.6;
+  const geo = new THREE.ConeGeometry(Math.tan(c.fov / 2) * L, L, 40, 1, true);
+  geo.translate(0, -L / 2, 0); geo.rotateX(-Math.PI / 2);
+  const mat = new THREE.MeshBasicMaterial({ color: 0x34D17A, transparent: true, opacity: 0.05, clippingPlanes: ABOVE_FLOOR,
+    depthWrite: false, side: THREE.DoubleSide, toneMapped: false });
+  const cone = new THREE.Mesh(geo, mat); cone.position.z = 0.09; cone.raycast = () => {};
+  tilt.add(cone);
+  coneMats[c.id] = mat;
+  c.obj = { rig, pan, tilt, status };
+  c.label = label(rig, 0.38);
+  register(c.id, rig);
+}
+
+/* ------------------------------------------------------- links + packets */
+const COL = { video: 0x3B82F6, view: 0x22C55E, rec: 0xF59E0B, net: 0xA855F7 };
+const links = {};
+function addLink(key, curve, radius = 0.01, opacity = 0.5, color = 0x8A919C) {
+  const geo = new THREE.TubeGeometry(curve, 64, radius, 6, false);
+  const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
+  mesh.userData.total = geo.index.count;
+  links[key] = { curve, mesh, len: curve.getLength() };
+  register(key, mesh, false);
+  return links[key];
+}
+const ROUTER_AIR = V(-1.72, 1.12, -1.87);
+for (const c of S.cams) {
+  const a = V(c.pos[0], c.pos[1] + 0.05, c.pos[2]);
+  const mid = a.clone().lerp(ROUTER_AIR, 0.5); mid.y = 4.2;
+  addLink('link-' + c.id, new THREE.QuadraticBezierCurve3(a, mid, ROUTER_AIR), 0.008, 0.3);
+}
+addLink('wan', new THREE.CatmullRomCurve3([V(-1.75, 1.44, -1.5), V(-1.77, 1.3, -1.6), V(-1.77, 1.12, -1.75), V(-1.75, 1.06, -1.85)]), 0.006, 0.95, 0xF4F4F2);
+addLink('lan', new THREE.CatmullRomCurve3([V(-1.74, 0.96, -1.87), V(-1.78, 0.78, -1.95), V(-1.55, 0.757, -2.13), V(-1.37, 0.765, -2.05)]), 0.006, 0.95, 0x1F2328);
+addLink('usb', new THREE.CatmullRomCurve3([V(-1.31, 0.765, -1.98), V(-1.24, 0.755, -1.93), V(-1.31, 0.765, -1.88)]), 0.005, 0.95, 0x1F2328);
+addLink('view', new THREE.QuadraticBezierCurve3(ROUTER_AIR, V(0, 2.6, -1.6), V(1.55, 1.15, -0.4)), 0.008, 0.3);
+addLink('game', new THREE.QuadraticBezierCurve3(ROUTER_AIR, V(0, 3.1, 0.6), V(1.5, 1.0, 4.0)), 0.008, 0.3);
+/* everyday cables, not part of the data flow */
+tube([[-1.75, 1.0, -1.8], [-1.78, 0.6, -1.75], [-1.78, 0.03, -1.65], [-1.4, 0.02, -1.25]], 0.004, M.cableW, furn);
+tube([[1.78, 0.95, 0.4], [1.78, 0.5, 0.45], [1.7, 0.02, 0.55], [1.2, 0.02, 0.75]], 0.004, M.cableW, furn);
+
+const anyOnline = () => S.cams.some(c => c.online);
+const flows = [
+  ...S.cams.map(c => ({ link: 'link-' + c.id, dir: 1, color: COL.video, rate: 4, on: () => c.online })),
+  { link: 'wan', dir: 1, color: COL.net, rate: 4, on: () => S.net },
+  { link: 'wan', dir: -1, color: COL.net, rate: 1.5, on: () => S.net },
+  { link: 'lan', dir: 1, color: COL.video, rate: 5, on: anyOnline },
+  { link: 'lan', dir: -1, color: COL.view, rate: 3, on: () => S.viewing && anyOnline() },
+  { link: 'view', dir: 1, color: COL.view, rate: 3, on: () => S.viewing && anyOnline() },
+  { link: 'usb', dir: 1, color: COL.rec, rate: 4, on: () => S.recorder && S.disk.mounted && anyOnline() },
+  { link: 'game', dir: 1, color: COL.net, rate: 4, on: () => S.net && S.ps5 },
+  { link: 'game', dir: -1, color: COL.net, rate: 2, on: () => S.net && S.ps5 },
+].map(f => ({ ...f, acc: Math.random(), packets: [] }));
+const packetGeo = new THREE.SphereGeometry(0.02, 10, 8);
+const packetMats = {};
+const packetMat = c => packetMats[c] ||= new THREE.MeshBasicMaterial({ color: c, toneMapped: false });
+function updateFlows(dt) {
+  for (const f of flows) {
+    const L = links[f.link];
+    if (f.on() && visibleChain(L.mesh) && !L.mesh.userData.growing) {
+      f.acc += dt * f.rate;
+      while (f.acc >= 1) { f.acc -= 1; const m = new THREE.Mesh(packetGeo, packetMat(f.color)); scene.add(m); f.packets.push({ m, t: 0 }); }
+    }
+    const step = dt * 1.6 / L.len;
+    f.packets = f.packets.filter(p => {
+      p.t += step;
+      if (p.t >= 1) { scene.remove(p.m); return false; }
+      L.curve.getPointAt(f.dir > 0 ? p.t : 1 - p.t, p.m.position);
+      return true;
+    });
+  }
+}
+
+/* ---------------------------------------------------------------- person */
+const person = { g: new THREE.Group(), active: false, t: 0, dur: 10, zone: '', from: V(0, 0, 0), to: V(0, 0, 0) };
+{
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.17, 0.9, 6, 16), std(0x475569, .8));
+  body.position.y = 0.62; body.castShadow = true;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.12, 20, 14), std(0xC89B72, .7));
+  head.position.y = 1.43; head.castShadow = true;
+  person.g.add(body, head); person.g.visible = false;
+  scene.add(person.g);
+}
+const WALKS = [
+  { zone: 'luar', from: [10.2, -4.6], to: [1.05, -3.35], dur: 11 },   // dari gang lewat gerbang ke pintu hijau
+  { zone: 'luar', from: [10.0, 4.0], to: [9.6, -8.5], dur: 9 },        // lewat di gang depan rumah
+  { zone: 'kerja', from: [-1.3, 1.6], to: [0.35, -0.9], dur: 8 },
+  { zone: 'tv', from: [1.4, 2.6], to: [-0.4, 3.0], dur: 6 },
+];
+let walkIx = 0;
+function spawnPerson() {
+  const w = WALKS[walkIx++ % 3];          // the TV room has no camera; skip it in the demo cycle
+  person.zone = w.zone; person.dur = w.dur;
+  person.from.set(w.from[0], 0, w.from[1]); person.to.set(w.to[0], 0, w.to[1]);
+  person.t = 0; person.active = true; person.g.visible = true;
+  person.g.rotation.y = Math.atan2(w.to[0] - w.from[0], w.to[1] - w.from[1]);
+}
+function updatePerson(dt) {
+  if (!person.active) return;
+  person.t += dt;
+  const k = clamp(person.t / person.dur, 0, 1);
+  person.g.position.lerpVectors(person.from, person.to, k);
+  person.g.position.y = Math.abs(Math.sin(person.t * 7)) * 0.03 + (person.zone === 'luar' ? OUT : 0);
+  if (k >= 1) { person.active = false; person.g.visible = false; }
+}
+
+/* ------------------------------------------------------------ simulation */
+const now = () => performance.now() / 1000;
+function logEvent(text, kind = 'info') {
+  S.events.unshift({ time: hhmmss(), text, kind });
+  S.events.length = Math.min(S.events.length, 8);
+  const DOT = { person: 'warn', offline: 'bad', online: '', info: 'off' };
+  $('#log').innerHTML = S.events.map(e =>
+    `<li><span class="dot ${DOT[e.kind]}"></span><time>${e.time}</time><span>${e.text}</span></li>`).join('');
+}
+function setOnline(c, on, since = null, reason = '') {
+  if (c.online === on) { c.since = since ?? c.since; c.reason = reason || c.reason; return; }
+  c.online = on;
+  c.since = on ? null : (since || hhmmss());
+  c.reason = on ? '' : (reason || 'tidak terjangkau di jaringan');
+  logEvent(on ? `${c.name} kembali online` : `${c.name} offline: ${c.reason}`, on ? 'online' : 'offline');
+  renderSide(); renderChips();
+}
+function setPower(on) {
+  S.power = on;
+  logEvent(on ? 'Listrik menyala lagi · perangkat hidup kembali' : 'Listrik padam · kamera, NVR, internet ikut mati', on ? 'online' : 'offline');
+  S.net = on; S.recorder = on; S.ps5 = on;
+  for (const c of S.cams) setOnline(c, on, null, on ? '' : 'listrik padam');
+  renderSide(); renderChips();
+}
+function updateCams(dt, t) {
+  for (const c of S.cams) {
+    if (c.panDir) c.pan = clamp(c.pan + c.panDir * dt * 0.9, -PAN_MAX, PAN_MAX);
+    let seen = false;
+    if (person.active && c.online && person.zone === c.zone) {
+      const dx = person.g.position.x - c.pos[0], dz = person.g.position.z - c.pos[2];
+      const ang = Math.atan2(dx, dz);
+      c.delta = wrap(ang - (c.baseYaw + c.pan));
+      c.dist = Math.hypot(dx, dz);
+      seen = Math.abs(c.delta) < c.fov / 2 && c.dist < 9;
+      if (S.follow && t > S.followPauseUntil && t - c.lastSeen < 6) {
+        const want = clamp(wrap(ang - c.baseYaw), -PAN_MAX, PAN_MAX);
+        c.pan += (want - c.pan) * Math.min(1, dt * 1.6);
+        c.returning = true;
+      }
+    }
+    if (seen && !c.seen) logEvent(`Gerak + orang · ${c.name}`, 'person');
+    c.seen = seen;
+    if (seen) c.lastSeen = t;
+    if (S.follow && c.returning && !person.active && t - c.lastSeen > 6) {
+      c.pan += (0 - c.pan) * Math.min(1, dt * 1.2);
+      if (Math.abs(c.pan) < 0.01) { c.pan = 0; c.returning = false; logEvent(`${c.name} kembali ke Depan`); }
+    }
+    c.obj.pan.rotation.y = c.baseYaw + c.pan;
+    c.obj.tilt.rotation.x = c.tilt;
+    const mat = coneMats[c.id];
+    mat.color.setHex(!c.online ? 0xEF4444 : c.seen ? 0xF59E0B : 0x34D17A);
+    mat.opacity = !c.online ? 0.03 : c.seen ? 0.12 + Math.sin(t * 10) * 0.03 : 0.05;
+    c.obj.status.material.color.setHex(c.online ? 0x22C55E : (Math.sin(t * 6) > 0 ? 0xEF4444 : 0x3A0D0D));
+    setLabel(c.label,
+      `<span class="dot ${c.online ? '' : 'bad'}"></span>${c.name}${c.seen ? ' · orang' : c.online ? '' : ' · offline'}`,
+      c.online ? (c.seen ? 'alert' : '') : 'bad');
+  }
+}
+function updateDevices(t) {
+  const rec = S.recorder && S.disk.mounted && anyOnline();
+  leds.hdd.material.color.setHex(rec && Math.random() > 0.45 ? 0xF59E0B : 0x2A1C05);
+  leds.router.forEach((l, i) => l.material.color.setHex(i === 0 || Math.sin(t * 9 + i * 2) > -0.2 ? 0x22C55E : 0x0B2814));
+  leds.modem.forEach((l, i) => l.material.color.setHex(
+    i === 2 ? (S.net ? 0x22C55E : (Math.sin(t * 6) > 0 ? 0xEF4444 : 0x3A0D0D)) : i === 3 && S.net && Math.sin(t * 11) > 0 ? 0x0B2814 : 0x22C55E));
+  S.ps5Light.material.color.setHex(S.ps5 ? 0x8FC4FF : 0xF59E0B);
+  S.powerLed.material.color.setHex(S.power && Math.sin(t * 4) > 0.6 ? 0xEF4444 : 0x3A0D0D);
+  setLabel(R.hdd.userData.label,
+    S.disk.mounted ? `HDD · sisa ${S.disk.free_gb.toFixed(0)} GB${rec ? ' · REC' : ''}` : 'HDD tidak ter-mount',
+    S.disk.mounted ? '' : 'bad');
+  for (const b of spinning) b.rotation.z += 0.35;
+}
+
+/* ------------------------------------------------------- monitor + TV */
+function drawTile(c, x, y, w, h) {
+  mg.save(); mg.beginPath(); mg.rect(x, y, w, h); mg.clip();
+  if (!c.online) {
+    mg.fillStyle = '#16181c'; mg.fillRect(x, y, w, h);
+    mg.fillStyle = '#ef4444'; mg.font = '700 17px "Plus Jakarta Sans",sans-serif';
+    mg.fillText('Kamera offline', x + 16, y + h / 2 - 4);
+    mg.fillStyle = '#9aa1ab'; mg.font = '500 12px "Plus Jakarta Sans",sans-serif';
+    mg.fillText(`sejak ${c.since} · ${c.reason}`, x + 16, y + h / 2 + 16);
+  } else if (c.snap && now() - c.snapAt < 15) {
+    // the camera's newest frame from the box, cropped to fill the tile
+    const iw = c.snap.naturalWidth, ih = c.snap.naturalHeight, k = Math.max(w / iw, h / ih);
+    mg.drawImage(c.snap, x + (w - iw * k) / 2, y + (h - ih * k) / 2, iw * k, ih * k);
+  } else {
+    const v = c.view, hz = y + h * 0.5;
+    let gr = mg.createLinearGradient(0, y, 0, hz); gr.addColorStop(0, v.top[0]); gr.addColorStop(1, v.top[1]);
+    mg.fillStyle = gr; mg.fillRect(x, y, w, hz - y);
+    gr = mg.createLinearGradient(0, hz, 0, y + h); gr.addColorStop(0, v.ground[0]); gr.addColorStop(1, v.ground[1]);
+    mg.fillStyle = gr; mg.fillRect(x, hz, w, y + h - hz);
+    for (const p of v.props) {
+      const fx = 0.5 - (p.a - c.pan) / c.fov;
+      if (fx < -0.3 || fx > 1.3) continue;
+      mg.fillStyle = p.c; mg.fillRect(x + (fx - p.w / 2) * w, hz - p.h * h * 0.6, p.w * w, p.h * h);
+    }
+    if (c.seen) {
+      const fx = 0.5 - c.delta / c.fov, s = clamp(2.4 / c.dist, 0.3, 1.4);
+      const ph = h * 0.55 * s, pw = ph * 0.38, px = x + fx * w - pw / 2, py = y + h * 0.8 - ph;
+      mg.fillStyle = '#1f2937';
+      mg.beginPath(); mg.arc(px + pw / 2, py + pw * 0.35, pw * 0.33, 0, 7); mg.fill();
+      mg.fillRect(px + pw * 0.12, py + pw * 0.7, pw * 0.76, ph - pw * 0.7);
+      mg.strokeStyle = '#F59E0B'; mg.lineWidth = 2; mg.strokeRect(px - 6, py - 6, pw + 12, ph + 12);
+      mg.fillStyle = '#F59E0B'; mg.fillRect(px - 7, py - 22, 66, 16);
+      mg.fillStyle = '#111316'; mg.font = '700 11px "Plus Jakarta Sans",sans-serif';
+      mg.fillText('orang 0.8' + (Math.floor(now() * 3) % 9), px - 2, py - 10);
+    }
+    for (let i = 0; i < 160; i++) { mg.fillStyle = `rgba(255,255,255,${Math.random() * 0.07})`; mg.fillRect(x + Math.random() * w, y + Math.random() * h, 2, 2); }
+  }
+  mg.fillStyle = 'rgba(0,0,0,.45)'; mg.fillRect(x, y, w, 24);
+  mg.fillStyle = '#fff'; mg.font = '600 12px "Plus Jakarta Sans",sans-serif';
+  mg.fillText(`${c.name}  ${new Date().toLocaleTimeString('id-ID')}`, x + 10, y + 16);
+  if (c.online && S.recorder && S.disk.mounted && Math.floor(now() * 2) % 2) {
+    mg.fillStyle = '#ef4444'; mg.beginPath(); mg.arc(x + w - 40, y + 12, 4, 0, 7); mg.fill();
+    mg.fillStyle = '#fff'; mg.fillText('REC', x + w - 32, y + 16);
+  }
+  mg.restore();
+}
+function drawMonitor() {
+  mg.fillStyle = '#0E1013'; mg.fillRect(0, 0, 840, 360);
+  if (!S.viewing) {
+    mg.fillStyle = '#4a525c'; mg.font = '600 18px "Plus Jakarta Sans",sans-serif';
+    mg.fillText('Panel ditutup · stream berhenti', 290, 186);
+  } else {
+    const list = S.focusCam ? [camById(S.focusCam)] : S.cams;
+    mg.fillStyle = '#E8EAED'; mg.font = '700 14px "Plus Jakarta Sans",sans-serif';
+    mg.fillText(S.focusCam ? 'Live · ' + list[0].name : 'Semua kamera', 16, 28);
+    mg.fillStyle = '#34D17A'; mg.fillText('● 0.1 s', 760, 28);
+    if (list.length === 1) drawTile(list[0], 16, 44, 808, 300);
+    else list.forEach((c, i) => drawTile(c, 16 + i * 408, 70, 400, 225));
+  }
+  mtex.needsUpdate = true;
+}
+function drawTV(t) {
+  if (!S.ps5) { tvg.fillStyle = '#050607'; tvg.fillRect(0, 0, 320, 180); tvTex.needsUpdate = true; return; }
+  const gr = tvg.createLinearGradient(0, 0, 320, 180);
+  gr.addColorStop(0, `hsl(${(t * 20) % 360},70%,35%)`); gr.addColorStop(1, `hsl(${(t * 20 + 120) % 360},70%,22%)`);
+  tvg.fillStyle = gr; tvg.fillRect(0, 0, 320, 180);
+  tvg.fillStyle = 'rgba(255,255,255,.15)';
+  for (let i = 0; i < 6; i++) { const x = (t * 60 + i * 70) % 380 - 30; tvg.beginPath(); tvg.moveTo(x, 180); tvg.lineTo(x + 40, 90); tvg.lineTo(x + 80, 180); tvg.fill(); }
+  tvg.fillStyle = '#fff'; tvg.font = '700 13px sans-serif'; tvg.fillText('PS5 · online', 12, 22);
+  if (!S.net) { tvg.fillStyle = 'rgba(0,0,0,.6)'; tvg.fillRect(0, 70, 320, 40); tvg.fillStyle = '#fca5a5'; tvg.fillText('Koneksi internet terputus', 75, 95); }
+  tvTex.needsUpdate = true;
+}
+
+/* ------------------------------------------------------------------- HUD */
+const setHTML = (el, h) => { if (el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; } };
+function renderChips() {
+  $('#cRec').hidden = $('#cHdd').hidden = !!S.guest;
+  const on = S.cams.filter(c => c.online).length;
+  setHTML($('#cNet'), `<span class="dot ${S.net ? '' : 'bad blink'}"></span>${S.net ? 'XL Home online' : 'Internet putus'}`);
+  setHTML($('#cCams'), `<span class="dot ${on === S.cams.length ? '' : 'bad blink'}"></span>Kamera ${on}/${S.cams.length} online`);
+  setHTML($('#cRec'), `<span class="dot ${S.recorder ? 'bad blink' : 'off'}"></span>${S.recorder ? 'Merekam' : 'Recorder mati'}`);
+  setHTML($('#cHdd'), S.disk.mounted
+    ? `<span class="dot ${S.disk.free_gb < 15 ? 'bad' : ''}"></span>HDD sisa ${S.disk.free_gb.toFixed(0)} GB`
+    : `<span class="dot bad blink"></span>HDD tidak ter-mount`);
+}
+const row = (k, v) => `<div class="row"><span class="k">${k}</span><span class="v">${v}</span></div>`;
+// On a phone the panel is a bottom sheet over the 3D view: the title folds and unfolds it.
+const phoneMQ = matchMedia('(max-width:760px)'), phone = () => phoneMQ.matches;
+let sideKey;
+$('#side').addEventListener('click', e => { if (phone() && e.target.closest('h2')) $('#side').classList.toggle('min'); });
+const status = (ok, a, b) => `<span class="dot ${ok ? '' : 'bad'}"></span>${ok ? a : b}`;
+const GUESS = '<span class="tag">posisi perkiraan</span>';
+function diskMeter() {
+  const used = 1 - S.disk.free_gb / S.disk.total_gb;
+  return `<div class="meter"><i style="width:${(used * 100).toFixed(0)}%;background:${used > .9 ? 'var(--rec)' : 'var(--ok)'}"></i></div>
+    <div class="sub">${(S.disk.total_gb - S.disk.free_gb).toFixed(0)} / ${S.disk.total_gb.toFixed(0)} GB terpakai · retensi 14 hari</div>`;
+}
+function renderSide() {
+  const el = $('#side'), k = S.selected, c = k && camById(k);
+  let h = '';
+  if (c) {
+    h = `<h2>${c.name}</h2><div class="sub">${c.model} · ${c.ip}</div>
+      ${row('Lokasi', c.where + (c.guess ? ' ' + GUESS : ''))}
+      ${row('Status', c.online ? status(true, 'Online') : status(false, '', 'Offline sejak ' + c.since))}
+      ${c.online ? '' : row('Penyebab', c.reason)}
+      ${row('Arah PTZ', `<span data-f="pan">0°</span>`)}
+      ${row('Deteksi', `<span data-f="seen">–</span>`)}
+      <div class="pad">
+        <button class="btn" data-pan="-1">◀ Kiri</button>
+        <button class="btn" data-act="home">Depan</button>
+        <button class="btn" data-pan="1">Kanan ▶</button>
+      </div>
+      <div class="actions">
+        <button class="btn ${S.focusCam === c.id ? 'on' : ''}" data-act="focus">Tampilkan di monitor</button>
+        <button class="btn" data-act="pov">Lihat dari kamera</button>
+        <button class="btn ${c.online ? 'danger' : ''}" data-act="power">${c.online ? 'Simulasikan offline' : 'Nyalakan lagi'}</button>
+      </div>
+      <div class="hint">Tekan-tahan ◀ ▶ untuk memutar. Menekan tombol menjeda "Ikuti orang" 10 detik.</div>`;
+  } else if (k === 'modem') {
+    h = `<h2>Modem XL Home</h2><div class="sub">ONT fiber · pintu masuk internet rumah ${GUESS}</div>
+      ${row('Internet', status(S.net, 'tersambung', 'terputus'))}
+      ${row('Ke router', 'LAN → WAN Reyee')}
+      ${row('Akses CCTV dari luar', status(S.net, 'Cloudflare Tunnel aktif', 'tidak bisa (hanya LAN)'))}
+      <div class="actions"><button class="btn ${S.net ? 'danger' : ''}" data-act="net">${S.net ? 'Simulasikan internet putus' : 'Sambungkan lagi'}</button></div>
+      <div class="hint">Saat internet putus, rekaman tetap jalan: semua tersimpan di HDD lokal, tanpa cloud.</div>`;
+  } else if (k === 'router') {
+    h = `<h2>Router Ruijie Reyee</h2><div class="sub">Di pegboard dinding kiri area kerja · 192.168.110.1</div>
+      ${S.cams.map(cc => row(cc.name, status(cc.online, 'Wi-Fi · ' + cc.ip, 'tidak terjangkau'))).join('')}
+      ${row('STB NVR', status(true, 'LAN · 192.168.110.10'))}
+      ${row('PS5', status(S.ps5, 'Wi-Fi · main online', 'standby'))}
+      ${row('PC kerja + PC kiri', status(true, 'LAN'))}
+      <div class="hint">PTZ lewat ONVIF di LAN (~60 ms), bukan cloud Ezviz.</div>`;
+  } else if (k === 'stb') {
+    h = `<h2>STB HG680P</h2><div class="sub">Armbian · Amlogic S905X · di meja kiri, sebelah PC</div>
+      ${row('go2rtc', status(true, 'aktif'))}
+      ${row('cctv-recorder', status(S.recorder, 'aktif', 'berhenti'))}
+      ${row('cctv-motion', status(true, 'aktif'))}
+      ${row('cctv-ptzd', status(true, 'aktif'))}
+      ${row('cctv-web', status(true, 'aktif · :8091'))}
+      <div class="actions"><button class="btn ${S.recorder ? 'danger' : ''}" data-act="rec">${S.recorder ? 'Hentikan recorder' : 'Jalankan recorder'}</button></div>`;
+  } else if (k === 'hdd') {
+    h = `<h2>HDD eksternal</h2><div class="sub">USB · ext4 · /mnt/hdd</div>
+      ${S.disk.mounted ? diskMeter() : ''}
+      ${row('Mount', status(S.disk.mounted, 'ter-mount', 'tidak ter-mount'))}
+      ${row('Segmen', '2 menit · -c:v copy')}
+      ${row('Hapus darurat', 'sisa &lt; 15 GB')}
+      <div class="actions"><button class="btn ${S.disk.mounted ? 'danger' : ''}" data-act="mount">${S.disk.mounted ? 'Cabut HDD' : 'Pasang lagi'}</button></div>`;
+  } else if (k === 'monitor') {
+    h = `<h2>Panel CCTV</h2><div class="sub">Monitor ultrawide, meja kanan · go2rtc MSE lewat WebSocket</div>
+      ${row('Stream', status(S.viewing, 'sedang ditonton', 'tidak ada penonton'))}
+      ${row('Tampilan', S.focusCam ? camById(S.focusCam).name : 'Semua kamera')}
+      <div class="actions"><button class="btn ${S.viewing ? 'on' : ''}" data-act="view">${S.viewing ? 'Tutup panel' : 'Buka panel'}</button>
+      ${S.focusCam ? '<button class="btn" data-act="grid">Semua kamera</button>' : ''}</div>`;
+  } else if (k === 'listrik') {
+    h = `<h2>Kelistrikan</h2><div class="sub">kWh meter PLN + kotak MCB di tembok luar</div>
+      ${row('Listrik', status(S.power, 'menyala', 'padam'))}
+      ${row('Beban NVR', 'STB ±5 W · HDD ±6 W · kamera ±4 W')}
+      ${row('Saat padam', 'kamera, recorder, internet, PS5 ikut mati')}
+      <div class="actions"><button class="btn ${S.power ? 'danger' : ''}" data-act="power-all">${S.power ? 'Simulasikan listrik padam' : 'Nyalakan listrik'}</button></div>
+      <div class="hint">Pasang UPS kecil untuk STB, router, dan modem supaya rekaman tetap jalan saat listrik padam sebentar.</div>`;
+  } else if (k === 'tv') {
+    h = `<h2>TV 50" + PS5</h2><div class="sub">Area TV ruang utama, bangku kayu di dinding hijau ${GUESS}</div>
+      ${row('PS5', status(S.ps5, 'main online', 'standby'))}
+      ${row('Koneksi', S.net ? 'Wi-Fi Reyee → XL Home' : status(false, '', 'internet putus'))}
+      ${row('Pengaruh ke CCTV', 'live di LAN tidak terganggu')}
+      <div class="actions"><button class="btn ${S.ps5 ? 'on' : ''}" data-act="ps5">${S.ps5 ? 'Matikan PS5' : 'Nyalakan PS5'}</button></div>`;
+  } else {
+    h = `<h2>Ringkasan rumah</h2><div class="sub">Klik perangkat untuk detail · seret untuk memutar</div>
+      ${row('Internet XL Home', status(S.net, 'online', 'terputus'))}
+      ${row('Listrik PLN', status(S.power, 'menyala', 'padam'))}
+      ${S.cams.map(cc => row(cc.name, status(cc.online, 'online', 'offline'))).join('')}
+      ${S.guest ? row('Rekaman & HDD', 'perlu login') : row('Recorder', status(S.recorder, 'merekam', 'berhenti')) + row('HDD', status(S.disk.mounted, 'sisa ' + S.disk.free_gb.toFixed(0) + ' GB', 'tidak ter-mount')) + (S.disk.mounted ? diskMeter() : '')}
+      <div class="hint">Ungu = internet, biru = video kamera, hijau = tayangan panel, oranye = rekaman ke HDD.</div>`;
+  }
+  if (el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; }   // rebuild only on change: buttons stay clickable
+  if (k !== sideKey) { sideKey = k; el.classList.toggle('min', phone() && !k); }   // phone: open for a device, folded for the summary
+  updateSide();
+}
+function updateSide() {
+  const c = S.selected && camById(S.selected);
+  if (!c) return;
+  const p = $('#side [data-f="pan"]'), s = $('#side [data-f="seen"]');
+  if (p) p.textContent = `${Math.round(c.pan * 180 / Math.PI)}°${c.pan === 0 ? ' (Depan)' : ''}`;
+  if (s) s.innerHTML = !c.online ? '–' : c.seen ? '<span class="dot warn"></span>orang terlihat' : 'tidak ada';
+}
+$('#side').addEventListener('pointerdown', e => {
+  const b = e.target.closest('[data-pan]'); const c = camById(S.selected);
+  if (!b || !c) return;
+  c.panDir = +b.dataset.pan; S.followPauseUntil = now() + 10;
+  b.setPointerCapture(e.pointerId);
+});
+addEventListener('pointerup', () => S.cams.forEach(c => (c.panDir = 0)));
+addEventListener('pointercancel', () => S.cams.forEach(c => (c.panDir = 0)));
+$('#side').addEventListener('click', e => {
+  const a = e.target.closest('[data-act]')?.dataset.act; if (!a) return;
+  const c = camById(S.selected);
+  if (a === 'home' && c) { c.pan = 0; S.followPauseUntil = now() + 10; }
+  if (a === 'power' && c) setOnline(c, !c.online);
+  if (a === 'focus' && c) S.focusCam = S.focusCam === c.id ? null : c.id;
+  if (a === 'pov' && c) return enterPov(c);
+  if (a === 'grid') S.focusCam = null;
+  if (a === 'rec') { S.recorder = !S.recorder; logEvent(S.recorder ? 'Recorder dijalankan' : 'Recorder berhenti: rekaman tidak ditulis', S.recorder ? 'online' : 'offline'); }
+  if (a === 'mount') { S.disk.mounted = !S.disk.mounted; logEvent(S.disk.mounted ? 'HDD ter-mount lagi' : 'HDD tidak ter-mount', S.disk.mounted ? 'online' : 'offline'); }
+  if (a === 'net') { S.net = !S.net; logEvent(S.net ? 'Internet XL Home tersambung lagi' : 'Internet XL Home putus · CCTV tetap merekam lokal', S.net ? 'online' : 'offline'); }
+  if (a === 'ps5') { S.ps5 = !S.ps5; logEvent(S.ps5 ? 'PS5 menyala' : 'PS5 standby'); }
+  if (a === 'power-all') setPower(!S.power);
+  if (a === 'view') toggleView();
+  renderSide(); renderChips();
+});
+function toggleView() {
+  S.viewing = !S.viewing;
+  $('#bView').classList.toggle('on', S.viewing);
+  $('#bView').textContent = S.viewing ? 'Panel dibuka' : 'Panel ditutup';
+}
+$('#bView').onclick = () => { toggleView(); renderSide(); };
+$('#bPerson').onclick = spawnPerson;
+$('#bFollow').onclick = () => {
+  S.follow = !S.follow; $('#bFollow').classList.toggle('on', S.follow);
+  logEvent(S.follow ? 'Ikuti orang: aktif' : 'Ikuti orang: mati');
+};
+$('#bHome').onclick = () => { select(null); flyTo(HOME.pos, HOME.target); };
+$('#bTour').onclick = startTour;
+$('#bWall').onclick = () => { S.wallCut = !S.wallCut; $('#bWall').classList.toggle('on', S.wallCut); };
+// HUD: hide every panel and label for a clean look at the house (button or H)
+const toggleHud = () => { if (!pov) document.body.classList.toggle('hud-off'); };
+$('#bHud').onclick = $('#bHudBack').onclick = toggleHud;
+addEventListener('keydown', e => {
+  if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey && !e.altKey && !/INPUT|TEXTAREA/.test(e.target.tagName)) toggleHud();
+});
+
+/* ------------------------------------------------- camera fly + picking */
+let tween = null;
+function flyTo(pos, target, dur = 1.3) {
+  tween = { p0: camera.position.clone(), t0: controls.target.clone(), p1: pos.clone(), t1: target.clone(), t: 0, dur };
+}
+const FOCUS = {   // view direction (from target toward the eye), distance, target lift
+  router:  { dir: [1, 0.3, 0.45], dist: 1.0, dy: 0.05 },
+  modem:   { dir: [1, 0.3, 0.6], dist: 1.0, dy: 0.08 },
+  stb:     { dir: [1, 0.9, 0.5], dist: 0.75, dy: 0 },
+  hdd:     { dir: [1, 0.9, 0.5], dist: 0.75, dy: 0 },
+  monitor: { dir: [-1, 0.75, 0.2], dist: 1.35, dy: 0.3 },
+  listrik: { dir: [0.2, 0.15, -1], dist: 1.3, dy: 0.25 },
+  tv:      { dir: [-1, 0.4, -0.15], dist: 2.6, dy: 0.8 },
+  h6c:     { dir: [0.9, -0.2, 0.6], dist: 2.4, dy: 0 },
+  v380:    { dir: [1, -0.2, -0.7], dist: 2.4, dy: 0 },
+  kerja:   { pos: V(-0.2, 5.2, 4.0), target: V(0, 0.7, -0.6) },
+};
+function focusOn(key) {
+  const f = FOCUS[key];
+  if (key === 'home' || !f) return flyTo(HOME.pos, HOME.target);
+  if (f.pos) return flyTo(f.pos, f.target);
+  const target = new THREE.Vector3(); R[key].getWorldPosition(target); target.y += f.dy;
+  flyTo(target.clone().addScaledVector(V(...f.dir).normalize(), f.dist), target);
+}
+function select(key) { S.selected = key; renderSide(); if (key) focusOn(key); }
+
+const ray = new THREE.Raycaster(), ptr = new THREE.Vector2();
+let down = null;
+function pickAt(e) {
+  ptr.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  ray.setFromCamera(ptr, camera);
+  for (const hit of ray.intersectObjects(pickable.filter(visibleChain), true)) {
+    let o = hit.object; while (o && !o.userData.key) o = o.parent;
+    if (o) return o.userData.key;
+  }
+  return null;
+}
+renderer.domElement.addEventListener('pointerdown', e => (down = { x: e.clientX, y: e.clientY }));
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 5 || tour) return;
+  const k = pickAt(e);
+  if (k !== S.selected) select(k);
+});
+let hoverQueued = false;
+renderer.domElement.addEventListener('pointermove', e => {
+  if (hoverQueued || e.buttons) return; hoverQueued = true;
+  requestAnimationFrame(() => { hoverQueued = false; renderer.domElement.style.cursor = pickAt(e) ? 'pointer' : ''; });
+});
+
+/* ------------------------------------------------------------------ tour */
+const STEPS = [
+  { t: 'Area kerja: dua setup PC', show: [], f: 'kerja' },
+  { t: 'Internet XL Home masuk lewat modem', show: ['modem', 'wan'], f: 'modem' },
+  { t: 'Router Reyee di pegboard: pusat jaringan rumah', show: ['router'], f: 'router' },
+  { t: 'STB HG680P + HDD di meja kiri: ini NVR-nya', show: ['stb', 'lan', 'hdd', 'usb'], f: 'stb' },
+  { t: 'Ezviz H6C di tiang pojok kiri, area luar', show: ['h6c', 'link-h6c'], f: 'h6c' },
+  { t: 'V380 di pojok depan luar ruang tamu, sisi halaman', show: ['v380', 'link-v380'], f: 'v380' },
+  { t: 'Area TV: TV 50" + PS5 lewat Wi-Fi', show: ['tv', 'game'], f: 'tv' },
+  { t: 'Panel CCTV di monitor ultrawide, live ~0,1 detik', show: ['monitor', 'view'], f: 'monitor' },
+];
+const STEP_DUR = 2.8;
+let tour = null;
+const pops = [];
+function reveal(key) {
+  const o = R[key]; o.visible = true;
+  if (o.isMesh && o.geometry.index) { o.userData.growing = true; o.geometry.setDrawRange(0, 0); }
+  else o.scale.setScalar(0.001);
+  pops.push({ o, t: 0 });
+}
+function hideAll() { for (const k in R) if (!ALWAYS.has(k)) R[k].visible = false; }
+function showAll() {
+  for (const k in R) { const o = R[k]; o.visible = true; o.scale.setScalar(1); o.userData.growing = false; o.geometry?.setDrawRange(0, Infinity); }
+  pops.length = 0;
+}
+function startTour() {
+  select(null); hideAll(); person.active = false; person.g.visible = false;
+  tour = { i: -1, t: STEP_DUR };
+  $('#tour').hidden = false; document.body.classList.add('touring');
+}
+function endTour() {
+  tour = null; $('#tour').hidden = true; document.body.classList.remove('touring');
+  showAll(); flyTo(HOME.pos, HOME.target);
+  try { localStorage.setItem('lab3d.toured.v2', '1'); } catch {}
+}
+$('#tourSkip').onclick = endTour;
+function updateTour(dt) {
+  for (const p of pops) {
+    p.t = Math.min(1, p.t + dt / 0.7);
+    if (p.o.userData.growing) {
+      p.o.geometry.setDrawRange(0, Math.floor(p.o.userData.total * easeIO(p.t) / 3) * 3);
+      if (p.t >= 1) { p.o.userData.growing = false; p.o.geometry.setDrawRange(0, Infinity); }
+    } else p.o.scale.setScalar(Math.max(0.001, easeBack(p.t)));
+  }
+  for (let i = pops.length - 1; i >= 0; i--) if (pops[i].t >= 1) pops.splice(i, 1);
+  if (!tour) return;
+  tour.t += dt;
+  if (tour.t >= STEP_DUR) {
+    tour.t = 0; tour.i++;
+    if (tour.i >= STEPS.length) return endTour();
+    const s = STEPS[tour.i];
+    s.show.forEach(reveal);
+    focusOn(s.f);
+    $('#tourStep').textContent = `Tur rakit · ${tour.i + 1}/${STEPS.length}`;
+    $('#tourTitle').textContent = s.t;
+  }
+  $('#tourProg').style.width = `${((tour.i + tour.t / STEP_DUR) / STEPS.length) * 100}%`;
+}
+
+/* ------------------------------------------------------------ data source */
+async function pollApi() {
+  const chip = $('#cSrc');
+  try {
+    const r = await fetch('/api/status', { credentials: 'same-origin' });
+    if (!r.ok) throw new Error(r.status);
+    const j = await r.json();
+    for (const x of j.cameras || []) { const c = camById(x.id); if (c) setOnline(c, !!x.camera, x.since, x.reason); }
+    if (j.disk) S.disk = { ...S.disk, ...j.disk };
+    if ('recorder' in j) S.recorder = !!j.recorder;
+    S.guest = !!j.guest;   // a guest gets online/offline only, no recorder or HDD
+    chip.innerHTML = S.guest ? '<span class="dot"></span>Data box (live · tamu)' : '<span class="dot"></span>Data box (live)';
+  } catch {
+    chip.innerHTML = '<span class="dot bad"></span>API tidak terjangkau';
+  }
+  renderChips(); renderSide();
+}
+if (SRC === 'api') { pollApi(); setInterval(pollApi, 5000); }
+
+/* ---- real pictures: each camera's newest frame (motion/.latest.jpg, ~2 per second on the box) */
+let pov = null;
+async function fetchSnap(c) {
+  c.snapBusy = true;
+  try {
+    const r = await fetch(`/motion/.latest.jpg?cam=${encodeURIComponent(c.id)}&t=${Date.now()}`,
+      { credentials: 'same-origin', cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    const url = URL.createObjectURL(await r.blob());
+    const img = new Image();
+    await new Promise((ok, no) => { img.onload = ok; img.onerror = no; img.src = url; });
+    const old = c.snapUrl;
+    c.snap = img; c.snapUrl = url; c.snapAt = now();
+    if (pov && pov.c === c) { $('#povImg').src = url; $('#pov').hidden = false; }
+    if (old) URL.revokeObjectURL(old);
+  } catch { /* camera offline or no picture yet: the tile keeps its placeholder */ }
+  finally { c.snapBusy = false; }
+}
+if (SRC === 'api') setInterval(() => {
+  if (document.hidden) return;
+  for (const c of S.cams) if (!c.snapBusy && c.online) fetchSnap(c);
+}, 1000);
+
+/* ---- "Lihat dari kamera": the 3D view from the lens, the real picture on top, to check the placement */
+const _pv = new THREE.Vector3(), _pf = new THREE.Vector3(), _pq = new THREE.Quaternion();
+const deg = r => Math.round(r * 180 / Math.PI);
+function povVals() {
+  const c = pov.c;
+  $('#povVals').textContent = `arah ${deg(c.baseYaw)}° · miring ${deg(c.tilt)}° · sudut ${deg(c.fov)}°` +
+    (c.snap ? '' : ' · foto asli hanya ada saat dibuka di box');
+}
+function enterPov(c) {
+  if (tour) return;
+  pov = { c, saved: { pos: camera.position.clone(), target: controls.target.clone(), fov: camera.fov } };
+  tween = null; controls.enabled = false;
+  coneMats[c.id].visible = false;
+  document.body.classList.add('pov-on');
+  $('#povName').textContent = c.name;
+  $('#povImg').src = c.snapUrl || '';
+  $('#pov').hidden = !c.snapUrl;
+  $('#povBar').hidden = false;
+  povVals();
+}
+function exitPov() {
+  if (!pov) return;
+  coneMats[pov.c.id].visible = true;
+  camera.position.copy(pov.saved.pos); controls.target.copy(pov.saved.target);
+  camera.fov = pov.saved.fov; camera.updateProjectionMatrix();
+  controls.enabled = true; pov = null;
+  document.body.classList.remove('pov-on');
+  $('#pov').hidden = true; $('#povBar').hidden = true;
+}
+function updatePov() {
+  const c = pov.c;
+  c.obj.tilt.updateWorldMatrix(true, false);
+  c.obj.tilt.getWorldQuaternion(_pq);
+  _pf.set(0, 0, 1).applyQuaternion(_pq);
+  _pv.set(0, 0, 0.13).applyMatrix4(c.obj.tilt.matrixWorld);          // just in front of the lens
+  camera.position.copy(_pv);
+  controls.target.copy(_pv).addScaledVector(_pf, 5);
+  // the camera's horizontal field of view across the window width, like the picture (100vw)
+  camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(c.fov / 2) * innerHeight / innerWidth));
+  camera.updateProjectionMatrix();
+}
+$('#povExit').onclick = exitPov;
+addEventListener('keydown', e => { if (e.key === 'Escape') exitPov(); });
+$('#povOpacity').oninput = e => { $('#povImg').style.opacity = e.target.value / 100; };
+$('#povBar').addEventListener('click', e => {
+  const b = e.target.closest('[data-pov]'); if (!b || !pov) return;
+  const c = pov.c, [k, d] = b.dataset.pov.split(':'), step = Math.PI / 180;
+  if (k === 'yaw') c.baseYaw += +d * step;
+  if (k === 'tilt') c.tilt = clamp(c.tilt + +d * step, -0.6, 1.4);
+  if (k === 'fov') c.fov = clamp(c.fov + +d * 2 * step, 0.4, 2.2);
+  if (k === 'reset') Object.assign(c, c.def);
+  try {
+    if (k === 'reset') localStorage.removeItem('lab3d.cal.' + c.id);
+    else localStorage.setItem('lab3d.cal.' + c.id, JSON.stringify({ baseYaw: c.baseYaw, tilt: c.tilt, fov: c.fov }));
+  } catch {}
+  povVals();
+});
+if (SRC !== 'api') setInterval(() => { if (S.recorder && S.disk.mounted && anyOnline()) S.disk.free_gb -= 0.004; }, 1000);
+
+/* ------------------------------------------------------------------ loop */
+// A device's label opens it too: on a phone the device itself is often too small to tap.
+for (const L of labels) {
+  let o = L.o.parent; while (o && !o.userData.key) o = o.parent;
+  if (!o) continue;
+  L.key = o.userData.key; L.el.classList.add('tap');
+  L.el.addEventListener('click', () => { if (!tour && !pov) select(L.key); });
+}
+
+addEventListener('resize', () => {
+  const was = HOME.pos.clone();
+  setHome();
+  // turned the phone: go to the matching overview, unless the user had moved away from it
+  if (!pov && !tour && !S.selected && camera.position.distanceTo(was) < 0.5 && !was.equals(HOME.pos)) flyTo(HOME.pos, HOME.target, 0.6);
+  if (!pov) camera.fov = camFov();
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); labelR.setSize(innerWidth, innerHeight);
+});
+const clock = new THREE.Clock();
+const _lp = new THREE.Vector3();
+let monAcc = 0, tvAcc = 0, sideAcc = 0, vshift = 0, vshiftW = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05), t = now();
+  if (tween) {
+    tween.t += dt; const k = easeIO(Math.min(1, tween.t / tween.dur));
+    camera.position.lerpVectors(tween.p0, tween.p1, k);
+    controls.target.lerpVectors(tween.t0, tween.t1, k);
+    if (k >= 1) tween = null;
+  }
+  // phone with the bottom sheet open: draw the view higher so what it centres on isn't under the sheet
+  const shiftTo = !pov && !tour && phone() && !$('#side').classList.contains('min') &&
+    !document.body.classList.contains('hud-off') ? 0.2 : 0;
+  if (shiftTo !== vshift || vshiftW !== innerWidth * 1e5 + innerHeight) {
+    vshift = Math.abs(shiftTo - vshift) < 0.002 ? shiftTo : vshift + (shiftTo - vshift) * Math.min(1, dt * 8);
+    vshiftW = innerWidth * 1e5 + innerHeight;
+    if (vshift) camera.setViewOffset(innerWidth, innerHeight, 0, innerHeight * vshift, innerWidth, innerHeight);
+    else camera.clearViewOffset();
+    camera.updateProjectionMatrix();
+  }
+  if (pov) updatePov();
+  controls.update();
+  const cut = S.wallCut && camera.position.distanceTo(controls.target) > 8;
+  WALL_CUT.constant = cut ? 1.3 : 100;
+  for (const d of WALL_DECOR) d.visible = !cut;   // frames, clocks, fan would float above cut walls
+  updateTour(dt);
+  updatePerson(dt);
+  updateCams(dt, t);
+  updateDevices(t);
+  updateFlows(dt);
+  if ((monAcc += dt) > 1 / 12) { monAcc = 0; drawMonitor(); }
+  if ((tvAcc += dt) > 1 / 10) { tvAcc = 0; drawTV(t); }
+  if ((sideAcc += dt) > 0.25) { sideAcc = 0; updateSide(); renderChips(); }
+  // device labels crowd each other from afar: show them up close, or when selected
+  for (const L of labels) {
+    const owner = L.o.parent;
+    L.o.getWorldPosition(_lp);
+    L.o.visible = visibleChain(owner) && (L.always || !!camById(owner.userData.key) ||
+      owner.userData.key === S.selected || camera.position.distanceTo(_lp) < 2.6);
+  }
+  renderer.render(scene, camera);
+  labelR.render(scene, camera);
+});
+
+applyTheme();
+renderChips(); renderSide();
+let toured = false; try { toured = localStorage.getItem('lab3d.toured.v2') === '1'; } catch {}
+if (!toured) startTour();
+// direct link to one camera's view, e.g. /lab3d#pov=h6c
+const povParam = new URLSearchParams(location.hash.slice(1)).get('pov');
+if (povParam && camById(povParam) && !tour) { S.selected = povParam; renderSide(); enterPov(camById(povParam)); }
+</script>
+</body>
+</html>

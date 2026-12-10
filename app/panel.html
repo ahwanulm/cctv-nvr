@@ -77,6 +77,11 @@ main.main{flex:999 1 640px;min-width:0;margin:14px 0;padding:18px 22px 14px;bord
 .tile.on{outline:3px solid var(--accent);outline-offset:-3px}
 .tile:hover .tn{background:rgba(0,0,0,.75)}
 .tile .tmsg{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-size:12px;opacity:.8}
+/* a camera that is down: no stale poster, no "LIVE", say so over the black */
+.tile.off .tl,.chip.live.off{background:#5F6368}
+.offmsg{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);text-align:center;color:#fff;
+  font-size:13px;line-height:1.4;padding:8px 14px;border-radius:10px;background:rgba(0,0,0,.6);pointer-events:none;max-width:85%}
+.offmsg b{display:block;font-size:15px}
 
 /* ---- stage --------------------------------------------------------------- */
 .stage{position:relative;aspect-ratio:16/9;border-radius:16px;overflow:hidden;background:#000;color:#fff}
@@ -372,6 +377,8 @@ body.nologin .app{filter:blur(10px);pointer-events:none;user-select:none}
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="9" width="6" height="6" stroke-dasharray="2 2"/></svg></button>
     <button class="ic owner" type="button" aria-label="Sistem dan penyimpanan" title="Sistem" onclick="openSys()">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="6" rx="1.5"/><rect x="3" y="13" width="18" height="6" rx="1.5"/><path d="M7 8h.01M7 16h.01"/></svg></button>
+    <a class="ic" href="/lab3d" aria-label="Lab 3D rumah" title="Lab 3D rumah">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 7.5v9L12 21l9-4.5v-9z"/><path d="M3 7.5 12 12l9-4.5M12 12v9"/></svg></a>
     <div class="spacer"></div>
   </nav>
 
@@ -698,6 +705,8 @@ const isToday = () => S.day === ymd(boxNow());
 // Status
 // ---------------------------------------------------------------------------
 let lastStatus = {};
+// Cameras /api/status reports as down: id -> "sejak ..." text (or true).
+let camDown = {};
 // "Now" and "today" follow the BOX's clock (from /api/status), not the
 // viewer's device: the box runs in its own time zone and every timestamp in
 // the recordings is box-local. A Date shifted by this offset reads the box's
@@ -714,19 +723,22 @@ async function status(){
     clockOff = new Date(y, mo - 1, da, h, mi, se).getTime() - Date.now();
   }
   $('#camDot').className = 'dot ' + (s.camera ? 'ok' : 'red');
-  $('#camTxt').textContent = s.camera ? 'Kamera online' : 'Kamera offline';
+  $('#camTxt').textContent = s.camera ? 'Kamera online'
+    : 'Kamera offline' + (s.offline_since ? ' sejak ' + s.offline_since : '');
   if(s.guest){ renderCams(s.cameras); $('#warnChip').hidden = true; return; }   // no health details for a guest
   // Problems worth interrupting the viewer for, most serious first. A CCTV
   // that silently stopped recording is the failure that matters most.
   const d = s.disk || {}, w = [];
+  // A camera that is down also stopped recording; say the cause, once.
+  if(!s.camera) w.push('Kamera offline' + (s.offline_since ? ' sejak ' + s.offline_since : '')
+    + (s.offline_reason ? ' — ' + s.offline_reason : ''));
   if(d.mounted === false) w.push('HDD tidak ter-mount — tidak merekam');
   else if(!s.recorder) w.push('Perekam mati');
-  else if(s.last_write_age !== null && s.last_write_age > 300) w.push('Rekaman berhenti ' + Math.round(s.last_write_age / 60) + ' menit lalu');
-  if(!s.camera) w.push('Kamera offline');
+  else if(s.camera && s.last_write_age !== null && s.last_write_age > 300) w.push('Rekaman berhenti ' + agoTxt(s.last_write_age));
   if(d.mounted !== false && d.free_gb !== undefined && d.free_gb < 20) w.push('HDD hampir penuh (' + d.free_gb + ' GB)');
   if(s.motion && !s.motion.active) w.push('Deteksi gerak mati');
   // the camera not on screen matters too: say which one is down
-  (s.cameras || []).forEach(c => { if(!c.camera && c.id !== s.cam) w.push(c.name + ' offline'); });
+  (s.cameras || []).forEach(c => { if(!c.camera && c.id !== s.cam) w.push(c.name + ' offline' + (c.since ? ' sejak ' + c.since : '')); });
   renderCams(s.cameras);
   const wc = $('#warnChip');
   wc.hidden = !w.length;
@@ -737,17 +749,23 @@ async function status(){
   rb.title = s.manual_record ? 'rekam manual AKTIF — klik untuk kembali ke jadwal' : 'rekam manual';
   if($('#sys').open) renderSys();
 }
+// '7 menit lalu', '3 jam lalu', '2 hari lalu'
+function agoTxt(sec){
+  const m = Math.round(sec / 60);
+  return m < 60 ? m + ' menit lalu' : m < 1440 ? Math.round(m / 60) + ' jam lalu' : Math.round(m / 1440) + ' hari lalu';
+}
 function renderSys(){
   const s = lastStatus, m = s.motion || {}, d = s.disk || {};
   const rows = [
-    ['Kamera', s.camera ? 'online' : 'offline'],
+    ['Kamera', s.camera ? 'online' : 'offline' + (s.offline_since ? ' sejak ' + s.offline_since : '')],
+    ...(!s.camera && s.offline_reason ? [['Penyebab', s.offline_reason]] : []),
     ['Perekam', s.recorder ? 'aktif' : 'mati'],
     ['Rekam manual', s.manual_record ? 'aktif' : 'mati (terjadwal)'],
     ['Deteksi gerak', m.active ? 'aktif' : 'mati'],
     ['Total gerakan', m.events ?? 0],
     ['Gerakan terakhir', m.last ?? '-'],
     ['File hari ini', s.files_today ?? '-'],
-    ['Tulisan rekaman terakhir', s.last_write_age == null ? '-' : s.last_write_age + ' detik lalu'],
+    ['Tulisan rekaman terakhir', s.last_write_age == null ? '-' : s.last_write_age < 300 ? s.last_write_age + ' detik lalu' : agoTxt(s.last_write_age)],
   ];
   $('#stats').innerHTML = rows.map(r => `<div class="st"><span>${esc(r[0])}</span><span>${esc(r[1])}</span></div>`).join('');
   const used = d.total_gb ? Math.round((1 - d.free_gb / d.total_gb) * 100) : 0;
@@ -1204,8 +1222,10 @@ function setMode(m){
   if(play && TALK.state !== 'off') talkStop();
   talkUi();
   const mc = $('#modeChip');
-  mc.textContent = play ? 'PUTAR ULANG' : 'LIVE';
-  mc.className = 'chip ' + (play ? 'play' : 'live');
+  const down = !play && CAM && camDown[CAM.id];
+  mc.textContent = play ? 'PUTAR ULANG' : down ? 'OFFLINE' : 'LIVE';
+  mc.className = 'chip ' + (play ? 'play' : 'live') + (down ? ' off' : '');
+  markDown($('#stage'), down || false);
   document.querySelector('.rail .ic').classList.toggle('on', !play);
 }
 function playClip(i, offset){
@@ -1364,7 +1384,26 @@ function selectCam(id){
   status(); loadDays(); loadDay(); homeRefresh(); trackRefresh();
   msg('kamera: ' + c.name);
 }
+function offHtml(since){
+  return '<b>Kamera offline</b>' + (since && since !== true ? 'sejak ' + esc(since) : '');
+}
+// Show or clear the offline note on one picture (a grid tile or the stage).
+function markDown(box, down){
+  if(!box) return;
+  let o = box.querySelector(':scope > .offmsg');
+  if(down){
+    if(!o){ o = document.createElement('div'); o.className = 'offmsg'; box.appendChild(o); }
+    o.innerHTML = offHtml(down);
+    box.querySelectorAll('video[poster]').forEach(v => v.removeAttribute('poster'));
+  }else if(o) o.remove();
+}
 function renderCams(states){
+  camDown = {};
+  (states || []).forEach(s => { if(s.camera === false) camDown[s.id] = s.since || true; });
+  const live = S.mode === 'live' && CAM && camDown[CAM.id];
+  markDown($('#stage'), live ? camDown[CAM.id] : false);
+  const mc = $('#modeChip');
+  if(S.mode === 'live'){ mc.textContent = live ? 'OFFLINE' : 'LIVE'; mc.classList.toggle('off', !!live); }
   const el = $('#camSeg');
   const multi = CAMS.length > 1;
   el.hidden = !multi;
@@ -1377,6 +1416,11 @@ function renderCams(states){
   document.querySelectorAll('#grid .tile').forEach(t => {
     const d = t.querySelector('.tn .dot'), s = on[t.dataset.id];
     if(d) d.className = 'dot ' + (s === undefined ? '' : s ? 'ok' : 'red');
+    const down = camDown[t.dataset.id];
+    t.classList.toggle('off', !!down);
+    const tl = t.querySelector('.tl');
+    if(tl) tl.textContent = down ? 'OFFLINE' : 'LIVE · ' + (gridHd() ? 'HD' : 'SD');
+    markDown(t, down);
   });
   el.innerHTML = CAMS.map(c => `<button type="button" class="${c === CAM ? 'on' : ''}" onclick="selectCam('${esc(c.id)}')"
     aria-pressed="${c === CAM}" title="${esc(c.name)}${on[c.id] === false ? ' — offline' : ''}">
@@ -2069,7 +2113,9 @@ let livePlayer = null;
 // viewer sees the place at once instead of a black box. It is a poster, so
 // the crop and the 180° turn apply to it like to the video.
 function posterAttr(c){
-  if(!c) return '';
+  // the last photo of a camera that is down can be days old (the V380 showed
+  // 7 Dec under "LIVE" on 9 Dec): no poster, the offline note says why
+  if(!c || camDown[c.id]) return '';
   return ` poster="${esc('/motion/.latest.jpg?cam=' + encodeURIComponent(c.id) + '&t=' + Date.now())}"`;
 }
 function startMse(opts){

@@ -36,14 +36,23 @@ streams:
   # Sources are go2rtc's OWN rtsp server, NOT the camera: the camera accepts
   # only 2 concurrent RTSP sessions and both are used by h6c_main and h6c_sub.
   #
-  # #audio=copy passes the camera's microphone (AAC 16 kHz) through. A viewer
-  # gets it only if it asks for an audio codec: the panel asks only once
-  # "Dengar" is on, so the muted live view stays video-only. Every other
-  # consumer (recorder, motion, ptzd reader) runs ffmpeg with -an.
+  # The camera's microphone (AAC 16 kHz) is the SECOND source: go2rtc takes
+  # it straight from its own restream (?audio), not through the ffmpeg.
+  # With #audio=copy the one ffmpeg muxed both tracks, and its muxer holds
+  # video back until it can interleave it with audio -- up to
+  # max_interleave_delta, 10 s. Once the two tracks' timestamps drifted
+  # apart (a camera reconnect does it), every viewer ran ~10 s behind, and
+  # cctv-warm@ keeps the relay alive, so it never reset: measured 6 Dec on
+  # the camera's clock, source 19:40:33, relay 19:40:21; a video-only relay
+  # 19:40:32. A viewer gets audio only if it asks for an audio codec: the
+  # panel asks only once "Dengar" is on. Every other consumer (recorder,
+  # motion, ptzd reader) runs ffmpeg with -an.
   h6c_mse:
-    - ffmpeg:rtsp://127.0.0.1:8554/h6c_sub#video=copy#audio=copy
+    - ffmpeg:rtsp://127.0.0.1:8554/h6c_sub#video=copy
+    - rtsp://127.0.0.1:8554/h6c_sub?audio
   h6c_hd:
-    - ffmpeg:rtsp://127.0.0.1:8554/h6c_main#video=copy#audio=copy
+    - ffmpeg:rtsp://127.0.0.1:8554/h6c_main#video=copy
+    - rtsp://127.0.0.1:8554/h6c_main?audio
 
   # What a guest (public view-only) plays: the same relays without audio.
   # go2rtc sends audio to any viewer that asks for it, so hiding the
