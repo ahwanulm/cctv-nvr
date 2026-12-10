@@ -106,7 +106,7 @@ body.touring .side,body.touring .log{display:none}
 <div id="stage"></div>
 
 <header class="top">
-  <div class="brand card">Lab 3D · CCTV NVR <a href="/">← Panel</a></div>
+  <div class="brand card">Lab 3D · CCTV NVR <a href="/" id="panelLink">← Panel</a></div>
   <span class="chip" id="cSrc"><span class="dot warn"></span>Data contoh</span>
   <span class="spacer"></span>
   <span class="chip" id="cNet"></span>
@@ -314,6 +314,8 @@ const S = {
                 seen: false, lastSeen: -99, delta: 0, dist: 5, returning: false })),
 };
 const camById = id => S.cams.find(c => c.id === id);
+// On its own hostname (conf/nginx-lab3d.conf) the panel is not served: point "← Panel" at the panel's host.
+if (/^simulasi\./.test(location.hostname)) $('#panelLink').href = `${location.protocol}//${location.hostname.replace(/^simulasi\./, 'cctv.')}/`;
 
 /* --------------------------------------------------------------- renderer */
 const stage = $('#stage');
